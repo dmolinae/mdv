@@ -1807,31 +1807,31 @@ body.hide-toc .mdv-layout {
 }
 
 .mdv-file-tree,
+.mdv-folder-children,
 .mdv-group-files {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 0 !important;
   display: flex;
   flex-direction: column;
   gap: 1px;
 }
 
+.mdv-tree-dir,
 .mdv-file-group {
-  margin-top: 7px;
+  margin: 0;
+  padding: 0 !important;
 }
 
-.mdv-file-group:first-child {
-  margin-top: 0;
-}
-
+.mdv-folder-children,
 .mdv-group-files {
-  margin: 2px 0 0;
-  padding: 0;
+  margin: 1px 0 2px 0 !important;
+  padding: 0 !important;
 }
 
 .mdv-folder-details {
   margin: 0;
-  padding: 0;
+  padding: 0 !important;
   border: none;
   background: transparent;
 }
@@ -1840,14 +1840,15 @@ body.hide-toc .mdv-layout {
   list-style: none;
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 7px;
+  gap: 6px;
+  margin: 0;
+  padding: 5px 8px;
   border-radius: 6px;
-  font-size: 0.73rem;
-  font-weight: 650;
-  color: var(--text-muted);
-  background: color-mix(in srgb, var(--bg-elevated) 62%, transparent);
-  border: 1px solid color-mix(in srgb, var(--border-subtle) 75%, transparent);
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: transparent;
+  border: 1px solid transparent;
   cursor: pointer;
   user-select: none;
   transition: background 0.12s, border-color 0.12s, color 0.12s;
@@ -1859,18 +1860,41 @@ body.hide-toc .mdv-layout {
 
 .mdv-folder-summary:hover {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
+  color: var(--text-heading);
+}
+
+.mdv-folder-details[open] > .mdv-folder-summary {
+  background: color-mix(in srgb, var(--bg-elevated) 58%, transparent);
+  border-color: color-mix(in srgb, var(--border-subtle) 80%, transparent);
   color: var(--text-heading);
 }
 
 .mdv-chevron {
   flex-shrink: 0;
   color: var(--text-muted);
-  transition: transform 0.15s ease;
+  transition: transform 0.14s ease;
 }
 
 .mdv-folder-details[open] > .mdv-folder-summary .mdv-chevron {
   transform: rotate(90deg);
+  color: var(--accent);
+}
+
+.mdv-folder-icon {
+  flex-shrink: 0;
+  color: var(--accent);
+  opacity: 0.86;
+}
+
+.mdv-file-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+
+.mdv-file-item.is-current .mdv-file-icon {
+  color: var(--accent);
+  opacity: 1;
 }
 
 .mdv-folder-path {
@@ -1888,8 +1912,9 @@ body.hide-toc .mdv-layout {
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--text-muted);
-  opacity: 0.78;
+  opacity: 0.75;
   font-weight: 500;
+  font-size: 0.75rem;
 }
 
 .mdv-folder-leaf {
@@ -1897,8 +1922,12 @@ body.hide-toc .mdv-layout {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  color: inherit;
+  font-weight: 650;
+}
+
+.mdv-folder-details[open] > .mdv-folder-summary .mdv-folder-leaf {
   color: var(--accent);
-  font-weight: 700;
 }
 
 .mdv-folder-count {
@@ -1911,10 +1940,35 @@ body.hide-toc .mdv-layout {
   flex-shrink: 0;
 }
 
+.mdv-folder-count[hidden] {
+  display: none !important;
+}
+
 .mdv-file-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.mdv-file-name {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.mdv-tree-empty,
+.mdv-tree-loading {
+  margin: 0;
+  padding: 5px 8px;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  opacity: 0.78;
+  font-style: italic;
+  user-select: none;
 }
 
 /* Split Views Layout & Resizer */

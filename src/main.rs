@@ -455,7 +455,7 @@ impl AppState {
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 struct DocQuery {
     file: Option<String>,
     split: Option<String>,
@@ -463,6 +463,19 @@ struct DocQuery {
     dir: Option<u8>,
     native_win: Option<u8>,
     max: Option<u8>,
+    refresh_tree: Option<u8>,
+}
+
+#[derive(Deserialize, Default)]
+struct TreeQuery {
+    dir: Option<String>,
+    active: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct TreeSearchQuery {
+    q: Option<String>,
+    active: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -500,8 +513,10 @@ struct ApiDocResponse {
     file_path: String,
     file_name: String,
     rel_path: String,
-    total_files: usize,
-    tree_html: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tree_html: Option<String>,
     html: String,
     toc: Vec<markdown::TocItem>,
     title: Option<String>,
@@ -571,8 +586,8 @@ fn build_html_shell(
         None => "Sin .md".to_string(),
     };
 
-    let scan = workspace::scan_markdown_workspace(&ws_dir, 8, 1500);
-    let show_sidebar = !scan.files.is_empty();
+    let root_listing = workspace::list_directory_html(&ws_dir, &ws_dir, file_path, true);
+    let show_sidebar = root_listing.total_entries() > 0;
     let mut body_classes = vec!["hide-toc"];
     if !show_sidebar {
         body_classes.push("hide-files");
@@ -583,7 +598,7 @@ fn build_html_shell(
     let file_str = file_path
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let tree_html = workspace::render_tree_nodes_html(&scan.children, &file_str);
+    let tree_html = root_listing.html.clone();
     let toc_html: String = rendered
         .toc
         .iter()
@@ -698,7 +713,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.18.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.19.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1031,7 +1046,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.18.0"></script>
+  <script src="/assets/app.js?v=2.19.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -1040,7 +1055,7 @@ fn build_html_shell(
         title = workspace::escape_html_attr(&page_title),
         body_cls_str = body_cls_str,
         active_btn_cls = active_btn_cls,
-        total_files = scan.files.len(),
+        total_files = root_listing.total_entries(),
         ws_name = workspace::escape_html_attr(&workspace_name),
         ws_full = workspace::escape_html_attr(&ws_dir.to_string_lossy()),
         rel_display = workspace::escape_html_attr(&rel_display),
@@ -1057,210 +1072,344 @@ async fn index_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<DocQuery>,
 ) -> impl IntoResponse {
-    let ws_dir = state.workspace_dir();
-    let target = q
-        .file
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| state.initial_file().filter(|p| p.is_file()));
+    let page = tokio::task::spawn_blocking(move || {
+        let ws_dir = state.workspace_dir();
+        let target = q
+            .file
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| state.initial_file().filter(|p| p.is_file()));
 
-    let rendered = if let Some(ref fp) = target {
-        if let Some(sig) = compute_file_sha1(fp) {
-            if let Ok(mut map) = state.watched_files.lock() {
-                map.insert(fp.clone(), sig);
+        let rendered = if let Some(ref fp) = target {
+            if let Some(sig) = compute_file_sha1(fp) {
+                if let Ok(mut map) = state.watched_files.lock() {
+                    map.insert(fp.clone(), sig);
+                }
             }
-        }
-        let raw = fs::read_to_string(fp).unwrap_or_default();
-        let base_dir = fp.parent().unwrap_or(&ws_dir);
-        markdown::render_markdown_document(&raw, base_dir)
-    } else {
-        markdown::RenderedDocument {
-            html: String::new(),
-            toc: Vec::new(),
-            title: None,
-        }
-    };
+            let raw = fs::read_to_string(fp).unwrap_or_default();
+            let base_dir = fp.parent().unwrap_or(&ws_dir);
+            markdown::render_markdown_document(&raw, base_dir)
+        } else {
+            markdown::RenderedDocument {
+                html: String::new(),
+                toc: Vec::new(),
+                title: None,
+            }
+        };
 
-    let page = build_html_shell(&state, target.as_deref(), &rendered, Some(&q));
+        build_html_shell(&state, target.as_deref(), &rendered, Some(&q))
+    })
+    .await
+    .unwrap_or_default();
     Html(page)
+}
+
+async fn api_tree_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<TreeQuery>,
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let ws_dir = state.workspace_dir();
+        let raw_dir = q.dir.as_deref().map(str::trim).unwrap_or("");
+        let target_dir = if raw_dir.is_empty() {
+            ws_dir.clone()
+        } else {
+            workspace::clean_canonical_path(Path::new(raw_dir))
+        };
+
+        if !target_dir.is_dir() || !workspace::is_within_workspace(&ws_dir, &target_dir) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "Directorio fuera del workspace o inválido" })),
+            )
+                .into_response();
+        }
+
+        let active_path = q
+            .active
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let is_root = target_dir == ws_dir;
+        let listing = workspace::list_directory_html(
+            &ws_dir,
+            &target_dir,
+            active_path.as_deref(),
+            is_root,
+        );
+        let rel_dir = if is_root {
+            String::new()
+        } else {
+            workspace::normalize_rel_path(&ws_dir, &target_dir)
+        };
+
+        Json(serde_json::json!({
+            "ok": true,
+            "dirPath": target_dir.to_string_lossy(),
+            "relDir": rel_dir,
+            "dirCount": listing.dir_count,
+            "fileCount": listing.file_count,
+            "totalEntries": listing.total_entries(),
+            "html": listing.html,
+        }))
+        .into_response()
+    })
+    .await;
+
+    match res {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "Error al leer carpeta" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_tree_search_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<TreeSearchQuery>,
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let ws_dir = state.workspace_dir();
+        let query = q.q.as_deref().unwrap_or("").trim();
+        let active_str = q.active.as_deref().unwrap_or("");
+        let (count, html) = workspace::search_markdown_files_html(&ws_dir, query, active_str, 60);
+        Json(serde_json::json!({
+            "ok": true,
+            "count": count,
+            "html": html,
+        }))
+        .into_response()
+    })
+    .await;
+
+    match res {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "Error al filtrar archivos" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_doc_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<DocQuery>,
 ) -> Response {
-    let ws_dir = state.workspace_dir();
-    let target = q
-        .file
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| state.initial_file().filter(|p| p.is_file()))
-        .or_else(|| {
-            let scan = workspace::scan_markdown_workspace(&ws_dir, 8, 1500);
-            let picked = workspace::pick_default_markdown_file(&scan.files, &ws_dir);
-            if picked.is_some() {
-                if let Ok(mut init_lock) = state.initial_file.write() {
-                    *init_lock = picked.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let ws_dir = state.workspace_dir();
+        let explicit_file = q.file.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let want_tree = q.refresh_tree == Some(1) || explicit_file.is_none();
+
+        let target = explicit_file
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| state.initial_file().filter(|p| p.is_file()))
+            .or_else(|| {
+                let picked = workspace::pick_shallow_default_markdown_file(&ws_dir);
+                if picked.is_some() {
+                    if let Ok(mut init_lock) = state.initial_file.write() {
+                        *init_lock = picked.clone();
+                    }
                 }
-            }
-            picked
-        });
+                picked
+            });
 
-    let Some(target) = target.filter(|p| p.is_file()) else {
-        let scan = workspace::scan_markdown_workspace(&ws_dir, 8, 1500);
-        let ws_name = ws_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "proyecto".to_string());
-        return Json(ApiDocResponse {
-            file_path: String::new(),
-            file_name: String::new(),
-            rel_path: "Sin .md".to_string(),
-            total_files: scan.files.len(),
-            tree_html: workspace::render_tree_nodes_html(&scan.children, ""),
-            html: build_empty_markdown_html(&ws_name),
-            toc: Vec::new(),
-            title: None,
-        })
-        .into_response();
-    };
-
-    if let Some(sig) = compute_file_sha1(&target) {
-        if let Ok(mut map) = state.watched_files.lock() {
-            map.insert(target.clone(), sig);
-        }
-    }
-
-    let raw = fs::read_to_string(&target).unwrap_or_default();
-    let base_dir = target.parent().unwrap_or(&ws_dir);
-    let rendered = markdown::render_markdown_document(&raw, base_dir);
-    let scan = workspace::scan_markdown_workspace(&ws_dir, 8, 1500);
-    let file_str = target.to_string_lossy().to_string();
-    let file_name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let rel_raw = workspace::normalize_rel_path(&ws_dir, &target);
-    let rel_path = if rel_raw.is_empty() {
-        file_name.clone()
-    } else {
-        rel_raw
-    };
-
-    Json(ApiDocResponse {
-        file_path: file_str.clone(),
-        file_name,
-        rel_path,
-        total_files: scan.files.len(),
-        tree_html: workspace::render_tree_nodes_html(&scan.children, &file_str),
-        html: rendered.html,
-        toc: rendered.toc,
-        title: rendered.title,
-    })
-    .into_response()
-}
-
-async fn api_set_workspace_home_handler(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<SetWorkspaceHomePayload>,
-) -> Response {
-    let raw_input = payload.path.trim();
-    if raw_input.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Ruta vacía" })),
-        )
+        let Some(target) = target.filter(|p| p.is_file()) else {
+            let ws_name = ws_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "proyecto".to_string());
+            let (total_files, tree_html) = if want_tree {
+                let listing = workspace::list_directory_html(&ws_dir, &ws_dir, None, false);
+                (Some(listing.total_entries()), Some(listing.html))
+            } else {
+                (None, None)
+            };
+            return Json(ApiDocResponse {
+                file_path: String::new(),
+                file_name: String::new(),
+                rel_path: "Sin .md".to_string(),
+                total_files,
+                tree_html,
+                html: build_empty_markdown_html(&ws_name),
+                toc: Vec::new(),
+                title: None,
+            })
             .into_response();
-    }
+        };
 
-    let canonical = workspace::clean_canonical_path(Path::new(raw_input));
-    if !canonical.is_dir() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("No existe el directorio '{}'", raw_input) })),
-        )
-            .into_response();
-    }
-
-    let scan = workspace::scan_markdown_workspace(&canonical, 8, 1500);
-    let default_md = workspace::pick_default_markdown_file(&scan.files, &canonical);
-
-    if let Ok(mut ws_lock) = state.workspace_dir.write() {
-        *ws_lock = canonical.clone();
-    }
-    if let Ok(mut init_lock) = state.initial_file.write() {
-        *init_lock = default_md.clone();
-    }
-    if let Ok(mut wf) = state.watched_files.lock() {
-        wf.clear();
-        if let Some(ref f) = default_md {
-            if let Some(sig) = compute_file_sha1(f) {
-                wf.insert(f.clone(), sig);
+        if let Some(sig) = compute_file_sha1(&target) {
+            if let Ok(mut map) = state.watched_files.lock() {
+                map.insert(target.clone(), sig);
             }
         }
-    }
 
-    if state.record_daemon_flag {
-        let port = state.bound_port.load(Ordering::Relaxed);
-        if port != 0 {
-            write_daemon_info(&canonical, port);
-        }
-    }
-
-    let ws_str = canonical.to_string_lossy().to_string();
-    let ws_name = canonical
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| ws_str.clone());
-
-    if let Some(target) = default_md.filter(|p| p.is_file()) {
         let raw = fs::read_to_string(&target).unwrap_or_default();
-        let base_dir = target.parent().unwrap_or(&canonical);
+        let base_dir = target.parent().unwrap_or(&ws_dir);
         let rendered = markdown::render_markdown_document(&raw, base_dir);
         let file_str = target.to_string_lossy().to_string();
         let file_name = target
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let rel_raw = workspace::normalize_rel_path(&canonical, &target);
+        let rel_raw = workspace::normalize_rel_path(&ws_dir, &target);
         let rel_path = if rel_raw.is_empty() {
             file_name.clone()
         } else {
             rel_raw
         };
 
-        Json(SetWorkspaceHomeResponse {
-            ok: true,
-            workspace_dir: ws_str,
-            workspace_name: ws_name,
-            file_path: file_str.clone(),
+        let (total_files, tree_html) = if want_tree {
+            let listing = workspace::list_directory_html(&ws_dir, &ws_dir, Some(&target), true);
+            (Some(listing.total_entries()), Some(listing.html))
+        } else {
+            (None, None)
+        };
+
+        Json(ApiDocResponse {
+            file_path: file_str,
             file_name,
             rel_path,
-            total_files: scan.files.len(),
-            tree_html: workspace::render_tree_nodes_html(&scan.children, &file_str),
+            total_files,
+            tree_html,
             html: rendered.html,
             toc: rendered.toc,
             title: rendered.title,
         })
         .into_response()
-    } else {
-        Json(SetWorkspaceHomeResponse {
-            ok: true,
-            workspace_dir: ws_str,
-            workspace_name: ws_name.clone(),
-            file_path: String::new(),
-            file_name: String::new(),
-            rel_path: "Sin .md".to_string(),
-            total_files: scan.files.len(),
-            tree_html: workspace::render_tree_nodes_html(&scan.children, ""),
-            html: build_empty_markdown_html(&ws_name),
-            toc: Vec::new(),
-            title: None,
-        })
-        .into_response()
+    })
+    .await;
+
+    match res {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Error al cargar documento" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_set_workspace_home_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<SetWorkspaceHomePayload>,
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let raw_input = payload.path.trim();
+        if raw_input.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Ruta vacía" })),
+            )
+                .into_response();
+        }
+
+        let canonical = workspace::clean_canonical_path(Path::new(raw_input));
+        if !canonical.is_dir() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("No existe el directorio '{}'", raw_input) })),
+            )
+                .into_response();
+        }
+
+        let default_md = workspace::pick_shallow_default_markdown_file(&canonical);
+        let root_listing = workspace::list_directory_html(
+            &canonical,
+            &canonical,
+            default_md.as_deref(),
+            true,
+        );
+
+        if let Ok(mut ws_lock) = state.workspace_dir.write() {
+            *ws_lock = canonical.clone();
+        }
+        if let Ok(mut init_lock) = state.initial_file.write() {
+            *init_lock = default_md.clone();
+        }
+        if let Ok(mut wf) = state.watched_files.lock() {
+            wf.clear();
+            if let Some(ref f) = default_md {
+                if let Some(sig) = compute_file_sha1(f) {
+                    wf.insert(f.clone(), sig);
+                }
+            }
+        }
+
+        if state.record_daemon_flag {
+            let port = state.bound_port.load(Ordering::Relaxed);
+            if port != 0 {
+                write_daemon_info(&canonical, port);
+            }
+        }
+
+        let ws_str = canonical.to_string_lossy().to_string();
+        let ws_name = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| ws_str.clone());
+
+        if let Some(target) = default_md.filter(|p| p.is_file()) {
+            let raw = fs::read_to_string(&target).unwrap_or_default();
+            let base_dir = target.parent().unwrap_or(&canonical);
+            let rendered = markdown::render_markdown_document(&raw, base_dir);
+            let file_str = target.to_string_lossy().to_string();
+            let file_name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let rel_raw = workspace::normalize_rel_path(&canonical, &target);
+            let rel_path = if rel_raw.is_empty() {
+                file_name.clone()
+            } else {
+                rel_raw
+            };
+
+            Json(SetWorkspaceHomeResponse {
+                ok: true,
+                workspace_dir: ws_str,
+                workspace_name: ws_name,
+                file_path: file_str,
+                file_name,
+                rel_path,
+                total_files: root_listing.total_entries(),
+                tree_html: root_listing.html,
+                html: rendered.html,
+                toc: rendered.toc,
+                title: rendered.title,
+            })
+            .into_response()
+        } else {
+            Json(SetWorkspaceHomeResponse {
+                ok: true,
+                workspace_dir: ws_str,
+                workspace_name: ws_name.clone(),
+                file_path: String::new(),
+                file_name: String::new(),
+                rel_path: "Sin .md".to_string(),
+                total_files: root_listing.total_entries(),
+                tree_html: root_listing.html,
+                html: build_empty_markdown_html(&ws_name),
+                toc: Vec::new(),
+                title: None,
+            })
+            .into_response()
+        }
+    })
+    .await;
+
+    match res {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Error al cambiar Home" })),
+        )
+            .into_response(),
     }
 }
 
@@ -2091,8 +2240,7 @@ fn resolve_initial_target(target_arg: Option<&str>, explicit_workspace: Option<&
     let canonical = workspace::clean_canonical_path(&raw);
 
     if canonical.is_dir() {
-        let scan = workspace::scan_markdown_workspace(&canonical, 8, 1500);
-        let initial = workspace::pick_default_markdown_file(&scan.files, &canonical);
+        let initial = workspace::pick_shallow_default_markdown_file(&canonical);
         return (initial, canonical, true);
     }
 
@@ -2412,7 +2560,7 @@ fn main() {
             let _ = std::thread::Builder::new()
                 .name("mdv-fs-watch".into())
                 .spawn(move || {
-                    let mut last_count: Option<usize> = None;
+                    let mut last_sig: Option<u64> = None;
                     let mut last_ws: Option<PathBuf> = None;
                     let mut tick_num: u32 = 0;
                     loop {
@@ -2445,27 +2593,24 @@ fn main() {
                             let _ = st.reload_tx.send(payload);
                         }
 
-                        // 2. Check workspace Markdown file count (every ~4.9s on this dedicated thread)
+                        // 2. Check shallow root workspace directory signature (every ~4.9s, zero recursive walk!)
                         let cur_ws = st.workspace_dir();
                         if last_ws.as_ref() != Some(&cur_ws) {
                             last_ws = Some(cur_ws.clone());
-                            last_count = None;
+                            last_sig = None;
                         }
                         tick_num = tick_num.wrapping_add(1);
-                        if last_count.is_none() || tick_num % 14 == 0 {
-                            let count =
-                                workspace::scan_markdown_workspace(&cur_ws, 8, 1500)
-                                    .files
-                                    .len();
-                            if let Some(prev) = last_count {
-                                if count != prev {
+                        if last_sig.is_none() || tick_num % 14 == 0 {
+                            let sig = workspace::shallow_dir_signature(&cur_ws);
+                            if let Some(prev) = last_sig {
+                                if sig != prev {
                                     let payload =
                                         serde_json::json!({ "file": null, "reason": "tree" })
                                             .to_string();
                                     let _ = st.reload_tx.send(payload);
                                 }
                             }
-                            last_count = Some(count);
+                            last_sig = Some(sig);
                         }
                     }
                 });
@@ -2499,6 +2644,8 @@ fn main() {
                 get(api_get_clipboard_handler).post(api_set_clipboard_handler),
             )
             .route("/api/task-worktrees", get(api_task_worktrees_handler))
+            .route("/api/tree", get(api_tree_handler))
+            .route("/api/tree-search", get(api_tree_search_handler))
             .route("/api/doc", get(api_doc_handler))
             .route("/api/prefs", post(api_prefs_handler))
             .route("/api/app-quit", post(api_app_quit_handler))

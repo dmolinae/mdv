@@ -1574,9 +1574,12 @@
           btnFiles?.classList.add('is-active');
           localStorage.setItem('mdv-hide-files', '0');
         }
-        if (data.treeHtml !== undefined && fileListEl) {
+        if (typeof data.treeHtml === 'string' && fileListEl) {
+          resetTreeSearchSnapshot();
           fileListEl.innerHTML = data.treeHtml;
-          if (fileFilterEl?.value) applyFileTreeFilter(fileFilterEl.value);
+          if (fileFilterEl?.value) {
+            fileFilterEl.value = '';
+          }
         }
 
         initCarouselsForPane(mp);
@@ -3434,7 +3437,13 @@
     }
     if (treeCursorEl.classList.contains('mdv-folder-summary')) {
       const det = treeCursorEl.closest('details.mdv-folder-details');
-      if (det) det.open = !det.open;
+      if (det) {
+        const nextOpen = !det.open;
+        det.open = nextOpen;
+        if (nextOpen && det.getAttribute('data-loaded') !== '1') {
+          await ensureFolderLoaded(det);
+        }
+      }
       return;
     }
     if (treeCursorEl.classList.contains('mdv-file-item')) {
@@ -3810,11 +3819,136 @@
   fontPtSelect?.addEventListener('change', (e) => applyFontPt(Number(e.target.value), true));
   termFontSelect?.addEventListener('change', (e) => applyTermFont(e.target.value, true));
   themeSelect?.addEventListener('change', (e) => applyTheme(e.target.value, true));
+  let savedTreeFragment = null;
+  let treeSearchTimer = null;
+  let treeSearchAbort = null;
+  let treeSearchActive = false;
+
+  function resetTreeSearchSnapshot() {
+    clearTimeout(treeSearchTimer);
+    treeSearchTimer = null;
+    if (treeSearchAbort) {
+      try { treeSearchAbort.abort(); } catch {}
+      treeSearchAbort = null;
+    }
+    savedTreeFragment = null;
+    treeSearchActive = false;
+  }
+
+  async function ensureFolderLoaded(det, { force = false } = {}) {
+    if (!det) return;
+    const dirFull = det.getAttribute('data-dir-full');
+    if (!dirFull) return;
+    if (!force) {
+      if (det.getAttribute('data-loaded') === '1') return;
+      if (det._loadingPromise) return det._loadingPromise;
+    }
+
+    const ul = det.querySelector(':scope > ul.mdv-folder-children');
+    if (!ul) return;
+    if (!force && ul.children.length === 0) {
+      ul.innerHTML = '<li class="mdv-tree-loading">Cargando...</li>';
+    }
+
+    const activeFile = activeMdPane()?.filePath || '';
+    const p = (async () => {
+      try {
+        const res = await fetch(
+          `/api/tree?dir=${encodeURIComponent(dirFull)}&active=${encodeURIComponent(activeFile)}&_t=${Date.now()}`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok) {
+          ul.innerHTML = '<li class="mdv-tree-empty">No se pudo leer la carpeta</li>';
+          return;
+        }
+        const data = await res.json();
+        if (!data?.ok) {
+          ul.innerHTML = '<li class="mdv-tree-empty">No se pudo leer la carpeta</li>';
+          return;
+        }
+        ul.innerHTML = data.html || '';
+        det.setAttribute('data-loaded', '1');
+        const cntEl = det.querySelector(':scope > summary > .mdv-folder-count');
+        if (cntEl && typeof data.totalEntries === 'number') {
+          cntEl.textContent = String(data.totalEntries);
+          cntEl.hidden = false;
+        }
+        updateFileTreeMarkers({ revealActive: false });
+      } catch {
+        ul.innerHTML = '<li class="mdv-tree-empty">Error al leer carpeta</li>';
+      } finally {
+        det._loadingPromise = null;
+      }
+    })();
+
+    det._loadingPromise = p;
+    return p;
+  }
+
+  fileListEl?.addEventListener(
+    'toggle',
+    (e) => {
+      const det = e.target;
+      if (det instanceof HTMLDetailsElement && det.classList.contains('mdv-folder-details') && det.open) {
+        if (det.getAttribute('data-loaded') !== '1') {
+          ensureFolderLoaded(det);
+        }
+      }
+    },
+    true
+  );
+
+  async function refreshFolderTreePreservingOpen() {
+    if (!fileListEl) return 0;
+    if (treeSearchActive && fileFilterEl?.value?.trim()) {
+      applyFileTreeFilter(fileFilterEl.value);
+      return Number(totalFilesEl?.textContent || 0);
+    }
+
+    const openDirPaths = Array.from(fileListEl.querySelectorAll('details.mdv-folder-details[open]'))
+      .map((d) => d.getAttribute('data-dir-full'))
+      .filter(Boolean);
+
+    const activeFile = activeMdPane()?.filePath || '';
+    try {
+      const res = await fetch(`/api/tree?active=${encodeURIComponent(activeFile)}&_t=${Date.now()}`, {
+        cache: 'no-store'
+      });
+      if (!res.ok) return Number(totalFilesEl?.textContent || 0);
+      const data = await res.json();
+      if (!data?.ok) return Number(totalFilesEl?.textContent || 0);
+
+      resetTreeSearchSnapshot();
+      fileListEl.innerHTML = data.html || '';
+      if (totalFilesEl && typeof data.totalEntries === 'number') {
+        totalFilesEl.textContent = String(data.totalEntries);
+      }
+
+      // Restore previously opened folders in top-down order so nested open folders also reload cleanly
+      for (const dirPath of openDirPaths) {
+        const matchDet = Array.from(fileListEl.querySelectorAll('details.mdv-folder-details')).find(
+          (d) => d.getAttribute('data-dir-full') === dirPath
+        );
+        if (matchDet) {
+          matchDet.open = true;
+          if (matchDet.getAttribute('data-loaded') !== '1') {
+            await ensureFolderLoaded(matchDet);
+          }
+        }
+      }
+      updateFileTreeMarkers({ revealActive: false });
+      return typeof data.totalEntries === 'number' ? data.totalEntries : 0;
+    } catch {
+      return Number(totalFilesEl?.textContent || 0);
+    }
+  }
+
   async function refreshMarkdownList({ announce = true } = {}) {
+    const countNum = await refreshFolderTreePreservingOpen();
     const mp = activeMdPane();
-    if (!mp) return;
-    await loadDocumentInPane(mp.id, mp.filePath || '', { preserveScroll: true, isLiveReload: false });
-    const countNum = Number(totalFilesEl?.textContent || 0);
+    if (mp) {
+      await loadDocumentInPane(mp.id, mp.filePath || '', { preserveScroll: true, isLiveReload: false });
+    }
     if (countNum >= 1 && document.body.classList.contains('hide-files')) {
       document.body.classList.remove('hide-files');
       btnFiles?.classList.add('is-active');
@@ -3822,7 +3956,7 @@
       requestAnimationFrame(() => fitAllTerminals());
     }
     if (announce) {
-      showToast(`Listado Markdown actualizado (${countNum})`);
+      showToast('Explorador Markdown actualizado');
     }
   }
 
@@ -3856,34 +3990,87 @@
     toggleHelpModal();
   });
 
-  // File Tree Expand / Collapse & Filter
-  expandTreeBtn?.addEventListener('click', () => {
-    fileListEl?.querySelectorAll('details.mdv-folder-details').forEach((d) => (d.open = true));
+  // File Tree Expand / Collapse & Quick Search Filter
+  expandTreeBtn?.addEventListener('click', async () => {
+    if (!fileListEl) return;
+    // Expand currently visible closed folders one level at a time (capped to keep large Home dirs instant)
+    const closedVisible = Array.from(fileListEl.querySelectorAll('details.mdv-folder-details:not([open])'))
+      .filter((d) => {
+        const parentDet = d.parentElement?.closest('details.mdv-folder-details');
+        return !parentDet || parentDet.open;
+      })
+      .slice(0, 20);
+    for (const det of closedVisible) {
+      det.open = true;
+    }
+    await Promise.all(
+      closedVisible
+        .filter((d) => d.getAttribute('data-loaded') !== '1')
+        .map((d) => ensureFolderLoaded(d))
+    );
   });
   collapseTreeBtn?.addEventListener('click', () => {
-    fileListEl?.querySelectorAll('details.mdv-folder-details').forEach((d) => (d.open = false));
+    fileListEl?.querySelectorAll('details.mdv-folder-details[open]').forEach((d) => {
+      d.open = false;
+    });
   });
 
   function applyFileTreeFilter(rawFilter) {
     if (!fileListEl) return;
-    const q = (rawFilter || '').trim().toLowerCase();
-    fileListEl.querySelectorAll('.mdv-file-item').forEach((li) => {
-      const rel = li.getAttribute('data-rel-path') || '';
-      li.hidden = q ? !rel.includes(q) : false;
-    });
-    const dirs = Array.from(fileListEl.querySelectorAll('.mdv-tree-dir')).reverse();
-    dirs.forEach((dirLi) => {
-      const hasVisibleFile = Boolean(dirLi.querySelector('.mdv-file-item:not([hidden])'));
-      dirLi.hidden = q ? !hasVisibleFile : false;
-      if (q && hasVisibleFile) {
-        const det = dirLi.querySelector(':scope > details.mdv-folder-details');
-        if (det) det.open = true;
-      }
-    });
-    if (focusZone === 'files') {
-      const items = getNavigableTreeItems();
-      setTreeCursor(items[0] || null);
+    const q = (rawFilter || '').trim();
+    clearTimeout(treeSearchTimer);
+    if (treeSearchAbort) {
+      try { treeSearchAbort.abort(); } catch {}
+      treeSearchAbort = null;
     }
+
+    if (!q) {
+      if (treeSearchActive && savedTreeFragment) {
+        fileListEl.replaceChildren(savedTreeFragment);
+        savedTreeFragment = null;
+        treeSearchActive = false;
+        updateFileTreeMarkers({ revealActive: false });
+      }
+      if (focusZone === 'files') {
+        const items = getNavigableTreeItems();
+        setTreeCursor(items[0] || null);
+      }
+      return;
+    }
+
+    if (!treeSearchActive) {
+      savedTreeFragment = document.createDocumentFragment();
+      while (fileListEl.firstChild) {
+        savedTreeFragment.appendChild(fileListEl.firstChild);
+      }
+      treeSearchActive = true;
+    }
+
+    fileListEl.innerHTML = '<li class="mdv-tree-loading">Buscando...</li>';
+    treeSearchTimer = setTimeout(async () => {
+      const ctrl = new AbortController();
+      treeSearchAbort = ctrl;
+      const activeFile = activeMdPane()?.filePath || '';
+      try {
+        const res = await fetch(
+          `/api/tree-search?q=${encodeURIComponent(q)}&active=${encodeURIComponent(activeFile)}&_t=${Date.now()}`,
+          { cache: 'no-store', signal: ctrl.signal }
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        if (ctrl.signal.aborted || !treeSearchActive) return;
+        fileListEl.innerHTML = data?.html || '<li class="mdv-tree-empty">Sin coincidencias .md</li>';
+        updateFileTreeMarkers({ revealActive: false });
+        if (focusZone === 'files') {
+          const items = getNavigableTreeItems();
+          setTreeCursor(items[0] || null);
+        }
+      } catch (err) {
+        if (err?.name !== 'AbortError' && treeSearchActive) {
+          fileListEl.innerHTML = '<li class="mdv-tree-empty">Error al filtrar</li>';
+        }
+      }
+    }, 140);
   }
 
   fileFilterEl?.addEventListener('input', () => applyFileTreeFilter(fileFilterEl.value));
@@ -4787,8 +4974,14 @@
             e.preventDefault();
             if (treeCursorEl?.classList.contains('mdv-folder-summary')) {
               const det = treeCursorEl.closest('details.mdv-folder-details');
-              if (det && !det.open) det.open = true;
-              else moveTreeCursor(1);
+              if (det && !det.open) {
+                det.open = true;
+                if (det.getAttribute('data-loaded') !== '1') {
+                  await ensureFolderLoaded(det);
+                }
+              } else {
+                moveTreeCursor(1);
+              }
             } else {
               await activateTreeCursorItem({ stayInFiles: false });
             }
@@ -4804,7 +4997,8 @@
               }
             }
             {
-              const parentDet = treeCursorEl?.parentElement?.closest('details.mdv-folder-details');
+              const ownLi = treeCursorEl?.closest('li');
+              const parentDet = ownLi?.parentElement?.closest('details.mdv-folder-details');
               const parentSum = parentDet?.querySelector(':scope > summary.mdv-folder-summary');
               if (parentSum) setTreeCursor(parentSum);
             }
@@ -5122,7 +5316,7 @@
       .join('');
   }
 
-  function updateFileTreeMarkers() {
+  function updateFileTreeMarkers({ revealActive = true } = {}) {
     if (!fileListEl) return;
     const cur = activeMdPane();
     const focusedPath = cur?.filePath || '';
@@ -5138,7 +5332,7 @@
       if (isCur) activeLi = li;
     });
 
-    if (activeLi && focusZone !== 'files') {
+    if (revealActive && activeLi && focusZone !== 'files') {
       let parent = activeLi.parentElement;
       while (parent && parent !== fileListEl) {
         if (parent.matches('details.mdv-folder-details')) parent.open = true;
@@ -5163,14 +5357,6 @@
         ? Array.from(pane.article.querySelectorAll('details')).map((d) => d.open)
         : null;
 
-    const openFolders = fileListEl
-      ? new Set(
-          Array.from(fileListEl.querySelectorAll('.mdv-tree-dir'))
-            .filter((li) => li.querySelector(':scope > details.mdv-folder-details')?.open)
-            .map((li) => li.getAttribute('data-dir-path'))
-        )
-      : null;
-
     const queryParam = filePath ? `file=${encodeURIComponent(filePath)}&` : '';
     const res = await fetch(`/api/doc?${queryParam}_t=${Date.now()}`, {
       cache: 'no-store'
@@ -5194,15 +5380,8 @@
       totalFilesEl.textContent = String(data.totalFiles);
     }
 
-    if (data.treeHtml !== undefined && fileListEl) {
+    if (typeof data.treeHtml === 'string' && fileListEl && !treeSearchActive) {
       fileListEl.innerHTML = data.treeHtml;
-      if (openFolders && openFolders.size > 0) {
-        fileListEl.querySelectorAll('.mdv-tree-dir').forEach((li) => {
-          const det = li.querySelector(':scope > details.mdv-folder-details');
-          if (det && openFolders.has(li.getAttribute('data-dir-path'))) det.open = true;
-        });
-      }
-      if (fileFilterEl?.value) applyFileTreeFilter(fileFilterEl.value);
     }
 
     initCarouselsForPane(pane);
@@ -6747,10 +6926,7 @@
       try { payload = JSON.parse(ev.data || '{}'); } catch {}
 
       if (payload.reason === 'tree') {
-        const md = activeMdPane();
-        if (md) {
-          loadDocumentInPane(md.id, md.filePath || '', { preserveScroll: true, isLiveReload: false });
-        }
+        refreshFolderTreePreservingOpen();
         return;
       }
       const changed = payload.file;

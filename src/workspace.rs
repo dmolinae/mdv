@@ -18,13 +18,22 @@ pub struct FileEntry {
 }
 
 #[derive(Clone, Debug)]
-pub enum TreeNode {
-    File(FileEntry),
+pub struct DirEntryItem {
+    pub name: String,
+    pub rel_path: String,
+    pub full_path: PathBuf,
 }
 
-pub struct ScanResult {
-    pub children: Vec<TreeNode>,
-    pub files: Vec<FileEntry>,
+pub struct DirectoryListing {
+    pub dir_count: usize,
+    pub file_count: usize,
+    pub html: String,
+}
+
+impl DirectoryListing {
+    pub fn total_entries(&self) -> usize {
+        self.dir_count + self.file_count
+    }
 }
 
 fn is_ignored_dir_name(name: &str) -> bool {
@@ -130,7 +139,6 @@ fn is_ignored_dir_name(name: &str) -> bool {
             | "tmp"
             | "log"
             | "storage"
-            | "public"
             | "packs"
             | "worktrees"
             | ".worktrees"
@@ -143,7 +151,6 @@ fn is_ignored_dir_name(name: &str) -> bool {
             | "pgdata"
             | ".terraform"
             | ".direnv"
-            | "downloads"
             | "pictures"
             | "videos"
             | "music"
@@ -208,28 +215,342 @@ pub fn is_markdown_file(name: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-/// Level-order (BFS) Markdown workspace scanner so large directories like a user's personal folder
-/// (`~` or `C:\Users\<user>`) ALWAYS discover shallow `.md` files and project folders first without
-/// starving behind deep nested cache directories.
-pub fn scan_markdown_workspace(root_dir: &Path, max_depth: usize, max_files: usize) -> ScanResult {
+pub fn path_is_strict_ancestor(ancestor: &Path, descendant: &Path) -> bool {
+    if ancestor == descendant {
+        return false;
+    }
+    if let Ok(rel) = descendant.strip_prefix(ancestor) {
+        return !rel.as_os_str().is_empty();
+    }
+    #[cfg(windows)]
+    {
+        let a_str = ancestor.to_string_lossy().replace('\\', "/");
+        let a_trim = a_str.trim_end_matches('/');
+        let d_str = descendant.to_string_lossy().replace('\\', "/");
+        let d_trim = d_str.trim_end_matches('/');
+        if d_trim.len() > a_trim.len()
+            && d_trim[..a_trim.len()].eq_ignore_ascii_case(a_trim)
+            && d_trim.as_bytes().get(a_trim.len()) == Some(&b'/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_within_workspace(root_dir: &Path, candidate: &Path) -> bool {
+    if root_dir == candidate {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let r = root_dir.to_string_lossy().replace('\\', "/");
+        let c = candidate.to_string_lossy().replace('\\', "/");
+        if r.trim_end_matches('/').eq_ignore_ascii_case(c.trim_end_matches('/')) {
+            return true;
+        }
+    }
+    path_is_strict_ancestor(root_dir, candidate)
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let sa = a.to_string_lossy().replace('\\', "/");
+        let sb = b.to_string_lossy().replace('\\', "/");
+        if sa.eq_ignore_ascii_case(&sb) {
+            return true;
+        }
+    }
+    false
+}
+
+fn render_file_li(f: &FileEntry, active_file_path: &str, show_rel_prefix: bool) -> String {
+    let is_current = !active_file_path.is_empty()
+        && paths_match(Path::new(&f.full_path), Path::new(active_file_path));
+    let cur_cls = if is_current { " is-current" } else { "" };
+    let encoded = urlencoding::encode(&f.full_path);
+
+    let label_inner = if show_rel_prefix {
+        match f.rel_path.rsplit_once('/') {
+            Some((parent, leaf)) => format!(
+                r#"<span class="mdv-folder-prefix">{}/</span><span class="mdv-file-name">{}</span>"#,
+                escape_html_attr(parent),
+                escape_html_attr(leaf)
+            ),
+            None => format!(r#"<span class="mdv-file-name">{}</span>"#, escape_html_attr(&f.name)),
+        }
+    } else {
+        format!(r#"<span class="mdv-file-name">{}</span>"#, escape_html_attr(&f.name))
+    };
+
+    format!(
+        r#"<li class="mdv-file-item{cur}" data-file-path="{full}" data-rel-path="{rel_lower}">
+  <a href="/?file={encoded}" data-md-link title="{rel} (Alt+Clic abrir en nuevo Split)">
+    <svg class="mdv-file-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 1.75H4.25c-.69 0-1.25.56-1.25 1.25v10c0 .69.56 1.25 1.25 1.25h7.5c.69 0 1.25-.56 1.25-1.25V5.25L9.5 1.75Z"/><path d="M9.25 1.75V5.5H13"/></svg>
+    <span class="mdv-file-label">{label_inner}</span>
+  </a>
+  <button type="button" class="mdv-open-split-btn" data-open-in-split="{full}" title="Abrir en nuevo Split">
+    <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25h5.75v-11H1.75a.25.25 0 0 0-.25.25Zm7.25 10.75h5.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25h-5.5Z"/></svg>
+  </button>
+</li>"#,
+        cur = cur_cls,
+        full = escape_html_attr(&f.full_path),
+        rel_lower = escape_html_attr(&f.rel_path.to_lowercase()),
+        encoded = encoded,
+        rel = escape_html_attr(&f.rel_path),
+        label_inner = label_inner,
+    )
+}
+
+fn read_single_directory(root_dir: &Path, target_dir: &Path) -> (Vec<DirEntryItem>, Vec<FileEntry>) {
+    let mut subdirs: Vec<DirEntryItem> = Vec::new();
+    let mut md_files: Vec<FileEntry> = Vec::new();
+
+    let Ok(read_dir) = fs::read_dir(target_dir) else {
+        return (subdirs, md_files);
+    };
+
+    for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+
+        if file_type.is_dir() {
+            if is_ignored_dir_name(&name) {
+                continue;
+            }
+            subdirs.push(DirEntryItem {
+                rel_path: normalize_rel_path(root_dir, &path),
+                name,
+                full_path: path,
+            });
+        } else if file_type.is_file() {
+            if is_markdown_file(&name) {
+                md_files.push(FileEntry {
+                    rel_path: normalize_rel_path(root_dir, &path),
+                    full_path: path.to_string_lossy().to_string(),
+                    name,
+                });
+            }
+        } else if file_type.is_symlink() {
+            if is_markdown_file(&name) && path.is_file() {
+                md_files.push(FileEntry {
+                    rel_path: normalize_rel_path(root_dir, &path),
+                    full_path: path.to_string_lossy().to_string(),
+                    name,
+                });
+            } else if !is_ignored_dir_name(&name) && path.is_dir() {
+                subdirs.push(DirEntryItem {
+                    rel_path: normalize_rel_path(root_dir, &path),
+                    name,
+                    full_path: path,
+                });
+            }
+        }
+    }
+
+    // Sort regular folders first, then hidden dot-folders, both case-insensitively
+    subdirs.sort_by(|a, b| {
+        let a_dot = a.name.starts_with('.');
+        let b_dot = b.name.starts_with('.');
+        a_dot
+            .cmp(&b_dot)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    md_files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    (subdirs, md_files)
+}
+
+/// Fast single-level directory listing for the lazy folder explorer.
+/// Only reads `target_dir` itself (plus direct ancestor chain of `active_file` when `expand_active_ancestors` is true).
+pub fn list_directory_html(
+    root_dir: &Path,
+    target_dir: &Path,
+    active_file: Option<&Path>,
+    expand_active_ancestors: bool,
+) -> DirectoryListing {
+    list_directory_html_inner(root_dir, target_dir, active_file, expand_active_ancestors, 0)
+}
+
+fn list_directory_html_inner(
+    root_dir: &Path,
+    target_dir: &Path,
+    active_file: Option<&Path>,
+    expand_active_ancestors: bool,
+    depth: usize,
+) -> DirectoryListing {
+    let (subdirs, md_files) = read_single_directory(root_dir, target_dir);
+    let dir_count = subdirs.len();
+    let file_count = md_files.len();
+    let active_str = active_file
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    if dir_count == 0 && file_count == 0 {
+        let msg = if paths_match(root_dir, target_dir) {
+            "Sin carpetas ni archivos .md"
+        } else {
+            "Sin subcarpetas ni archivos .md"
+        };
+        return DirectoryListing {
+            dir_count: 0,
+            file_count: 0,
+            html: format!(r#"<li class="mdv-tree-empty">{}</li>"#, msg),
+        };
+    }
+
+    let mut out = String::new();
+
+    for d in &subdirs {
+        let should_expand = expand_active_ancestors
+            && depth < 10
+            && active_file
+                .map(|af| path_is_strict_ancestor(&d.full_path, af))
+                .unwrap_or(false);
+
+        let (open_attr, loaded_attr, count_html, inner_html) = if should_expand {
+            let child = list_directory_html_inner(
+                root_dir,
+                &d.full_path,
+                active_file,
+                true,
+                depth + 1,
+            );
+            (
+                " open",
+                "1",
+                format!(
+                    r#"<span class="mdv-folder-count">{}</span>"#,
+                    child.total_entries()
+                ),
+                child.html,
+            )
+        } else {
+            (
+                "",
+                "0",
+                r#"<span class="mdv-folder-count" hidden></span>"#.to_string(),
+                String::new(),
+            )
+        };
+
+        let (prefix_html, leaf_name) = match d.rel_path.rsplit_once('/') {
+            Some((parent, leaf)) => (
+                format!(
+                    r#"<span class="mdv-folder-prefix">{}/</span>"#,
+                    escape_html_attr(parent)
+                ),
+                escape_html_attr(leaf),
+            ),
+            None => (String::new(), escape_html_attr(&d.name)),
+        };
+
+        let full_str = d.full_path.to_string_lossy();
+        out.push_str(&format!(
+            r#"<li class="mdv-tree-dir" data-dir-path="{rel}" data-dir-full="{full}">
+  <details class="mdv-folder-details"{open} data-dir-full="{full}" data-dir-rel="{rel}" data-loaded="{loaded}">
+    <summary class="mdv-folder-summary" title="{rel}">
+      <svg class="mdv-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
+      <svg class="mdv-folder-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M1.75 2.5A1.75 1.75 0 0 0 0 4.25v7.5C0 12.716.784 13.5 1.75 13.5h12.5A1.75 1.75 0 0 0 16 11.75v-6A1.75 1.75 0 0 0 14.25 4H8.41a.25.25 0 0 1-.177-.073L6.94 2.634A1.75 1.75 0 0 0 5.703 2.5H1.75Z"/></svg>
+      <span class="mdv-folder-path">{prefix}<span class="mdv-folder-leaf">{leaf}</span></span>
+      {count_html}
+    </summary>
+    <ul class="mdv-folder-children">{inner}</ul>
+  </details>
+</li>"#,
+            rel = escape_html_attr(&d.rel_path),
+            full = escape_html_attr(&full_str),
+            open = open_attr,
+            loaded = loaded_attr,
+            prefix = prefix_html,
+            leaf = leaf_name,
+            count_html = count_html,
+            inner = inner_html,
+        ));
+    }
+
+    for f in &md_files {
+        out.push_str(&render_file_li(f, &active_str, false));
+    }
+
+    DirectoryListing {
+        dir_count,
+        file_count,
+        html: out,
+    }
+}
+
+/// Picks a default Markdown file in `root_dir` WITHOUT doing a deep recursive directory walk.
+/// Checks root-level `README.md`, then any root-level `.md`, then `docs/README.md`.
+pub fn pick_shallow_default_markdown_file(root_dir: &Path) -> Option<PathBuf> {
+    let (_subdirs, md_files) = read_single_directory(root_dir, root_dir);
+    if let Some(readme) = md_files.iter().find(|f| {
+        f.name.eq_ignore_ascii_case("readme.md") || f.name.eq_ignore_ascii_case("readme.markdown")
+    }) {
+        return Some(PathBuf::from(&readme.full_path));
+    }
+    if let Some(first_md) = md_files.first() {
+        return Some(PathBuf::from(&first_md.full_path));
+    }
+    for rel in ["docs/README.md", "docs/readme.md"] {
+        let candidate = root_dir.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Lightweight shallow signature of `root_dir` (1 single `read_dir`, zero recursion) for live-reload watcher.
+pub fn shallow_dir_signature(root_dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let (subdirs, md_files) = read_single_directory(root_dir, root_dir);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    subdirs.len().hash(&mut hasher);
+    for d in &subdirs {
+        d.name.hash(&mut hasher);
+    }
+    md_files.len().hash(&mut hasher);
+    for f in &md_files {
+        f.name.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Bounded BFS search used ONLY when the user types in the quick filter (`Ctrl+P`).
+pub fn search_markdown_files_html(
+    root_dir: &Path,
+    query: &str,
+    active_file_path: &str,
+    max_results: usize,
+) -> (usize, String) {
     use std::collections::VecDeque;
 
-    let mut files = Vec::new();
+    let q_low = query.trim().to_lowercase();
+    if q_low.is_empty() {
+        return (0, String::new());
+    }
+
+    let mut matches: Vec<FileEntry> = Vec::new();
     let mut visited_entries: usize = 0;
-    const MAX_VISITED_ENTRIES: usize = 65_000;
+    const MAX_VISITED_ENTRIES: usize = 12_000;
+    const MAX_DEPTH: usize = 6;
 
     let mut seen_symlink_dirs: HashSet<PathBuf> = HashSet::new();
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
     queue.push_back((root_dir.to_path_buf(), 0));
 
     while let Some((current_dir, depth)) = queue.pop_front() {
-        if depth > max_depth || files.len() >= max_files {
+        if depth > MAX_DEPTH || matches.len() >= max_results || visited_entries >= MAX_VISITED_ENTRIES {
             break;
         }
-        if depth > 0 && visited_entries >= MAX_VISITED_ENTRIES {
-            break;
-        }
-
         let Ok(read_dir) = fs::read_dir(&current_dir) else {
             continue;
         };
@@ -239,7 +560,7 @@ pub fn scan_markdown_workspace(root_dir: &Path, max_depth: usize, max_files: usi
 
         for entry in read_dir.flatten() {
             visited_entries += 1;
-            if depth > 0 && visited_entries > MAX_VISITED_ENTRIES {
+            if visited_entries > MAX_VISITED_ENTRIES {
                 break;
             }
             let Ok(file_type) = entry.file_type() else {
@@ -249,10 +570,9 @@ pub fn scan_markdown_workspace(root_dir: &Path, max_depth: usize, max_files: usi
             let path = entry.path();
 
             if file_type.is_dir() {
-                if is_ignored_dir_name(&name) {
-                    continue;
+                if !is_ignored_dir_name(&name) {
+                    subdirs.push((name, path));
                 }
-                subdirs.push((name, path));
             } else if file_type.is_file() {
                 if is_markdown_file(&name) {
                     md_files.push((name, path));
@@ -271,19 +591,20 @@ pub fn scan_markdown_workspace(root_dir: &Path, max_depth: usize, max_files: usi
 
         md_files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
         for (f_name, f_path) in md_files {
-            if files.len() >= max_files {
-                break;
+            let rel_path = normalize_rel_path(root_dir, &f_path);
+            if rel_path.to_lowercase().contains(&q_low) {
+                matches.push(FileEntry {
+                    name: f_name,
+                    rel_path,
+                    full_path: f_path.to_string_lossy().to_string(),
+                });
+                if matches.len() >= max_results {
+                    break;
+                }
             }
-            files.push(FileEntry {
-                name: f_name,
-                rel_path: normalize_rel_path(root_dir, &f_path),
-                full_path: f_path.to_string_lossy().to_string(),
-            });
         }
 
-        if depth < max_depth && files.len() < max_files && visited_entries < MAX_VISITED_ENTRIES {
-            // Visit regular folders before hidden dot-folders at the same depth so project folders
-            // (`code/`, `Documents/`, `Desktop/`, `docs/`) get priority over deep `.config` trees.
+        if depth < MAX_DEPTH && matches.len() < max_results && visited_entries < MAX_VISITED_ENTRIES {
             subdirs.sort_by(|a, b| {
                 let a_dot = a.0.starts_with('.');
                 let b_dot = b.0.starts_with('.');
@@ -297,143 +618,18 @@ pub fn scan_markdown_workspace(root_dir: &Path, max_depth: usize, max_files: usi
         }
     }
 
-    files.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
-    let children: Vec<TreeNode> = files.iter().cloned().map(TreeNode::File).collect();
-
-    ScanResult { children, files }
-}
-
-pub fn render_tree_nodes_html(nodes: &[TreeNode], active_file_path: &str) -> String {
-    fn flatten_files<'a>(nodes: &'a [TreeNode], acc: &mut Vec<&'a FileEntry>) {
-        for n in nodes {
-            match n {
-                TreeNode::File(f) => acc.push(f),
-            }
-        }
+    if matches.is_empty() {
+        return (
+            0,
+            r#"<li class="mdv-tree-empty">Sin coincidencias .md</li>"#.to_string(),
+        );
     }
 
-    fn render_file_li(f: &FileEntry, active_file_path: &str) -> String {
-        let is_current = f.full_path == active_file_path;
-        let cur_cls = if is_current { " is-current" } else { "" };
-        let encoded = urlencoding::encode(&f.full_path);
-        format!(
-            r#"<li class="mdv-file-item{cur}" data-file-path="{full}" data-rel-path="{rel_lower}">
-  <a href="/?file={encoded}" data-md-link title="{rel} (Alt+Clic abrir en nuevo Split)">
-    <span class="mdv-file-label">{name}</span>
-  </a>
-  <button type="button" class="mdv-open-split-btn" data-open-in-split="{full}" title="Abrir en nuevo Split">
-    <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25h5.75v-11H1.75a.25.25 0 0 0-.25.25Zm7.25 10.75h5.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25h-5.5Z"/></svg>
-  </button>
-</li>"#,
-            cur = cur_cls,
-            full = escape_html_attr(&f.full_path),
-            rel_lower = escape_html_attr(&f.rel_path.to_lowercase()),
-            encoded = encoded,
-            rel = escape_html_attr(&f.rel_path),
-            name = escape_html_attr(&f.name),
-        )
+    let mut html = String::new();
+    for f in &matches {
+        html.push_str(&render_file_li(f, active_file_path, true));
     }
-
-    let mut all_files = Vec::new();
-    flatten_files(nodes, &mut all_files);
-
-    let mut root_files: Vec<&FileEntry> = Vec::new();
-    let mut groups: std::collections::BTreeMap<String, (String, Vec<&FileEntry>)> =
-        std::collections::BTreeMap::new();
-
-    for f in all_files {
-        if let Some((dir_rel, _)) = f.rel_path.rsplit_once('/') {
-            let key = dir_rel.to_lowercase();
-            groups
-                .entry(key)
-                .or_insert_with(|| (dir_rel.to_string(), Vec::new()))
-                .1
-                .push(f);
-        } else {
-            root_files.push(f);
-        }
-    }
-
-    root_files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-
-    let mut out = String::new();
-    for f in &root_files {
-        out.push_str(&render_file_li(f, active_file_path));
-    }
-
-    let total_groups = groups.len();
-    for (_, (dir_rel, mut group_files)) in groups {
-        group_files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        let contains_active = group_files.iter().any(|f| f.full_path == active_file_path);
-        let open_attr = if contains_active || total_groups <= 14 {
-            " open"
-        } else {
-            ""
-        };
-
-        let (prefix_html, leaf_name) = match dir_rel.rsplit_once('/') {
-            Some((parent, leaf)) => (
-                format!(
-                    r#"<span class="mdv-folder-prefix">{}/</span>"#,
-                    escape_html_attr(parent)
-                ),
-                escape_html_attr(leaf),
-            ),
-            None => (String::new(), escape_html_attr(&dir_rel)),
-        };
-
-        let mut inner = String::new();
-        for f in &group_files {
-            inner.push_str(&render_file_li(f, active_file_path));
-        }
-
-        out.push_str(&format!(
-            r#"<li class="mdv-tree-dir mdv-file-group" data-dir-path="{rel}">
-  <details class="mdv-folder-details"{open}>
-    <summary class="mdv-folder-summary" title="{rel}">
-      <svg class="mdv-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
-      <span class="mdv-folder-path">{prefix}<span class="mdv-folder-leaf">{leaf}</span></span>
-      <span class="mdv-folder-count">{count}</span>
-    </summary>
-    <ul class="mdv-group-files">{inner}</ul>
-  </details>
-</li>"#,
-            rel = escape_html_attr(&dir_rel),
-            open = open_attr,
-            prefix = prefix_html,
-            leaf = leaf_name,
-            count = group_files.len(),
-            inner = inner,
-        ));
-    }
-
-    out
-}
-
-pub fn pick_default_markdown_file(files: &[FileEntry], root_dir: &Path) -> Option<PathBuf> {
-    if files.is_empty() {
-        return None;
-    }
-    if let Some(root_readme) = files.iter().find(|f| {
-        Path::new(&f.full_path).parent() == Some(root_dir)
-            && (f.name.eq_ignore_ascii_case("readme.md") || f.name.eq_ignore_ascii_case("readme.markdown"))
-    }) {
-        return Some(PathBuf::from(&root_readme.full_path));
-    }
-    if let Some(root_md) = files
-        .iter()
-        .find(|f| Path::new(&f.full_path).parent() == Some(root_dir))
-    {
-        return Some(PathBuf::from(&root_md.full_path));
-    }
-    if let Some(any_readme) = files
-        .iter()
-        .filter(|f| f.name.eq_ignore_ascii_case("readme.md") || f.name.eq_ignore_ascii_case("readme.markdown"))
-        .min_by_key(|f| f.rel_path.matches('/').count())
-    {
-        return Some(PathBuf::from(&any_readme.full_path));
-    }
-    Some(PathBuf::from(&files[0].full_path))
+    (matches.len(), html)
 }
 
 fn contains_exact_task_code(haystack: &str, code_upper: &str) -> bool {
