@@ -3898,7 +3898,7 @@
     true
   );
 
-  async function refreshFolderTreePreservingOpen() {
+  async function refreshFolderTreePreservingOpen({ forceRefresh = false } = {}) {
     if (!fileListEl) return 0;
     if (treeSearchActive && fileFilterEl?.value?.trim()) {
       applyFileTreeFilter(fileFilterEl.value);
@@ -3910,8 +3910,9 @@
       .filter(Boolean);
 
     const activeFile = activeMdPane()?.filePath || '';
+    const refreshQs = forceRefresh ? 'refresh=1&' : '';
     try {
-      const res = await fetch(`/api/tree?active=${encodeURIComponent(activeFile)}&_t=${Date.now()}`, {
+      const res = await fetch(`/api/tree?${refreshQs}active=${encodeURIComponent(activeFile)}&_t=${Date.now()}`, {
         cache: 'no-store'
       });
       if (!res.ok) return Number(totalFilesEl?.textContent || 0);
@@ -3944,7 +3945,7 @@
   }
 
   async function refreshMarkdownList({ announce = true } = {}) {
-    const countNum = await refreshFolderTreePreservingOpen();
+    const countNum = await refreshFolderTreePreservingOpen({ forceRefresh: true });
     const mp = activeMdPane();
     if (mp) {
       await loadDocumentInPane(mp.id, mp.filePath || '', { preserveScroll: true, isLiveReload: false });

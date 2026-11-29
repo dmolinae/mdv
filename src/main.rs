@@ -470,6 +470,7 @@ struct DocQuery {
 struct TreeQuery {
     dir: Option<String>,
     active: Option<String>,
+    refresh: Option<u8>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1046,7 +1047,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.19.1"></script>
+  <script src="/assets/app.js?v=2.19.2"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -1110,6 +1111,9 @@ async fn api_tree_handler(
     Query(q): Query<TreeQuery>,
 ) -> Response {
     let res = tokio::task::spawn_blocking(move || {
+        if q.refresh == Some(1) {
+            workspace::clear_markdown_dir_cache();
+        }
         let ws_dir = state.workspace_dir();
         let raw_dir = q.dir.as_deref().map(str::trim).unwrap_or("");
         let target_dir = if raw_dir.is_empty() {
@@ -1318,6 +1322,7 @@ async fn api_set_workspace_home_handler(
                 .into_response();
         }
 
+        workspace::clear_markdown_dir_cache();
         let default_md = workspace::pick_shallow_default_markdown_file(&canonical);
         let root_listing = workspace::list_directory_html(
             &canonical,
@@ -2615,6 +2620,7 @@ fn main() {
                             let sig = workspace::shallow_dir_signature(&cur_ws);
                             if let Some(prev) = last_sig {
                                 if sig != prev {
+                                    workspace::clear_markdown_dir_cache();
                                     let payload =
                                         serde_json::json!({ "file": null, "reason": "tree" })
                                             .to_string();

@@ -2,6 +2,11 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Mutex, OnceLock,
+};
+use std::time::{Duration, Instant};
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -151,6 +156,12 @@ fn is_ignored_dir_name(name: &str) -> bool {
             | "pgdata"
             | ".terraform"
             | ".direnv"
+            | ".mypy_cache"
+            | ".pytest_cache"
+            | ".ruff_cache"
+            | ".tox"
+            | ".parcel-cache"
+            | ".angular"
             | "pictures"
             | "videos"
             | "music"
@@ -368,8 +379,196 @@ fn read_single_directory(root_dir: &Path, target_dir: &Path) -> (Vec<DirEntryIte
     (subdirs, md_files)
 }
 
+static HAS_MD_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, bool)>>> = OnceLock::new();
+const HAS_MD_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn has_md_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, bool)>> {
+    HAS_MD_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn clear_markdown_dir_cache() {
+    if let Ok(mut map) = has_md_cache().lock() {
+        map.clear();
+    }
+}
+
+fn cache_lookup_has_md(dir: &Path) -> Option<bool> {
+    let guard = has_md_cache().lock().ok()?;
+    let (ts, val) = guard.get(dir)?;
+    if ts.elapsed() <= HAS_MD_CACHE_TTL {
+        Some(*val)
+    } else {
+        None
+    }
+}
+
+fn cache_store_positive_chain(start_dir: &Path, found_in_dir: &Path) {
+    let Ok(mut map) = has_md_cache().lock() else {
+        return;
+    };
+    if map.len() > 8_192 {
+        map.clear();
+    }
+    let now = Instant::now();
+    let mut cur = found_in_dir;
+    loop {
+        map.insert(cur.to_path_buf(), (now, true));
+        if paths_match(cur, start_dir) {
+            break;
+        }
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    map.insert(start_dir.to_path_buf(), (now, true));
+}
+
+fn cache_store_negative(dir: &Path) {
+    let Ok(mut map) = has_md_cache().lock() else {
+        return;
+    };
+    if map.len() > 8_192 {
+        map.clear();
+    }
+    map.insert(dir.to_path_buf(), (Instant::now(), false));
+}
+
+/// Short-circuiting BFS check: returns `true` the instant ANY `.md`/`.markdown` file is found
+/// inside `start_dir` or its non-ignored descendants, and `false` if none exist.
+fn probe_dir_contains_markdown(start_dir: &Path) -> bool {
+    use std::collections::VecDeque;
+
+    if let Some(cached) = cache_lookup_has_md(start_dir) {
+        return cached;
+    }
+
+    const MAX_PROBE_DEPTH: usize = 8;
+    const MAX_PROBE_ENTRIES: usize = 6_000;
+
+    let mut visited_entries: usize = 0;
+    let mut seen_symlinks: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((start_dir.to_path_buf(), 0));
+
+    while let Some((cur_dir, depth)) = queue.pop_front() {
+        if depth > MAX_PROBE_DEPTH || visited_entries >= MAX_PROBE_ENTRIES {
+            break;
+        }
+        if depth > 0 {
+            if let Some(true) = cache_lookup_has_md(&cur_dir) {
+                cache_store_positive_chain(start_dir, &cur_dir);
+                return true;
+            }
+        }
+
+        let Ok(read_dir) = fs::read_dir(&cur_dir) else {
+            continue;
+        };
+
+        let mut next_dirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in read_dir.flatten() {
+            visited_entries += 1;
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+
+            if ft.is_file() {
+                if is_markdown_file(&name) {
+                    cache_store_positive_chain(start_dir, &cur_dir);
+                    return true;
+                }
+            } else if ft.is_dir() {
+                if !is_ignored_dir_name(&name) && depth < MAX_PROBE_DEPTH {
+                    next_dirs.push((name, path));
+                }
+            } else if ft.is_symlink() {
+                if is_markdown_file(&name) && path.is_file() {
+                    cache_store_positive_chain(start_dir, &cur_dir);
+                    return true;
+                } else if depth <= 2 && !is_ignored_dir_name(&name) && path.is_dir() {
+                    let canon = clean_canonical_path(&path);
+                    if seen_symlinks.insert(canon) {
+                        next_dirs.push((name, path));
+                    }
+                }
+            }
+
+            if visited_entries >= MAX_PROBE_ENTRIES {
+                break;
+            }
+        }
+
+        if depth < MAX_PROBE_DEPTH && visited_entries < MAX_PROBE_ENTRIES && !next_dirs.is_empty() {
+            // Check doc-likely folders first, then regular folders, then dot-folders
+            next_dirs.sort_by(|a, b| {
+                let rank = |s: &str| -> u8 {
+                    if s.eq_ignore_ascii_case("docs") || s.eq_ignore_ascii_case("doc") {
+                        0
+                    } else if !s.starts_with('.') {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                rank(&a.0)
+                    .cmp(&rank(&b.0))
+                    .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            });
+            for (_n, p) in next_dirs {
+                queue.push_back((p, depth + 1));
+            }
+        }
+    }
+
+    cache_store_negative(start_dir);
+    false
+}
+
+/// Filters immediate subdirectories in parallel so folders with zero Markdown files anywhere inside
+/// them are omitted without blocking on sequential 9P / filesystem round-trips.
+fn filter_dirs_with_markdown(subdirs: Vec<DirEntryItem>) -> Vec<DirEntryItem> {
+    let len = subdirs.len();
+    if len == 0 {
+        return subdirs;
+    }
+    if len == 1 {
+        return if probe_dir_contains_markdown(&subdirs[0].full_path) {
+            subdirs
+        } else {
+            Vec::new()
+        };
+    }
+
+    let results: Vec<AtomicBool> = (0..len).map(|_| AtomicBool::new(false)).collect();
+    let next_idx = AtomicUsize::new(0);
+    let workers = len.min(6);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= len {
+                    break;
+                }
+                let has_md = probe_dir_contains_markdown(&subdirs[idx].full_path);
+                results[idx].store(has_md, Ordering::Relaxed);
+            });
+        }
+    });
+
+    subdirs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| results[i].load(Ordering::Relaxed).then_some(item))
+        .collect()
+}
+
 /// Fast single-level directory listing for the lazy folder explorer.
-/// Only reads `target_dir` itself (plus direct ancestor chain of `active_file` when `expand_active_ancestors` is true).
+/// Only reads `target_dir` itself (plus direct ancestor chain of `active_file` when `expand_active_ancestors` is true),
+/// and hides subdirectories that contain zero `.md` files in their descendants.
 pub fn list_directory_html(
     root_dir: &Path,
     target_dir: &Path,
@@ -386,7 +585,8 @@ fn list_directory_html_inner(
     expand_active_ancestors: bool,
     depth: usize,
 ) -> DirectoryListing {
-    let (subdirs, md_files) = read_single_directory(root_dir, target_dir);
+    let (raw_subdirs, md_files) = read_single_directory(root_dir, target_dir);
+    let subdirs = filter_dirs_with_markdown(raw_subdirs);
     let dir_count = subdirs.len();
     let file_count = md_files.len();
     let active_str = active_file
