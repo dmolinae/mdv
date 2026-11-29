@@ -279,9 +279,10 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     false
 }
 
-fn render_file_li(f: &FileEntry, active_file_path: &str, show_rel_prefix: bool) -> String {
+pub fn render_file_li(f: &FileEntry, active_file_path: &str, show_rel_prefix: bool) -> String {
     let is_current = !active_file_path.is_empty()
-        && paths_match(Path::new(&f.full_path), Path::new(active_file_path));
+        && (f.full_path == active_file_path
+            || paths_match(Path::new(&f.full_path), Path::new(active_file_path)));
     let cur_cls = if is_current { " is-current" } else { "" };
     let encoded = urlencoding::encode(&f.full_path);
 
@@ -615,7 +616,7 @@ fn list_directory_html_inner(
                 .map(|af| path_is_strict_ancestor(&d.full_path, af))
                 .unwrap_or(false);
 
-        let (open_attr, loaded_attr, count_html, inner_html) = if should_expand {
+        let (count_html, inner_html) = if should_expand {
             let child = list_directory_html_inner(
                 root_dir,
                 &d.full_path,
@@ -624,8 +625,6 @@ fn list_directory_html_inner(
                 depth + 1,
             );
             (
-                " open",
-                "1",
                 format!(
                     r#"<span class="mdv-folder-count">{}</span>"#,
                     child.total_entries()
@@ -634,45 +633,19 @@ fn list_directory_html_inner(
             )
         } else {
             (
-                "",
-                "0",
                 r#"<span class="mdv-folder-count" hidden></span>"#.to_string(),
                 String::new(),
             )
         };
 
-        let (prefix_html, leaf_name) = match d.rel_path.rsplit_once('/') {
-            Some((parent, leaf)) => (
-                format!(
-                    r#"<span class="mdv-folder-prefix">{}/</span>"#,
-                    escape_html_attr(parent)
-                ),
-                escape_html_attr(leaf),
-            ),
-            None => (String::new(), escape_html_attr(&d.name)),
-        };
-
         let full_str = d.full_path.to_string_lossy();
-        out.push_str(&format!(
-            r#"<li class="mdv-tree-dir" data-dir-path="{rel}" data-dir-full="{full}">
-  <details class="mdv-folder-details"{open} data-dir-full="{full}" data-dir-rel="{rel}" data-loaded="{loaded}">
-    <summary class="mdv-folder-summary" title="{rel}">
-      <svg class="mdv-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
-      <svg class="mdv-folder-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M1.75 2.5A1.75 1.75 0 0 0 0 4.25v7.5C0 12.716.784 13.5 1.75 13.5h12.5A1.75 1.75 0 0 0 16 11.75v-6A1.75 1.75 0 0 0 14.25 4H8.41a.25.25 0 0 1-.177-.073L6.94 2.634A1.75 1.75 0 0 0 5.703 2.5H1.75Z"/></svg>
-      <span class="mdv-folder-path">{prefix}<span class="mdv-folder-leaf">{leaf}</span></span>
-      {count_html}
-    </summary>
-    <ul class="mdv-folder-children">{inner}</ul>
-  </details>
-</li>"#,
-            rel = escape_html_attr(&d.rel_path),
-            full = escape_html_attr(&full_str),
-            open = open_attr,
-            loaded = loaded_attr,
-            prefix = prefix_html,
-            leaf = leaf_name,
-            count_html = count_html,
-            inner = inner_html,
+        out.push_str(&render_folder_li(
+            &d.name,
+            &d.rel_path,
+            &full_str,
+            should_expand,
+            &count_html,
+            &inner_html,
         ));
     }
 
@@ -685,6 +658,50 @@ fn list_directory_html_inner(
         file_count,
         html: out,
     }
+}
+
+pub fn render_folder_li(
+    name: &str,
+    rel_path: &str,
+    full_path: &str,
+    is_open: bool,
+    count_html: &str,
+    inner_html: &str,
+) -> String {
+    let (prefix_html, leaf_name) = match rel_path.rsplit_once('/') {
+        Some((parent, leaf)) => (
+            format!(
+                r#"<span class="mdv-folder-prefix">{}/</span>"#,
+                escape_html_attr(parent)
+            ),
+            escape_html_attr(leaf),
+        ),
+        None => (String::new(), escape_html_attr(name)),
+    };
+    let open_attr = if is_open { " open" } else { "" };
+    let loaded_attr = if is_open { "1" } else { "0" };
+
+    format!(
+        r#"<li class="mdv-tree-dir" data-dir-path="{rel}" data-dir-full="{full}">
+  <details class="mdv-folder-details"{open} data-dir-full="{full}" data-dir-rel="{rel}" data-loaded="{loaded}">
+    <summary class="mdv-folder-summary" title="{rel}">
+      <svg class="mdv-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
+      <svg class="mdv-folder-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M1.75 2.5A1.75 1.75 0 0 0 0 4.25v7.5C0 12.716.784 13.5 1.75 13.5h12.5A1.75 1.75 0 0 0 16 11.75v-6A1.75 1.75 0 0 0 14.25 4H8.41a.25.25 0 0 1-.177-.073L6.94 2.634A1.75 1.75 0 0 0 5.703 2.5H1.75Z"/></svg>
+      <span class="mdv-folder-path">{prefix}<span class="mdv-folder-leaf">{leaf}</span></span>
+      {count_html}
+    </summary>
+    <ul class="mdv-folder-children">{inner}</ul>
+  </details>
+</li>"#,
+        rel = escape_html_attr(rel_path),
+        full = escape_html_attr(full_path),
+        open = open_attr,
+        loaded = loaded_attr,
+        prefix = prefix_html,
+        leaf = leaf_name,
+        count_html = count_html,
+        inner = inner_html,
+    )
 }
 
 /// Picks a default Markdown file in `root_dir` WITHOUT doing a deep recursive directory walk.

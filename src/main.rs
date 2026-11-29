@@ -3,6 +3,7 @@
 mod assets;
 mod clickup;
 mod github;
+mod instabox;
 mod markdown;
 mod pty;
 mod updater;
@@ -118,6 +119,17 @@ struct Cli {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecentHomeEntry {
+    pub uri: String,
+    pub label: String,
+    #[serde(default)]
+    pub is_remote: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct UserConfig {
     #[serde(default = "default_true")]
     pub maximized: bool,
@@ -133,6 +145,8 @@ pub(crate) struct UserConfig {
     pub term_font: String,
     #[serde(default)]
     pub clickup: clickup::ClickUpConfig,
+    #[serde(default)]
+    pub recent_homes: Vec<RecentHomeEntry>,
 }
 
 fn default_true() -> bool {
@@ -161,6 +175,7 @@ impl Default for UserConfig {
             font_pt: default_font_pt(),
             term_font: default_term_font(),
             clickup: clickup::ClickUpConfig::default(),
+            recent_homes: Vec::new(),
         }
     }
 }
@@ -222,15 +237,35 @@ fn save_user_config(patch: serde_json::Value) -> UserConfig {
     let mut current = serde_json::to_value(&existing).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(cur_map), Some(patch_map)) = (current.as_object_mut(), patch.as_object()) {
         for (k, v) in patch_map {
-            if k != "clickup" {
+            if k != "clickup" && k != "recent_homes" {
                 cur_map.insert(k.clone(), v.clone());
             }
         }
     }
     let mut next: UserConfig = serde_json::from_value(current).unwrap_or(existing.clone());
     next.clickup = existing.clickup;
+    next.recent_homes = existing.recent_homes;
     write_user_config_disk(&next);
     next
+}
+
+fn record_recent_home(loc: &instabox::FsLocation) -> Vec<RecentHomeEntry> {
+    let uri = loc.to_uri_or_path();
+    let entry = RecentHomeEntry {
+        uri: uri.clone(),
+        label: loc.workspace_display_name(),
+        is_remote: loc.is_instabox(),
+        box_name: loc.box_name().map(str::to_string),
+    };
+    let cfg = update_user_config(|c| {
+        c.recent_homes
+            .retain(|item| !item.uri.eq_ignore_ascii_case(&uri));
+        c.recent_homes.insert(0, entry);
+        if c.recent_homes.len() > 12 {
+            c.recent_homes.truncate(12);
+        }
+    });
+    cfg.recent_homes
 }
 
 fn compute_file_sha1(path: &Path) -> Option<String> {
@@ -418,12 +453,12 @@ fn percent_encode_query_val(input: &str) -> String {
 }
 
 pub(crate) struct AppState {
-    initial_file: RwLock<Option<PathBuf>>,
-    split_file: Option<PathBuf>,
+    initial_file: RwLock<Option<instabox::FsLocation>>,
+    split_file: Option<instabox::FsLocation>,
     split_direction: String,
-    workspace_dir: RwLock<PathBuf>,
+    local_launch_dir: PathBuf,
+    workspace_loc: RwLock<instabox::FsLocation>,
     pub(crate) bound_port: AtomicU16,
-    record_daemon_flag: bool,
     pub(crate) is_foreground_win: bool,
     dir_mode: bool,
     default_theme: String,
@@ -437,17 +472,25 @@ pub(crate) struct AppState {
     pub(crate) github: github::GitHubRuntime,
     pub(crate) updater: updater::UpdaterRuntime,
     pub(crate) pty_mgr: Arc<pty::PtyManager>,
+    pub(crate) instabox_mgr: Arc<instabox::InstaboxManager>,
 }
 
 impl AppState {
-    pub(crate) fn workspace_dir(&self) -> PathBuf {
-        self.workspace_dir
+    pub(crate) fn workspace_loc(&self) -> instabox::FsLocation {
+        self.workspace_loc
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
     }
 
-    pub(crate) fn initial_file(&self) -> Option<PathBuf> {
+    pub(crate) fn workspace_dir(&self) -> PathBuf {
+        match self.workspace_loc() {
+            instabox::FsLocation::Local(p) => p,
+            instabox::FsLocation::Instabox { .. } => self.local_launch_dir.clone(),
+        }
+    }
+
+    pub(crate) fn initial_file(&self) -> Option<instabox::FsLocation> {
         self.initial_file
             .read()
             .map(|g| g.clone())
@@ -479,6 +522,17 @@ struct TreeSearchQuery {
     active: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct InstaboxBoxesQuery {
+    refresh: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct InstaboxShortcutsQuery {
+    #[serde(rename = "box")]
+    box_name: String,
+}
+
 #[derive(Deserialize)]
 struct LocalFileQuery {
     path: String,
@@ -488,6 +542,8 @@ struct LocalFileQuery {
 struct PtyQuery {
     session_id: Option<String>,
     cwd: Option<String>,
+    instabox: Option<String>,
+    remote_cwd: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
     paused: Option<u8>,
@@ -534,6 +590,9 @@ struct SetWorkspaceHomeResponse {
     ok: bool,
     workspace_dir: String,
     workspace_name: String,
+    is_remote: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    box_name: Option<String>,
     file_path: String,
     file_name: String,
     rel_path: String,
@@ -542,6 +601,7 @@ struct SetWorkspaceHomeResponse {
     html: String,
     toc: Vec<markdown::TocItem>,
     title: Option<String>,
+    recent_homes: Vec<RecentHomeEntry>,
 }
 
 #[derive(Deserialize)]
@@ -562,24 +622,23 @@ fn build_empty_markdown_html(workspace_name: &str) -> String {
 
 fn build_html_shell(
     state: &AppState,
-    file_path: Option<&Path>,
+    ws_loc: &instabox::FsLocation,
+    file_loc: Option<&instabox::FsLocation>,
+    root_listing: &workspace::DirectoryListing,
     rendered: &markdown::RenderedDocument,
     query_overrides: Option<&DocQuery>,
 ) -> String {
     let user_cfg = load_user_config();
-    let ws_dir = state.workspace_dir();
-    let workspace_name = ws_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| ws_dir.to_string_lossy().to_string());
+    let workspace_name = ws_loc.workspace_display_name();
+    let ws_full_str = ws_loc.to_uri_or_path();
+    let is_remote_home = ws_loc.is_instabox();
+    let remote_badge_hidden = if is_remote_home { "" } else { " hidden" };
 
-    let rel_display = match file_path {
+    let rel_display = match file_loc {
         Some(fp) => {
-            let rel = workspace::normalize_rel_path(&ws_dir, fp);
+            let rel = ws_loc.normalize_rel_path(fp);
             if rel.is_empty() {
-                fp.file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "Markdown".to_string())
+                fp.leaf_name()
             } else {
                 rel
             }
@@ -587,7 +646,6 @@ fn build_html_shell(
         None => "Sin .md".to_string(),
     };
 
-    let root_listing = workspace::list_directory_html(&ws_dir, &ws_dir, file_path, true);
     let show_sidebar = root_listing.total_entries() > 0;
     let mut body_classes = vec!["hide-toc"];
     if !show_sidebar {
@@ -596,8 +654,8 @@ fn build_html_shell(
     let body_cls_str = body_classes.join(" ");
     let active_btn_cls = if show_sidebar { " is-active" } else { "" };
 
-    let file_str = file_path
-        .map(|p| p.to_string_lossy().to_string())
+    let file_str = file_loc
+        .map(|p| p.to_uri_or_path())
         .unwrap_or_default();
     let tree_html = root_listing.html.clone();
     let toc_html: String = rendered
@@ -616,14 +674,10 @@ fn build_html_shell(
     let page_title = rendered
         .title
         .clone()
-        .or_else(|| {
-            file_path
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().to_string())
-        })
+        .or_else(|| file_loc.map(|p| p.leaf_name()))
         .unwrap_or_else(|| workspace_name.clone());
 
-    let initial_body_html = if file_path.is_some() {
+    let initial_body_html = if file_loc.is_some() {
         rendered.html.clone()
     } else {
         build_empty_markdown_html(&workspace_name)
@@ -631,8 +685,7 @@ fn build_html_shell(
 
     let effective_split_file = query_overrides
         .and_then(|q| q.split.as_deref())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
+        .and_then(instabox::FsLocation::parse)
         .or_else(|| state.split_file.clone());
     let effective_split_dir = match query_overrides.and_then(|q| q.hz) {
         Some(1) => "horizontal",
@@ -656,18 +709,22 @@ fn build_html_shell(
         "appVersion": env!("CARGO_PKG_VERSION"),
         "currentFile": file_str,
         "initialToc": rendered.toc,
-        "initialRelPath": if file_path.is_some() { rel_display.clone() } else { String::new() },
-        "splitFile": effective_split_file.as_ref().map(|p| p.to_string_lossy()),
+        "initialRelPath": if file_loc.is_some() { rel_display.clone() } else { String::new() },
+        "splitFile": effective_split_file.as_ref().map(|p| p.to_uri_or_path()),
         "splitDirection": effective_split_dir,
-        "workspaceDir": ws_dir.to_string_lossy(),
+        "workspaceDir": ws_full_str,
         "workspaceName": workspace_name,
+        "isRemoteHome": is_remote_home,
+        "homeBoxName": ws_loc.box_name(),
+        "localLaunchDir": state.local_launch_dir.to_string_lossy(),
+        "recentHomes": user_cfg.recent_homes,
         "dirMode": effective_dir_mode,
         "defaultTheme": state.default_theme,
         "defaultZoom": user_cfg.zoom,
         "defaultFontPt": user_cfg.font_pt,
         "defaultTermFont": user_cfg.term_font,
         "maximized": user_cfg.maximized,
-        "savedWorkspaceState": load_workspace_state(&ws_dir),
+        "savedWorkspaceState": load_workspace_state(&state.local_launch_dir),
         "clickup": {
             "connected": cu.effective_token().is_some(),
             "hasSavedToken": cu.api_token.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
@@ -714,7 +771,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.19.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.20.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -731,12 +788,19 @@ fn build_html_shell(
   <header id="mdv-topbar" class="mdv-topbar">
     <div class="mdv-topbar-left">
       <div class="mdv-app-brand" title="mdv — Markdown &amp; WSL Workspace">{logo_svg}</div>
-      <div class="mdv-file-badge">
-        <span id="mdv-live-dot" class="mdv-live-dot" title="Servidor conectado"></span>
-        <strong class="mdv-workspace-crumb-main" title="{ws_full}">{ws_name}</strong>
-        <span class="mdv-crumb-sep">/</span>
-        <span id="mdv-filename" class="mdv-filename-sub">{rel_display}</span>
-        <span id="mdv-reload-pill" class="mdv-reload-pill" hidden>Actualizado</span>
+      <div id="mdv-home-wrap" class="mdv-home-wrap">
+        <div class="mdv-file-badge">
+          <span id="mdv-live-dot" class="mdv-live-dot" title="Servidor conectado"></span>
+          <button type="button" id="mdv-home-btn" class="mdv-home-trigger" aria-haspopup="true" aria-expanded="false" title="Cambiar Home Local / Instabox (Alt+H)">
+            <span id="mdv-home-cloud-icon" class="mdv-home-cloud-icon"{remote_badge_hidden}>☁</span>
+            <strong class="mdv-workspace-crumb-main" title="{ws_full}">{ws_name}</strong>
+            <span class="mdv-home-caret">▾</span>
+          </button>
+          <span class="mdv-crumb-sep">/</span>
+          <span id="mdv-filename" class="mdv-filename-sub">{rel_display}</span>
+          <span id="mdv-reload-pill" class="mdv-reload-pill" hidden>Actualizado</span>
+        </div>
+        <div id="mdv-home-popover" class="mdv-home-popover" hidden></div>
       </div>
 
       <div class="mdv-btn-pill-group" role="group" aria-label="Splits de Terminales">
@@ -750,6 +814,13 @@ fn build_html_shell(
         <button type="button" id="mdv-term-horizontal" class="mdv-tool-btn mdv-term-btn" title="Dividir Terminal abajo (Ctrl+Alt+D o Alt+Shift+D)">
           <span>+—</span>
         </button>
+        <div id="mdv-term-ibx-wrap" class="mdv-term-ibx-wrap">
+          <button type="button" id="mdv-term-instabox-btn" class="mdv-tool-btn mdv-term-btn mdv-term-ibx-btn" aria-haspopup="true" aria-expanded="false" title="Abrir terminal remota en Instabox">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 12.5h7.9a2.9 2.9 0 0 0 .4-5.77A4.2 4.2 0 0 0 4.3 5.6a3.3 3.3 0 0 0-.1 6.9Z"/></svg>
+            <span>+▾</span>
+          </button>
+          <div id="mdv-term-ibx-popover" class="mdv-ibx-popover" hidden></div>
+        </div>
       </div>
     </div>
 
@@ -1047,7 +1118,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.19.2"></script>
+  <script src="/assets/app.js?v=2.20.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -1057,8 +1128,9 @@ fn build_html_shell(
         body_cls_str = body_cls_str,
         active_btn_cls = active_btn_cls,
         total_files = root_listing.total_entries(),
+        remote_badge_hidden = remote_badge_hidden,
         ws_name = workspace::escape_html_attr(&workspace_name),
-        ws_full = workspace::escape_html_attr(&ws_dir.to_string_lossy()),
+        ws_full = workspace::escape_html_attr(&ws_full_str),
         rel_display = workspace::escape_html_attr(&rel_display),
         tree_html = tree_html,
         body_html = initial_body_html,
@@ -1074,32 +1146,109 @@ async fn index_handler(
     Query(q): Query<DocQuery>,
 ) -> impl IntoResponse {
     let page = tokio::task::spawn_blocking(move || {
-        let ws_dir = state.workspace_dir();
-        let target = q
+        let ws_loc = state.workspace_loc();
+        let explicit_target = q
             .file
             .as_deref()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| state.initial_file().filter(|p| p.is_file()));
+            .and_then(instabox::FsLocation::parse);
 
-        let rendered = if let Some(ref fp) = target {
-            if let Some(sig) = compute_file_sha1(fp) {
-                if let Ok(mut map) = state.watched_files.lock() {
-                    map.insert(fp.clone(), sig);
+        match ws_loc {
+            instabox::FsLocation::Local(ref ws_dir) => {
+                let target_loc = explicit_target
+                    .filter(|loc| loc.as_local_path().map(|p| p.is_file()).unwrap_or(false))
+                    .or_else(|| {
+                        state
+                            .initial_file()
+                            .filter(|loc| loc.as_local_path().map(|p| p.is_file()).unwrap_or(false))
+                    });
+
+                let target_path = target_loc.as_ref().and_then(|l| l.as_local_path());
+                let root_listing = workspace::list_directory_html(ws_dir, ws_dir, target_path, true);
+                let rendered = if let Some(fp) = target_path {
+                    if let Some(sig) = compute_file_sha1(fp) {
+                        if let Ok(mut map) = state.watched_files.lock() {
+                            map.insert(fp.to_path_buf(), sig);
+                        }
+                    }
+                    let raw = fs::read_to_string(fp).unwrap_or_default();
+                    let base_loc = fp
+                        .parent()
+                        .map(|p| instabox::FsLocation::Local(p.to_path_buf()))
+                        .unwrap_or_else(|| ws_loc.clone());
+                    markdown::render_markdown_document_at(&raw, &base_loc)
+                } else {
+                    markdown::RenderedDocument {
+                        html: String::new(),
+                        toc: Vec::new(),
+                        title: None,
+                    }
+                };
+
+                build_html_shell(&state, &ws_loc, target_loc.as_ref(), &root_listing, &rendered, Some(&q))
+            }
+            instabox::FsLocation::Instabox {
+                ref box_name,
+                ref remote_path,
+            } => {
+                let target_cand = explicit_target.or_else(|| state.initial_file());
+                let target_remote = target_cand.as_ref().and_then(|loc| match loc {
+                    instabox::FsLocation::Instabox {
+                        box_name: b,
+                        remote_path: rp,
+                    } if b == box_name => Some(rp.as_str()),
+                    _ => None,
+                });
+
+                match state.instabox_mgr.read_doc(box_name, remote_path, target_remote, true) {
+                    Ok(res) => {
+                        let listing = res.tree_listing.unwrap_or(workspace::DirectoryListing {
+                            dir_count: 0,
+                            file_count: 0,
+                            html: String::new(),
+                        });
+                        if res.found {
+                            let f_loc = res.file_loc;
+                            let base_loc = f_loc
+                                .as_ref()
+                                .and_then(|l| l.parent())
+                                .unwrap_or_else(|| ws_loc.clone());
+                            let rendered = markdown::render_markdown_document_at(&res.text, &base_loc);
+                            build_html_shell(
+                                &state,
+                                &ws_loc,
+                                f_loc.as_ref(),
+                                &listing,
+                                &rendered,
+                                Some(&q),
+                            )
+                        } else {
+                            let empty_doc = markdown::RenderedDocument {
+                                html: String::new(),
+                                toc: Vec::new(),
+                                title: None,
+                            };
+                            build_html_shell(&state, &ws_loc, None, &listing, &empty_doc, Some(&q))
+                        }
+                    }
+                    Err(err_msg) => {
+                        let empty_listing = workspace::DirectoryListing {
+                            dir_count: 0,
+                            file_count: 0,
+                            html: format!(
+                                r#"<li class="mdv-tree-empty">{}</li>"#,
+                                workspace::escape_html_attr(&err_msg)
+                            ),
+                        };
+                        let empty_doc = markdown::RenderedDocument {
+                            html: String::new(),
+                            toc: Vec::new(),
+                            title: None,
+                        };
+                        build_html_shell(&state, &ws_loc, None, &empty_listing, &empty_doc, Some(&q))
+                    }
                 }
             }
-            let raw = fs::read_to_string(fp).unwrap_or_default();
-            let base_dir = fp.parent().unwrap_or(&ws_dir);
-            markdown::render_markdown_document(&raw, base_dir)
-        } else {
-            markdown::RenderedDocument {
-                html: String::new(),
-                toc: Vec::new(),
-                title: None,
-            }
-        };
-
-        build_html_shell(&state, target.as_deref(), &rendered, Some(&q))
+        }
     })
     .await
     .unwrap_or_default();
@@ -1111,54 +1260,116 @@ async fn api_tree_handler(
     Query(q): Query<TreeQuery>,
 ) -> Response {
     let res = tokio::task::spawn_blocking(move || {
-        if q.refresh == Some(1) {
+        let refresh = q.refresh == Some(1);
+        if refresh {
             workspace::clear_markdown_dir_cache();
         }
-        let ws_dir = state.workspace_dir();
+        let ws_loc = state.workspace_loc();
         let raw_dir = q.dir.as_deref().map(str::trim).unwrap_or("");
-        let target_dir = if raw_dir.is_empty() {
-            ws_dir.clone()
-        } else {
-            workspace::clean_canonical_path(Path::new(raw_dir))
-        };
-
-        if !target_dir.is_dir() || !workspace::is_within_workspace(&ws_dir, &target_dir) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "ok": false, "error": "Directorio fuera del workspace o inválido" })),
-            )
-                .into_response();
-        }
-
-        let active_path = q
+        let active_loc = q
             .active
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let is_root = target_dir == ws_dir;
-        let listing = workspace::list_directory_html(
-            &ws_dir,
-            &target_dir,
-            active_path.as_deref(),
-            is_root,
-        );
-        let rel_dir = if is_root {
-            String::new()
-        } else {
-            workspace::normalize_rel_path(&ws_dir, &target_dir)
-        };
+            .and_then(instabox::FsLocation::parse);
 
-        Json(serde_json::json!({
-            "ok": true,
-            "dirPath": target_dir.to_string_lossy(),
-            "relDir": rel_dir,
-            "dirCount": listing.dir_count,
-            "fileCount": listing.file_count,
-            "totalEntries": listing.total_entries(),
-            "html": listing.html,
-        }))
-        .into_response()
+        match ws_loc {
+            instabox::FsLocation::Local(ref ws_dir) => {
+                let target_dir = if raw_dir.is_empty() {
+                    ws_dir.clone()
+                } else {
+                    workspace::clean_canonical_path(Path::new(raw_dir))
+                };
+
+                if !target_dir.is_dir() || !workspace::is_within_workspace(ws_dir, &target_dir) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": "Directorio fuera del workspace o inválido" })),
+                    )
+                        .into_response();
+                }
+
+                let active_path = active_loc
+                    .as_ref()
+                    .and_then(|l| l.as_local_path())
+                    .map(Path::to_path_buf);
+                let is_root = &target_dir == ws_dir;
+                let listing = workspace::list_directory_html(
+                    ws_dir,
+                    &target_dir,
+                    active_path.as_deref(),
+                    is_root,
+                );
+                let rel_dir = if is_root {
+                    String::new()
+                } else {
+                    workspace::normalize_rel_path(ws_dir, &target_dir)
+                };
+
+                Json(serde_json::json!({
+                    "ok": true,
+                    "dirPath": target_dir.to_string_lossy(),
+                    "relDir": rel_dir,
+                    "dirCount": listing.dir_count,
+                    "fileCount": listing.file_count,
+                    "totalEntries": listing.total_entries(),
+                    "html": listing.html,
+                }))
+                .into_response()
+            }
+            instabox::FsLocation::Instabox {
+                ref box_name,
+                ref remote_path,
+            } => {
+                let target_loc = if raw_dir.is_empty() {
+                    ws_loc.clone()
+                } else {
+                    match instabox::FsLocation::parse(raw_dir) {
+                        Some(loc @ instabox::FsLocation::Instabox { .. }) => loc,
+                        _ => instabox::FsLocation::instabox(box_name, raw_dir),
+                    }
+                };
+                if !ws_loc.is_within(&target_loc) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": "Directorio fuera del workspace remoto" })),
+                    )
+                        .into_response();
+                }
+                let target_remote = match target_loc {
+                    instabox::FsLocation::Instabox {
+                        remote_path: ref rp,
+                        ..
+                    } => rp.as_str(),
+                    _ => remote_path.as_str(),
+                };
+                let is_root = target_remote == remote_path;
+                match state.instabox_mgr.list_directory_html(
+                    box_name,
+                    remote_path,
+                    target_remote,
+                    active_loc.as_ref(),
+                    is_root,
+                    refresh,
+                ) {
+                    Ok((dir_uri, rel_dir, listing)) => Json(serde_json::json!({
+                        "ok": true,
+                        "dirPath": dir_uri,
+                        "relDir": rel_dir,
+                        "dirCount": listing.dir_count,
+                        "fileCount": listing.file_count,
+                        "totalEntries": listing.total_entries(),
+                        "html": listing.html,
+                    }))
+                    .into_response(),
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({ "ok": false, "error": e })),
+                    )
+                        .into_response(),
+                }
+            }
+        }
     })
     .await;
 
@@ -1177,16 +1388,43 @@ async fn api_tree_search_handler(
     Query(q): Query<TreeSearchQuery>,
 ) -> Response {
     let res = tokio::task::spawn_blocking(move || {
-        let ws_dir = state.workspace_dir();
+        let ws_loc = state.workspace_loc();
         let query = q.q.as_deref().unwrap_or("").trim();
         let active_str = q.active.as_deref().unwrap_or("");
-        let (count, html) = workspace::search_markdown_files_html(&ws_dir, query, active_str, 60);
-        Json(serde_json::json!({
-            "ok": true,
-            "count": count,
-            "html": html,
-        }))
-        .into_response()
+
+        match ws_loc {
+            instabox::FsLocation::Local(ref ws_dir) => {
+                let (count, html) = workspace::search_markdown_files_html(ws_dir, query, active_str, 60);
+                Json(serde_json::json!({
+                    "ok": true,
+                    "count": count,
+                    "html": html,
+                }))
+                .into_response()
+            }
+            instabox::FsLocation::Instabox {
+                ref box_name,
+                ref remote_path,
+            } => match state.instabox_mgr.search_markdown_files_html(
+                box_name,
+                remote_path,
+                query,
+                active_str,
+                60,
+            ) {
+                Ok((count, html)) => Json(serde_json::json!({
+                    "ok": true,
+                    "count": count,
+                    "html": html,
+                }))
+                .into_response(),
+                Err(e) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                )
+                    .into_response(),
+            },
+        }
     })
     .await;
 
@@ -1205,87 +1443,210 @@ async fn api_doc_handler(
     Query(q): Query<DocQuery>,
 ) -> Response {
     let res = tokio::task::spawn_blocking(move || {
-        let ws_dir = state.workspace_dir();
+        let ws_loc = state.workspace_loc();
         let explicit_file = q.file.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let explicit_loc = explicit_file.and_then(instabox::FsLocation::parse);
         let want_tree = q.refresh_tree == Some(1) || explicit_file.is_none();
 
-        let target = explicit_file
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| state.initial_file().filter(|p| p.is_file()))
-            .or_else(|| {
-                let picked = workspace::pick_shallow_default_markdown_file(&ws_dir);
-                if picked.is_some() {
-                    if let Ok(mut init_lock) = state.initial_file.write() {
-                        *init_lock = picked.clone();
-                    }
-                }
-                picked
-            });
-
-        let Some(target) = target.filter(|p| p.is_file()) else {
-            let ws_name = ws_dir
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "proyecto".to_string());
-            let (total_files, tree_html) = if want_tree {
-                let listing = workspace::list_directory_html(&ws_dir, &ws_dir, None, false);
-                (Some(listing.total_entries()), Some(listing.html))
-            } else {
-                (None, None)
+        // Allow loading an explicit instabox:// file even while Home is local (e.g. clicking cross-link)
+        if let Some(instabox::FsLocation::Instabox {
+            ref box_name,
+            ref remote_path,
+        }) = explicit_loc
+        {
+            let root_remote = match ws_loc {
+                instabox::FsLocation::Instabox {
+                    box_name: ref wb,
+                    remote_path: ref wr,
+                } if wb == box_name => wr.as_str(),
+                _ => remote_path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/"),
             };
-            return Json(ApiDocResponse {
-                file_path: String::new(),
-                file_name: String::new(),
-                rel_path: "Sin .md".to_string(),
-                total_files,
-                tree_html,
-                html: build_empty_markdown_html(&ws_name),
-                toc: Vec::new(),
-                title: None,
-            })
-            .into_response();
-        };
-
-        if let Some(sig) = compute_file_sha1(&target) {
-            if let Ok(mut map) = state.watched_files.lock() {
-                map.insert(target.clone(), sig);
-            }
+            return match state
+                .instabox_mgr
+                .read_doc(box_name, root_remote, Some(remote_path), want_tree)
+            {
+                Ok(doc) if doc.found => {
+                    let f_loc = doc
+                        .file_loc
+                        .unwrap_or_else(|| instabox::FsLocation::instabox(box_name, remote_path));
+                    let base_loc = f_loc.parent().unwrap_or_else(|| ws_loc.clone());
+                    let rendered = markdown::render_markdown_document_at(&doc.text, &base_loc);
+                    let (total_files, tree_html) = match doc.tree_listing {
+                        Some(l) => (Some(l.total_entries()), Some(l.html)),
+                        None => (None, None),
+                    };
+                    Json(ApiDocResponse {
+                        file_path: f_loc.to_uri_or_path(),
+                        file_name: doc.file_name,
+                        rel_path: doc.rel_path,
+                        total_files,
+                        tree_html,
+                        html: rendered.html,
+                        toc: rendered.toc,
+                        title: rendered.title,
+                    })
+                    .into_response()
+                }
+                Ok(_) => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": "No se encontró el archivo Markdown remoto" })),
+                )
+                    .into_response(),
+                Err(e) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": e })),
+                )
+                    .into_response(),
+            };
         }
 
-        let raw = fs::read_to_string(&target).unwrap_or_default();
-        let base_dir = target.parent().unwrap_or(&ws_dir);
-        let rendered = markdown::render_markdown_document(&raw, base_dir);
-        let file_str = target.to_string_lossy().to_string();
-        let file_name = target
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let rel_raw = workspace::normalize_rel_path(&ws_dir, &target);
-        let rel_path = if rel_raw.is_empty() {
-            file_name.clone()
-        } else {
-            rel_raw
-        };
+        match ws_loc {
+            instabox::FsLocation::Local(ref ws_dir) => {
+                let target = explicit_loc
+                    .and_then(|l| l.as_local_path().map(Path::to_path_buf))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        state
+                            .initial_file()
+                            .and_then(|l| l.as_local_path().map(Path::to_path_buf))
+                            .filter(|p| p.is_file())
+                    })
+                    .or_else(|| {
+                        let picked = workspace::pick_shallow_default_markdown_file(ws_dir);
+                        if let Some(ref p) = picked {
+                            if let Ok(mut init_lock) = state.initial_file.write() {
+                                *init_lock = Some(instabox::FsLocation::Local(p.clone()));
+                            }
+                        }
+                        picked
+                    });
 
-        let (total_files, tree_html) = if want_tree {
-            let listing = workspace::list_directory_html(&ws_dir, &ws_dir, Some(&target), true);
-            (Some(listing.total_entries()), Some(listing.html))
-        } else {
-            (None, None)
-        };
+                let Some(target) = target.filter(|p| p.is_file()) else {
+                    let ws_name = ws_loc.workspace_display_name();
+                    let (total_files, tree_html) = if want_tree {
+                        let listing = workspace::list_directory_html(ws_dir, ws_dir, None, false);
+                        (Some(listing.total_entries()), Some(listing.html))
+                    } else {
+                        (None, None)
+                    };
+                    return Json(ApiDocResponse {
+                        file_path: String::new(),
+                        file_name: String::new(),
+                        rel_path: "Sin .md".to_string(),
+                        total_files,
+                        tree_html,
+                        html: build_empty_markdown_html(&ws_name),
+                        toc: Vec::new(),
+                        title: None,
+                    })
+                    .into_response();
+                };
 
-        Json(ApiDocResponse {
-            file_path: file_str,
-            file_name,
-            rel_path,
-            total_files,
-            tree_html,
-            html: rendered.html,
-            toc: rendered.toc,
-            title: rendered.title,
-        })
-        .into_response()
+                if let Some(sig) = compute_file_sha1(&target) {
+                    if let Ok(mut map) = state.watched_files.lock() {
+                        map.insert(target.clone(), sig);
+                    }
+                }
+
+                let raw = fs::read_to_string(&target).unwrap_or_default();
+                let base_loc = target
+                    .parent()
+                    .map(|p| instabox::FsLocation::Local(p.to_path_buf()))
+                    .unwrap_or_else(|| ws_loc.clone());
+                let rendered = markdown::render_markdown_document_at(&raw, &base_loc);
+                let file_str = target.to_string_lossy().to_string();
+                let file_name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let rel_raw = workspace::normalize_rel_path(ws_dir, &target);
+                let rel_path = if rel_raw.is_empty() {
+                    file_name.clone()
+                } else {
+                    rel_raw
+                };
+
+                let (total_files, tree_html) = if want_tree {
+                    let listing = workspace::list_directory_html(ws_dir, ws_dir, Some(&target), true);
+                    (Some(listing.total_entries()), Some(listing.html))
+                } else {
+                    (None, None)
+                };
+
+                Json(ApiDocResponse {
+                    file_path: file_str,
+                    file_name,
+                    rel_path,
+                    total_files,
+                    tree_html,
+                    html: rendered.html,
+                    toc: rendered.toc,
+                    title: rendered.title,
+                })
+                .into_response()
+            }
+            instabox::FsLocation::Instabox {
+                ref box_name,
+                ref remote_path,
+            } => {
+                let init_remote = state.initial_file().and_then(|l| match l {
+                    instabox::FsLocation::Instabox {
+                        box_name: b,
+                        remote_path: rp,
+                    } if &b == box_name => Some(rp),
+                    _ => None,
+                });
+                match state.instabox_mgr.read_doc(
+                    box_name,
+                    remote_path,
+                    init_remote.as_deref(),
+                    want_tree,
+                ) {
+                    Ok(doc) => {
+                        let (total_files, tree_html) = match doc.tree_listing {
+                            Some(l) => (Some(l.total_entries()), Some(l.html)),
+                            None => (None, None),
+                        };
+                        if !doc.found {
+                            let ws_name = ws_loc.workspace_display_name();
+                            return Json(ApiDocResponse {
+                                file_path: String::new(),
+                                file_name: String::new(),
+                                rel_path: "Sin .md".to_string(),
+                                total_files,
+                                tree_html,
+                                html: build_empty_markdown_html(&ws_name),
+                                toc: Vec::new(),
+                                title: None,
+                            })
+                            .into_response();
+                        }
+                        let f_loc = doc.file_loc.unwrap();
+                        if let Ok(mut init_lock) = state.initial_file.write() {
+                            *init_lock = Some(f_loc.clone());
+                        }
+                        let base_loc = f_loc.parent().unwrap_or_else(|| ws_loc.clone());
+                        let rendered = markdown::render_markdown_document_at(&doc.text, &base_loc);
+                        Json(ApiDocResponse {
+                            file_path: f_loc.to_uri_or_path(),
+                            file_name: doc.file_name,
+                            rel_path: doc.rel_path,
+                            total_files,
+                            tree_html,
+                            html: rendered.html,
+                            toc: rendered.toc,
+                            title: rendered.title,
+                        })
+                        .into_response()
+                    }
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({ "error": e })),
+                    )
+                        .into_response(),
+                }
+            }
+        }
     })
     .await;
 
@@ -1305,105 +1666,203 @@ async fn api_set_workspace_home_handler(
 ) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         let raw_input = payload.path.trim();
-        if raw_input.is_empty() {
+        let Some(parsed_loc) = instabox::FsLocation::parse(raw_input) else {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": "Ruta vacía" })),
             )
                 .into_response();
-        }
+        };
 
-        let canonical = workspace::clean_canonical_path(Path::new(raw_input));
-        if !canonical.is_dir() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("No existe el directorio '{}'", raw_input) })),
-            )
-                .into_response();
-        }
+        match parsed_loc {
+            instabox::FsLocation::Local(canonical) => {
+                if !canonical.is_dir() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": format!("No existe el directorio '{}'", raw_input) })),
+                    )
+                        .into_response();
+                }
 
-        workspace::clear_markdown_dir_cache();
-        let default_md = workspace::pick_shallow_default_markdown_file(&canonical);
-        let root_listing = workspace::list_directory_html(
-            &canonical,
-            &canonical,
-            default_md.as_deref(),
-            true,
-        );
+                state.instabox_mgr.clear_remote_watches_except(None);
+                workspace::clear_markdown_dir_cache();
+                let default_md = workspace::pick_shallow_default_markdown_file(&canonical);
+                let root_listing = workspace::list_directory_html(
+                    &canonical,
+                    &canonical,
+                    default_md.as_deref(),
+                    true,
+                );
 
-        if let Ok(mut ws_lock) = state.workspace_dir.write() {
-            *ws_lock = canonical.clone();
-        }
-        if let Ok(mut init_lock) = state.initial_file.write() {
-            *init_lock = default_md.clone();
-        }
-        if let Ok(mut wf) = state.watched_files.lock() {
-            wf.clear();
-            if let Some(ref f) = default_md {
-                if let Some(sig) = compute_file_sha1(f) {
-                    wf.insert(f.clone(), sig);
+                let new_ws_loc = instabox::FsLocation::Local(canonical.clone());
+                let new_file_loc = default_md.as_ref().map(|p| instabox::FsLocation::Local(p.clone()));
+
+                if let Ok(mut ws_lock) = state.workspace_loc.write() {
+                    *ws_lock = new_ws_loc.clone();
+                }
+                if let Ok(mut init_lock) = state.initial_file.write() {
+                    *init_lock = new_file_loc;
+                }
+                if let Ok(mut wf) = state.watched_files.lock() {
+                    wf.clear();
+                    if let Some(ref f) = default_md {
+                        if let Some(sig) = compute_file_sha1(f) {
+                            wf.insert(f.clone(), sig);
+                        }
+                    }
+                }
+
+                let recent_homes = record_recent_home(&new_ws_loc);
+                let ws_str = new_ws_loc.to_uri_or_path();
+                let ws_name = new_ws_loc.workspace_display_name();
+
+                if let Some(target) = default_md.filter(|p| p.is_file()) {
+                    let raw = fs::read_to_string(&target).unwrap_or_default();
+                    let base_loc = target
+                        .parent()
+                        .map(|p| instabox::FsLocation::Local(p.to_path_buf()))
+                        .unwrap_or_else(|| new_ws_loc.clone());
+                    let rendered = markdown::render_markdown_document_at(&raw, &base_loc);
+                    let file_str = target.to_string_lossy().to_string();
+                    let file_name = target
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let rel_raw = workspace::normalize_rel_path(&canonical, &target);
+                    let rel_path = if rel_raw.is_empty() {
+                        file_name.clone()
+                    } else {
+                        rel_raw
+                    };
+
+                    Json(SetWorkspaceHomeResponse {
+                        ok: true,
+                        workspace_dir: ws_str,
+                        workspace_name: ws_name,
+                        is_remote: false,
+                        box_name: None,
+                        file_path: file_str,
+                        file_name,
+                        rel_path,
+                        total_files: root_listing.total_entries(),
+                        tree_html: root_listing.html,
+                        html: rendered.html,
+                        toc: rendered.toc,
+                        title: rendered.title,
+                        recent_homes,
+                    })
+                    .into_response()
+                } else {
+                    Json(SetWorkspaceHomeResponse {
+                        ok: true,
+                        workspace_dir: ws_str,
+                        workspace_name: ws_name.clone(),
+                        is_remote: false,
+                        box_name: None,
+                        file_path: String::new(),
+                        file_name: String::new(),
+                        rel_path: "Sin .md".to_string(),
+                        total_files: root_listing.total_entries(),
+                        tree_html: root_listing.html,
+                        html: build_empty_markdown_html(&ws_name),
+                        toc: Vec::new(),
+                        title: None,
+                        recent_homes,
+                    })
+                    .into_response()
                 }
             }
-        }
+            instabox::FsLocation::Instabox {
+                box_name,
+                remote_path,
+            } => {
+                let resolved = match state
+                    .instabox_mgr
+                    .resolve_target(&box_name, &remote_path, true, true)
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(serde_json::json!({ "error": e })),
+                        )
+                            .into_response();
+                    }
+                };
 
-        if state.record_daemon_flag {
-            let port = state.bound_port.load(Ordering::Relaxed);
-            if port != 0 {
-                write_daemon_info(&canonical, port);
+                state
+                    .instabox_mgr
+                    .clear_remote_watches_except(Some(&box_name));
+                if let Ok(mut wf) = state.watched_files.lock() {
+                    wf.clear();
+                }
+
+                let new_ws_loc = resolved.workspace_loc;
+                let new_file_loc = resolved.file_loc;
+                if let Ok(mut ws_lock) = state.workspace_loc.write() {
+                    *ws_lock = new_ws_loc.clone();
+                }
+                if let Ok(mut init_lock) = state.initial_file.write() {
+                    *init_lock = new_file_loc.clone();
+                }
+
+                let recent_homes = record_recent_home(&new_ws_loc);
+                let ws_str = new_ws_loc.to_uri_or_path();
+                let ws_name = new_ws_loc.workspace_display_name();
+                let root_listing = resolved.tree_listing.unwrap_or(workspace::DirectoryListing {
+                    dir_count: 0,
+                    file_count: 0,
+                    html: String::new(),
+                });
+
+                if let (Some(f_loc), Some(raw_md)) = (new_file_loc, resolved.doc_text) {
+                    let base_loc = f_loc.parent().unwrap_or_else(|| new_ws_loc.clone());
+                    let rendered = markdown::render_markdown_document_at(&raw_md, &base_loc);
+                    let file_name = f_loc.leaf_name();
+                    let rel_raw = new_ws_loc.normalize_rel_path(&f_loc);
+                    let rel_path = if rel_raw.is_empty() {
+                        file_name.clone()
+                    } else {
+                        rel_raw
+                    };
+
+                    Json(SetWorkspaceHomeResponse {
+                        ok: true,
+                        workspace_dir: ws_str,
+                        workspace_name: ws_name,
+                        is_remote: true,
+                        box_name: Some(box_name),
+                        file_path: f_loc.to_uri_or_path(),
+                        file_name,
+                        rel_path,
+                        total_files: root_listing.total_entries(),
+                        tree_html: root_listing.html,
+                        html: rendered.html,
+                        toc: rendered.toc,
+                        title: rendered.title,
+                        recent_homes,
+                    })
+                    .into_response()
+                } else {
+                    Json(SetWorkspaceHomeResponse {
+                        ok: true,
+                        workspace_dir: ws_str,
+                        workspace_name: ws_name.clone(),
+                        is_remote: true,
+                        box_name: Some(box_name),
+                        file_path: String::new(),
+                        file_name: String::new(),
+                        rel_path: "Sin .md".to_string(),
+                        total_files: root_listing.total_entries(),
+                        tree_html: root_listing.html,
+                        html: build_empty_markdown_html(&ws_name),
+                        toc: Vec::new(),
+                        title: None,
+                        recent_homes,
+                    })
+                    .into_response()
+                }
             }
-        }
-
-        let ws_str = canonical.to_string_lossy().to_string();
-        let ws_name = canonical
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| ws_str.clone());
-
-        if let Some(target) = default_md.filter(|p| p.is_file()) {
-            let raw = fs::read_to_string(&target).unwrap_or_default();
-            let base_dir = target.parent().unwrap_or(&canonical);
-            let rendered = markdown::render_markdown_document(&raw, base_dir);
-            let file_str = target.to_string_lossy().to_string();
-            let file_name = target
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let rel_raw = workspace::normalize_rel_path(&canonical, &target);
-            let rel_path = if rel_raw.is_empty() {
-                file_name.clone()
-            } else {
-                rel_raw
-            };
-
-            Json(SetWorkspaceHomeResponse {
-                ok: true,
-                workspace_dir: ws_str,
-                workspace_name: ws_name,
-                file_path: file_str,
-                file_name,
-                rel_path,
-                total_files: root_listing.total_entries(),
-                tree_html: root_listing.html,
-                html: rendered.html,
-                toc: rendered.toc,
-                title: rendered.title,
-            })
-            .into_response()
-        } else {
-            Json(SetWorkspaceHomeResponse {
-                ok: true,
-                workspace_dir: ws_str,
-                workspace_name: ws_name.clone(),
-                file_path: String::new(),
-                file_name: String::new(),
-                rel_path: "Sin .md".to_string(),
-                total_files: root_listing.total_entries(),
-                tree_html: root_listing.html,
-                html: build_empty_markdown_html(&ws_name),
-                toc: Vec::new(),
-                title: None,
-            })
-            .into_response()
         }
     })
     .await;
@@ -1416,6 +1875,90 @@ async fn api_set_workspace_home_handler(
         )
             .into_response(),
     }
+}
+
+async fn api_instabox_boxes_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<InstaboxBoxesQuery>,
+) -> impl IntoResponse {
+    let force = q.refresh == Some(1);
+    let resp = tokio::task::spawn_blocking(move || state.instabox_mgr.list_boxes(force))
+        .await
+        .unwrap_or(instabox::InstaboxBoxesResponse {
+            available: false,
+            boxes: Vec::new(),
+            error: Some("Error interno al consultar sandboxes".to_string()),
+        });
+    Json(resp)
+}
+
+async fn api_instabox_shortcuts_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<InstaboxShortcutsQuery>,
+) -> Response {
+    let box_name = q.box_name.trim().to_string();
+    if !instabox::is_valid_box_name(&box_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Nombre de sandbox inválido" })),
+        )
+            .into_response();
+    }
+    let b_clone = box_name.clone();
+    let res = tokio::task::spawn_blocking(move || state.instabox_mgr.list_shortcuts(&b_clone)).await;
+    match res {
+        Ok(Ok(shortcuts)) => Json(serde_json::json!({
+            "ok": true,
+            "box": box_name,
+            "shortcuts": shortcuts,
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "Error al leer rutas de sandbox" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_homes_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = load_user_config();
+    let cur = state.workspace_loc();
+    let launch_loc = instabox::FsLocation::Local(state.local_launch_dir.clone());
+    let term_homes: Vec<RecentHomeEntry> = state
+        .pty_mgr
+        .active_cwds()
+        .into_iter()
+        .filter_map(|raw| instabox::FsLocation::parse(&raw))
+        .map(|loc| RecentHomeEntry {
+            uri: loc.to_uri_or_path(),
+            label: loc.workspace_display_name(),
+            is_remote: loc.is_instabox(),
+            box_name: loc.box_name().map(str::to_string),
+        })
+        .collect();
+
+    Json(serde_json::json!({
+        "ok": true,
+        "currentHome": {
+            "uri": cur.to_uri_or_path(),
+            "label": cur.workspace_display_name(),
+            "isRemote": cur.is_instabox(),
+            "boxName": cur.box_name(),
+        },
+        "launchHome": {
+            "uri": launch_loc.to_uri_or_path(),
+            "label": launch_loc.workspace_display_name(),
+            "isRemote": false,
+        },
+        "terminalHomes": term_homes,
+        "recentHomes": cfg.recent_homes,
+    }))
 }
 
 async fn api_open_external_handler(Json(payload): Json<OpenExternalPayload>) -> Response {
@@ -1436,12 +1979,11 @@ async fn api_prefs_handler(Json(patch): Json<serde_json::Value>) -> impl IntoRes
 }
 
 async fn api_health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let ws_dir = state.workspace_dir();
     Json(serde_json::json!({
         "ok": true,
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
-        "workspace": ws_dir.to_string_lossy(),
+        "workspace": state.local_launch_dir.to_string_lossy(),
         "buildSig": current_build_signature(),
         "activePtys": state.pty_mgr.active_count(),
     }))
@@ -1449,7 +1991,8 @@ async fn api_health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
 
 async fn api_daemon_stop_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     state.pty_mgr.kill_all();
-    remove_daemon_info(&state.workspace_dir());
+    state.instabox_mgr.shutdown_all();
+    remove_daemon_info(&state.local_launch_dir);
     let st = Arc::clone(&state);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1462,7 +2005,7 @@ async fn api_daemon_stop_handler(State(state): State<Arc<AppState>>) -> impl Int
 }
 
 async fn api_get_workspace_state_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(load_workspace_state(&state.workspace_dir()).unwrap_or(serde_json::Value::Null))
+    Json(load_workspace_state(&state.local_launch_dir).unwrap_or(serde_json::Value::Null))
 }
 
 async fn api_save_workspace_state_handler(
@@ -1471,7 +2014,7 @@ async fn api_save_workspace_state_handler(
 ) -> Response {
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(val) if val.is_object() => {
-            save_workspace_state(&state.workspace_dir(), &val);
+            save_workspace_state(&state.local_launch_dir, &val);
             Json(serde_json::json!({ "ok": true })).into_response()
         }
         _ => (
@@ -1764,7 +2307,32 @@ async fn api_app_quit_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
     Json(serde_json::json!({ "ok": true }))
 }
 
-async fn local_file_handler(Query(q): Query<LocalFileQuery>) -> Response {
+async fn local_file_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LocalFileQuery>,
+) -> Response {
+    if let Some((box_name, remote_path)) = instabox::parse_instabox_spec(&q.path) {
+        let mgr = Arc::clone(&state.instabox_mgr);
+        let rp_for_mime = remote_path.clone();
+        let bytes_res =
+            tokio::task::spawn_blocking(move || mgr.read_bytes(&box_name, &remote_path)).await;
+        return match bytes_res {
+            Ok(Ok(bytes)) => {
+                let mime = mime_guess::from_path(&rp_for_mime).first_or_octet_stream();
+                let mut res = Response::new(Body::from(bytes));
+                res.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(mime.as_ref())
+                        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+                );
+                res.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                res
+            }
+            _ => (StatusCode::NOT_FOUND, "Not found").into_response(),
+        };
+    }
+
     let p = PathBuf::from(&q.path);
     if !p.is_file() {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
@@ -1838,14 +2406,34 @@ async fn pty_ws_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("anon-{}", ANON_PTY_SEQ.fetch_add(1, Ordering::SeqCst)));
-    let cwd = q
-        .cwd
+
+    let parsed_uri_ibx = q.cwd.as_deref().and_then(instabox::parse_instabox_spec);
+    let explicit_ibx = q
+        .instabox
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| workspace::clean_canonical_path(Path::new(s)))
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| state.workspace_dir());
+        .map(str::to_string)
+        .or_else(|| parsed_uri_ibx.as_ref().map(|(b, _)| b.clone()));
+    let explicit_remote_cwd = q
+        .remote_cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| parsed_uri_ibx.as_ref().map(|(_, p)| p.clone()));
+
+    let cwd = if explicit_ibx.is_some() {
+        state.local_launch_dir.clone()
+    } else {
+        q.cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| workspace::clean_canonical_path(Path::new(s)))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| state.workspace_dir())
+    };
     let cols = q.cols.unwrap_or(90);
     let rows = q.rows.unwrap_or(26);
     let initial_paused = q.paused == Some(1);
@@ -1854,12 +2442,16 @@ async fn pty_ws_handler(
         code: q.task_code,
         name: q.task_name,
         url: q.task_url,
+        instabox: explicit_ibx,
+        remote_cwd: explicit_remote_cwd,
     };
     let pty_mgr = Arc::clone(&state.pty_mgr);
+    let instabox_mgr = Arc::clone(&state.instabox_mgr);
     ws.on_upgrade(move |socket| {
         pty::handle_pty_ws(
             socket,
             pty_mgr,
+            instabox_mgr,
             session_id,
             cwd,
             cols,
@@ -2210,7 +2802,10 @@ fn sanitize_cli_path_arg(raw_arg: &str) -> String {
     }
 }
 
-fn resolve_initial_target(target_arg: Option<&str>, explicit_workspace: Option<&str>) -> (Option<PathBuf>, PathBuf, bool) {
+fn resolve_initial_target(
+    target_arg: Option<&str>,
+    explicit_workspace: Option<&str>,
+) -> (Option<instabox::FsLocation>, instabox::FsLocation, PathBuf, bool) {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     #[cfg(windows)]
@@ -2218,6 +2813,24 @@ fn resolve_initial_target(target_arg: Option<&str>, explicit_workspace: Option<&
         if let Some(home) = dirs::home_dir().filter(|p| p.is_dir()) {
             let _ = std::env::set_current_dir(&home);
             cwd = home;
+        }
+    }
+    let local_launch = workspace::clean_canonical_path(&cwd);
+
+    if let Some(t) = target_arg {
+        if let Some((box_name, remote_path)) = instabox::parse_instabox_spec(t) {
+            let low = remote_path.to_ascii_lowercase();
+            let is_md = low.ends_with(".md") || low.ends_with(".markdown");
+            if is_md {
+                let file_loc = instabox::FsLocation::instabox(&box_name, &remote_path);
+                let ws_loc = explicit_workspace
+                    .and_then(instabox::FsLocation::parse)
+                    .or_else(|| file_loc.parent())
+                    .unwrap_or_else(|| instabox::FsLocation::instabox(&box_name, "~"));
+                return (Some(file_loc), ws_loc, local_launch, false);
+            }
+            let ws_loc = instabox::FsLocation::instabox(&box_name, &remote_path);
+            return (None, ws_loc, local_launch, true);
         }
     }
 
@@ -2245,22 +2858,39 @@ fn resolve_initial_target(target_arg: Option<&str>, explicit_workspace: Option<&
     let canonical = workspace::clean_canonical_path(&raw);
 
     if canonical.is_dir() {
-        let initial = workspace::pick_shallow_default_markdown_file(&canonical);
-        return (initial, canonical, true);
+        let initial = workspace::pick_shallow_default_markdown_file(&canonical)
+            .map(instabox::FsLocation::Local);
+        return (
+            initial,
+            instabox::FsLocation::Local(canonical.clone()),
+            canonical,
+            true,
+        );
     }
 
     let ws = if let Some(exp) = explicit_workspace {
-        PathBuf::from(exp)
+        match instabox::FsLocation::parse(exp) {
+            Some(instabox::FsLocation::Local(p)) => p,
+            _ => PathBuf::from(exp),
+        }
     } else {
         let home = dirs::home_dir();
-        if canonical.starts_with(&cwd) && Some(cwd.as_path()) != home.as_deref() && cwd.parent().is_some() {
-            cwd
+        if canonical.starts_with(&cwd)
+            && Some(cwd.as_path()) != home.as_deref()
+            && cwd.parent().is_some()
+        {
+            local_launch.clone()
         } else {
             canonical.parent().unwrap_or(&canonical).to_path_buf()
         }
     };
 
-    (Some(canonical), ws, false)
+    (
+        Some(instabox::FsLocation::Local(canonical)),
+        instabox::FsLocation::Local(ws.clone()),
+        ws,
+        false,
+    )
 }
 
 fn run_self_update() {
@@ -2371,23 +3001,26 @@ fn main() {
     let maximized = if cli.windowed { false } else { user_cfg.maximized };
     let split_arg = cli.split.clone().or_else(|| cli.second_target.clone());
 
-    let (initial_file, workspace_dir, is_dir_target) =
+    let (initial_file, workspace_loc, local_launch_dir, is_dir_target) =
         resolve_initial_target(cli.target.as_deref(), cli.workspace.as_deref());
     let effective_dir_mode = cli.dir_mode || is_dir_target;
 
     if cli.stop {
-        if stop_existing_daemon(&workspace_dir) {
+        if stop_existing_daemon(&local_launch_dir) {
             println!(
                 "Servidor y terminales detenidos en {}",
-                workspace_dir.display()
+                local_launch_dir.display()
             );
         } else {
-            println!("No había servidor activo en {}", workspace_dir.display());
+            println!("No había servidor activo en {}", local_launch_dir.display());
         }
         return;
     }
 
     let resolved_split = split_arg.map(|s| {
+        if let Some((b, rp)) = instabox::parse_instabox_spec(&s) {
+            return instabox::FsLocation::instabox(&b, &rp);
+        }
         let p = PathBuf::from(&s);
         let full = if p.is_absolute() {
             p
@@ -2398,30 +3031,23 @@ fn main() {
             eprintln!("Error: no existe el segundo archivo '{}'", s);
             std::process::exit(1);
         }
-        full.canonicalize().unwrap_or(full)
+        instabox::FsLocation::Local(full.canonicalize().unwrap_or(full))
     });
 
     // Detach server in background by default so terminal prompt returns immediately
     if !cli.foreground && !cli.server_child && !cli.no_open {
         let label = if effective_dir_mode || initial_file.is_none() {
-            format!(
-                "carpeta {}",
-                workspace_dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| workspace_dir.to_string_lossy().to_string())
-            )
+            format!("carpeta {}", workspace_loc.workspace_display_name())
         } else {
             initial_file
                 .as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().to_string())
+                .map(|p| p.leaf_name())
                 .unwrap_or_default()
         };
 
         // Reuse existing per-workspace daemon if alive so open terminals persist seamlessly!
-        if cli.port == 0 && cli.stdin_file.is_none() {
-            if let Some(existing_port) = probe_existing_daemon(&workspace_dir) {
+        if cli.port == 0 && cli.stdin_file.is_none() && !workspace_loc.is_instabox() {
+            if let Some(existing_port) = probe_existing_daemon(&local_launch_dir) {
                 let mut q_parts: Vec<String> = Vec::new();
                 if effective_dir_mode {
                     q_parts.push("dir=1".to_string());
@@ -2429,13 +3055,13 @@ fn main() {
                     q_parts.push("dir=0".to_string());
                     q_parts.push(format!(
                         "file={}",
-                        percent_encode_query_val(&f.to_string_lossy())
+                        percent_encode_query_val(&f.to_uri_or_path())
                     ));
                 }
                 if let Some(ref sp) = resolved_split {
                     q_parts.push(format!(
                         "split={}",
-                        percent_encode_query_val(&sp.to_string_lossy())
+                        percent_encode_query_val(&sp.to_uri_or_path())
                     ));
                     if cli.horizontal {
                         q_parts.push("hz=1".to_string());
@@ -2455,17 +3081,17 @@ fn main() {
         let exe = std::env::current_exe().expect("Cannot locate mdv executable");
         let mut cmd = Command::new(exe);
         if let Some(ref f) = initial_file {
-            cmd.arg(f);
+            cmd.arg(f.to_uri_or_path());
         } else {
-            cmd.arg(&workspace_dir);
+            cmd.arg(workspace_loc.to_uri_or_path());
         }
         cmd.arg("--workspace")
-            .arg(&workspace_dir)
+            .arg(&local_launch_dir)
             .arg("--server-child")
             .arg("--theme")
             .arg(&theme);
         if let Some(ref sp) = resolved_split {
-            cmd.arg("--split").arg(sp);
+            cmd.arg("--split").arg(sp.to_uri_or_path());
             if cli.horizontal {
                 cmd.arg("--hz");
             }
@@ -2517,27 +3143,26 @@ fn main() {
     #[cfg(windows)]
     let initial_win_title = initial_file
         .as_ref()
-        .and_then(|p| p.file_name())
-        .map(|n| format!("{} — mdv", n.to_string_lossy()))
-        .unwrap_or_else(|| {
-            let ws_label = workspace_dir
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "mdv".to_string());
-            format!("{} — mdv", ws_label)
-        });
+        .map(|p| format!("{} — mdv", p.leaf_name()))
+        .unwrap_or_else(|| format!("{} — mdv", workspace_loc.workspace_display_name()));
 
     let server_future = async move {
+        let _ = record_recent_home(&workspace_loc);
         let (reload_tx, _) = broadcast::channel::<String>(32);
+        let instabox_mgr = Arc::new(instabox::InstaboxManager::new(reload_tx.clone()));
         let mut initial_map = HashMap::new();
         if let Some(ref f) = initial_file {
-            if let Some(sig) = compute_file_sha1(f) {
-                initial_map.insert(f.clone(), sig);
+            if let Some(fp) = f.as_local_path() {
+                if let Some(sig) = compute_file_sha1(fp) {
+                    initial_map.insert(fp.to_path_buf(), sig);
+                }
             }
         }
         if let Some(ref sp) = resolved_split {
-            if let Some(sig) = compute_file_sha1(sp) {
-                initial_map.insert(sp.clone(), sig);
+            if let Some(fp) = sp.as_local_path() {
+                if let Some(sig) = compute_file_sha1(fp) {
+                    initial_map.insert(fp.to_path_buf(), sig);
+                }
             }
         }
 
@@ -2551,9 +3176,9 @@ fn main() {
             } else {
                 "vertical".to_string()
             },
-            workspace_dir: RwLock::new(workspace_dir.clone()),
+            local_launch_dir: local_launch_dir.clone(),
+            workspace_loc: RwLock::new(workspace_loc.clone()),
             bound_port: AtomicU16::new(0),
-            record_daemon_flag: record_daemon,
             is_foreground_win: is_fg_win,
             dir_mode: effective_dir_mode,
             default_theme: theme,
@@ -2567,6 +3192,7 @@ fn main() {
             github: github::GitHubRuntime::default(),
             updater: updater::UpdaterRuntime::default(),
             pty_mgr: Arc::new(pty::PtyManager::default()),
+            instabox_mgr,
         });
 
         // Run blocking filesystem live-reload watchers on a dedicated OS thread (never on Tokio async workers!)
@@ -2584,6 +3210,12 @@ fn main() {
                         if st.active_clients.load(Ordering::Relaxed) == 0 {
                             continue;
                         }
+                        // When Home is an Instabox, live-reload push events come directly from InstaboxBridge!
+                        let Some(cur_ws) = st.workspace_loc().as_local_path().map(Path::to_path_buf) else {
+                            last_ws = None;
+                            last_sig = None;
+                            continue;
+                        };
 
                         // 1. Check watched open Markdown files (every 350ms)
                         let paths_to_check: Vec<(PathBuf, String)> = st
@@ -2610,7 +3242,6 @@ fn main() {
                         }
 
                         // 2. Check shallow root workspace directory signature (every ~4.9s, zero recursive walk!)
-                        let cur_ws = st.workspace_dir();
                         if last_ws.as_ref() != Some(&cur_ws) {
                             last_ws = Some(cur_ws.clone());
                             last_sig = None;
@@ -2638,7 +3269,7 @@ fn main() {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(45)).await;
                 if !st.had_client.load(Ordering::SeqCst) {
-                    remove_daemon_info(&st.workspace_dir());
+                    remove_daemon_info(&st.local_launch_dir);
                     std::process::exit(0);
                 }
             });
@@ -2651,6 +3282,9 @@ fn main() {
             .route("/api/health", get(api_health_handler))
             .route("/api/daemon-stop", post(api_daemon_stop_handler))
             .route("/api/workspace-home", post(api_set_workspace_home_handler))
+            .route("/api/homes", get(api_homes_handler))
+            .route("/api/instabox/boxes", get(api_instabox_boxes_handler))
+            .route("/api/instabox/shortcuts", get(api_instabox_shortcuts_handler))
             .route(
                 "/api/workspace-state",
                 get(api_get_workspace_state_handler).post(api_save_workspace_state_handler),
@@ -2759,7 +3393,7 @@ fn main() {
             .bound_port
             .store(local_addr.port(), Ordering::Relaxed);
         if record_daemon {
-            write_daemon_info(&workspace_dir, local_addr.port());
+            write_daemon_info(&local_launch_dir, local_addr.port());
         }
         let url = format!("http://127.0.0.1:{}", local_addr.port());
 
@@ -2768,7 +3402,7 @@ fn main() {
                 "mdv {} (Rust) escuchando en {} ({})",
                 env!("CARGO_PKG_VERSION"),
                 url,
-                workspace_dir.display()
+                workspace_loc.to_uri_or_path()
             );
         }
 

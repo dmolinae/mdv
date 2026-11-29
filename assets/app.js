@@ -127,6 +127,13 @@
   const settingsWrapEl = document.getElementById('mdv-settings-wrap');
   const btnSettings = document.getElementById('mdv-settings-btn');
   const settingsPopoverEl = document.getElementById('mdv-settings-popover');
+  const homeWrapEl = document.getElementById('mdv-home-wrap');
+  const btnHome = document.getElementById('mdv-home-btn');
+  const homeCloudIconEl = document.getElementById('mdv-home-cloud-icon');
+  const homePopoverEl = document.getElementById('mdv-home-popover');
+  const termIbxWrapEl = document.getElementById('mdv-term-ibx-wrap');
+  const btnTermInstabox = document.getElementById('mdv-term-instabox-btn');
+  const termIbxPopoverEl = document.getElementById('mdv-term-ibx-popover');
   const topbarEl = document.getElementById('mdv-topbar');
   const workspaceCrumbEl = document.querySelector('.mdv-workspace-crumb-main');
   const explorerWorkspaceTitleEl = document.querySelector('.mdv-explorer-header .mdv-panel-title');
@@ -165,7 +172,7 @@
     const isInteractiveTopbarTarget = (target) =>
       Boolean(
         target?.closest?.(
-          'button, select, input, a, .mdv-combobox, .mdv-combobox-popover, .mdv-settings-wrap, .mdv-settings-popover, .mdv-btn-pill-group, .mdv-win-controls'
+          'button, select, input, a, .mdv-combobox, .mdv-combobox-popover, .mdv-settings-wrap, .mdv-settings-popover, .mdv-home-wrap, .mdv-home-popover, .mdv-term-ibx-wrap, .mdv-ibx-popover, .mdv-btn-pill-group, .mdv-win-controls'
         )
       );
 
@@ -472,6 +479,8 @@
         id: node.id,
         cwd: node.cwd || '',
         explicitCwd: Boolean(node.explicitCwd),
+        instabox: node.dedicatedInstabox ? node.instabox || null : null,
+        remoteCwd: node.dedicatedInstabox ? node.remoteCwd || '' : '',
         taskMeta: node.taskMeta || null,
         worktreeMeta: node.worktreeMeta || null
       };
@@ -493,6 +502,8 @@
           id: p.id,
           cwd: p.cwd || '',
           explicitCwd: Boolean(p.explicitCwd),
+          instabox: p.dedicatedInstabox ? p.instabox || null : null,
+          remoteCwd: p.dedicatedInstabox ? p.remoteCwd || '' : '',
           taskMeta: p.taskMeta || null,
           worktreeMeta: p.worktreeMeta || null
         });
@@ -1023,8 +1034,70 @@
     return api;
   }
 
+  function parseInstaboxUri(raw) {
+    const s = String(raw || '').trim();
+    if (!s.toLowerCase().startsWith('instabox://')) return null;
+    const rest = s.slice('instabox://'.length);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx < 0) {
+      return rest ? { boxName: rest, remotePath: '~' } : null;
+    }
+    const boxName = rest.slice(0, slashIdx).trim();
+    if (!boxName) return null;
+    const tail = rest.slice(slashIdx + 1).trim();
+    let remotePath = '~';
+    if (!tail || tail === '~') {
+      remotePath = '~';
+    } else if (tail.startsWith('~/')) {
+      remotePath = tail;
+    } else {
+      remotePath = `/${tail}`;
+    }
+    return { boxName, remotePath };
+  }
+
+  function formatHomeDisplayPath(uriOrPath) {
+    const ibx = parseInstaboxUri(uriOrPath);
+    if (ibx) {
+      return `${ibx.boxName}:${ibx.remotePath}`;
+    }
+    return String(uriOrPath || '');
+  }
+
+  let cachedInstaboxBoxes = null;
+  const cachedBoxShortcuts = new Map();
+  let expandedShortcutBox = initCfg.homeBoxName || '';
+
   function isSettingsMenuOpen() {
     return Boolean(settingsPopoverEl && !settingsPopoverEl.hidden);
+  }
+
+  function isHomeMenuOpen() {
+    return Boolean(homePopoverEl && !homePopoverEl.hidden);
+  }
+
+  function isIbxMenuOpen() {
+    return Boolean(termIbxPopoverEl && !termIbxPopoverEl.hidden);
+  }
+
+  function closeHomeMenu({ restoreTerminalFocus = false } = {}) {
+    if (!homePopoverEl || homePopoverEl.hidden) return;
+    homePopoverEl.hidden = true;
+    homeWrapEl?.classList.remove('is-open');
+    btnHome?.setAttribute('aria-expanded', 'false');
+    if (restoreTerminalFocus && focusZone === 'terminal') {
+      activeTermPane()?.term?.focus?.();
+    }
+  }
+
+  function closeIbxMenu({ restoreTerminalFocus = false } = {}) {
+    if (!termIbxPopoverEl || termIbxPopoverEl.hidden) return;
+    termIbxPopoverEl.hidden = true;
+    termIbxWrapEl?.classList.remove('is-open');
+    btnTermInstabox?.setAttribute('aria-expanded', 'false');
+    if (restoreTerminalFocus && focusZone === 'terminal') {
+      activeTermPane()?.term?.focus?.();
+    }
   }
 
   function closeSettingsMenu({ restoreTerminalFocus = false } = {}) {
@@ -1051,12 +1124,264 @@
       closeSettingsMenu({ restoreTerminalFocus: true });
       return;
     }
+    closeHomeMenu({ restoreTerminalFocus: false });
+    closeIbxMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) {
       activeOpenCombobox.close({ restoreTerminalFocus: false });
     }
     settingsPopoverEl.hidden = false;
     settingsWrapEl?.classList.add('is-open');
     btnSettings?.setAttribute('aria-expanded', 'true');
+  }
+
+  async function fetchInstaboxBoxes(forceRefresh = false) {
+    if (!forceRefresh && cachedInstaboxBoxes) {
+      return cachedInstaboxBoxes;
+    }
+    try {
+      const qs = forceRefresh ? '?refresh=1' : '';
+      const res = await fetch(`/api/instabox/boxes${qs}`, { cache: 'no-store' });
+      if (res.ok) {
+        cachedInstaboxBoxes = await res.json();
+        return cachedInstaboxBoxes;
+      }
+    } catch {}
+    return cachedInstaboxBoxes || { available: false, boxes: [], error: 'No se pudo consultar instabox ls' };
+  }
+
+  async function fetchShortcutsForBox(boxName, forceRefresh = false) {
+    if (!forceRefresh && cachedBoxShortcuts.has(boxName)) {
+      return cachedBoxShortcuts.get(boxName);
+    }
+    try {
+      const res = await fetch(`/api/instabox/shortcuts?box=${encodeURIComponent(boxName)}`, {
+        cache: 'no-store'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.ok && Array.isArray(data.shortcuts)) {
+        cachedBoxShortcuts.set(boxName, { ok: true, shortcuts: data.shortcuts });
+        return cachedBoxShortcuts.get(boxName);
+      }
+      return { ok: false, error: data?.error || 'No se pudo conectar a la sandbox' };
+    } catch {
+      return { ok: false, error: 'Error de red conectando a la sandbox' };
+    }
+  }
+
+  function statusDotClass(status) {
+    const s = String(status || '').toLowerCase();
+    if (s === 'running' || s === 'started') return 'is-running';
+    if (s === 'paused' || s === 'suspended' || s === 'waking' || s === 'starting') return 'is-paused';
+    return 'is-stopped';
+  }
+
+  async function renderIbxTermPopover({ forceRefresh = false } = {}) {
+    if (!termIbxPopoverEl) return;
+    if (!cachedInstaboxBoxes || forceRefresh) {
+      termIbxPopoverEl.innerHTML = `<div class="mdv-pop-loading">Consultando <code>instabox ls</code>...</div>`;
+    }
+    const info = await fetchInstaboxBoxes(forceRefresh);
+    if (!isIbxMenuOpen()) return;
+
+    if (!info.available) {
+      termIbxPopoverEl.innerHTML = `
+        <div class="mdv-pop-head">
+          <span>Terminales Instabox</span>
+          <button type="button" class="mdv-mini-btn" data-ibx-term-refresh title="Reintentar">↻</button>
+        </div>
+        <div class="mdv-pop-empty">${escapeHtmlAttr(info.error || 'CLI instabox no disponible')}</div>`;
+      return;
+    }
+
+    const boxes = Array.isArray(info.boxes) ? info.boxes : [];
+    const listHtml = boxes.length
+      ? boxes
+          .map(
+            (b) => `
+          <button type="button" class="mdv-pop-item" data-open-ibx-term="${escapeHtmlAttr(b.name)}" title="Abrir nueva terminal con instabox ssh ${escapeHtmlAttr(b.name)}">
+            <span class="mdv-ibx-dot ${statusDotClass(b.status)}"></span>
+            <span class="mdv-pop-item-main">
+              <strong>${escapeHtmlAttr(b.name)}</strong>
+              <small>${escapeHtmlAttr(b.status)}${b.template ? ` · ${escapeHtmlAttr(b.template)}` : ''}</small>
+            </span>
+            <span class="mdv-kbd">ssh</span>
+          </button>`
+          )
+          .join('')
+      : `<div class="mdv-pop-empty">${escapeHtmlAttr(info.error || 'No tienes sandboxes creadas en Instabox.')}</div>`;
+
+    termIbxPopoverEl.innerHTML = `
+      <div class="mdv-pop-head">
+        <span>Nueva terminal en Instabox</span>
+        <button type="button" class="mdv-mini-btn" data-ibx-term-refresh title="Actualizar sandboxes">↻</button>
+      </div>
+      <div class="mdv-pop-list">${listHtml}</div>`;
+  }
+
+  function toggleIbxMenu() {
+    if (!termIbxPopoverEl) return;
+    if (!termIbxPopoverEl.hidden) {
+      closeIbxMenu({ restoreTerminalFocus: true });
+      return;
+    }
+    closeSettingsMenu({ restoreTerminalFocus: false });
+    closeHomeMenu({ restoreTerminalFocus: false });
+    if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
+    termIbxPopoverEl.hidden = false;
+    termIbxWrapEl?.classList.add('is-open');
+    btnTermInstabox?.setAttribute('aria-expanded', 'true');
+    renderIbxTermPopover({ forceRefresh: false });
+  }
+
+  async function renderHomePopover({ forceRefresh = false } = {}) {
+    if (!homePopoverEl) return;
+    const curNorm = normalizeComparablePath(initCfg.workspaceDir);
+
+    let homesData = null;
+    try {
+      const hRes = await fetch('/api/homes', { cache: 'no-store' });
+      if (hRes.ok) homesData = await hRes.json();
+    } catch {}
+
+    const quickEntries = [];
+    const seenNorm = new Set();
+    const pushQuick = (uri, label, isRemote, badgeText = '') => {
+      if (!uri) return;
+      const norm = normalizeComparablePath(uri);
+      if (!norm || seenNorm.has(norm)) return;
+      seenNorm.add(norm);
+      quickEntries.push({
+        uri,
+        label: label || uri.split(/[/\\]/).filter(Boolean).pop() || uri,
+        isRemote: Boolean(isRemote || parseInstaboxUri(uri)),
+        isCurrent: norm === curNorm,
+        badgeText
+      });
+    };
+
+    if (homesData?.launchHome?.uri) {
+      pushQuick(homesData.launchHome.uri, homesData.launchHome.label, false, 'Local inicial');
+    } else if (initCfg.localLaunchDir) {
+      pushQuick(initCfg.localLaunchDir, '', false, 'Local inicial');
+    }
+    if (Array.isArray(homesData?.terminalHomes)) {
+      for (const th of homesData.terminalHomes) {
+        pushQuick(th.uri, th.label, th.isRemote, 'En terminal');
+      }
+    }
+    const recents = Array.isArray(homesData?.recentHomes)
+      ? homesData.recentHomes
+      : Array.isArray(initCfg.recentHomes)
+        ? initCfg.recentHomes
+        : [];
+    for (const rh of recents) {
+      pushQuick(rh.uri, rh.label, rh.isRemote, '');
+    }
+
+    const quickHtml = quickEntries
+      .slice(0, 8)
+      .map(
+        (item) => `
+        <button type="button" class="mdv-pop-item${item.isCurrent ? ' is-current' : ''}" data-select-home="${escapeHtmlAttr(item.uri)}" title="${escapeHtmlAttr(formatHomeDisplayPath(item.uri))}">
+          <span class="mdv-home-item-icon">${item.isRemote ? '☁' : '💻'}</span>
+          <span class="mdv-pop-item-main">
+            <strong>${escapeHtmlAttr(item.label)}</strong>
+            <small>${escapeHtmlAttr(formatHomeDisplayPath(item.uri))}</small>
+          </span>
+          ${item.isCurrent ? '<span class="mdv-home-pill is-active">Actual</span>' : item.badgeText ? `<span class="mdv-home-pill">${escapeHtmlAttr(item.badgeText)}</span>` : ''}
+        </button>`
+      )
+      .join('');
+
+    const ibxInfo = await fetchInstaboxBoxes(forceRefresh);
+    if (!isHomeMenuOpen()) return;
+
+    const boxes = Array.isArray(ibxInfo?.boxes) ? ibxInfo.boxes : [];
+    if (!expandedShortcutBox && boxes.length > 0) {
+      const preferred = boxes.find((b) => b.name === initCfg.homeBoxName) || boxes[0];
+      expandedShortcutBox = preferred ? preferred.name : '';
+    }
+
+    let expandedShortcuts = null;
+    if (expandedShortcutBox && boxes.some((b) => b.name === expandedShortcutBox)) {
+      expandedShortcuts = await fetchShortcutsForBox(expandedShortcutBox, forceRefresh);
+      if (!isHomeMenuOpen()) return;
+    }
+
+    const boxesHtml = !ibxInfo?.available
+      ? `<div class="mdv-pop-empty">${escapeHtmlAttr(ibxInfo?.error || 'Instabox CLI no detectado')}</div>`
+      : boxes.length === 0
+        ? `<div class="mdv-pop-empty">${escapeHtmlAttr(ibxInfo?.error || 'Sin sandboxes activas')}</div>`
+        : boxes
+            .map((b) => {
+              const isExp = b.name === expandedShortcutBox;
+              let subHtml = '';
+              if (isExp && expandedShortcuts) {
+                if (!expandedShortcuts.ok) {
+                  subHtml = `<div class="mdv-ibx-shortcuts-err">${escapeHtmlAttr(expandedShortcuts.error)}</div>`;
+                } else {
+                  const chips = (expandedShortcuts.shortcuts || [])
+                    .map((sc) => {
+                      const icon =
+                        sc.kind === 'brain' || sc.kind === 'brain-session'
+                          ? '🧠'
+                          : sc.kind === 'repo'
+                            ? '📦'
+                            : '📁';
+                      const isAct = normalizeComparablePath(sc.uri) === curNorm;
+                      return `<button type="button" class="mdv-ibx-chip${isAct ? ' is-current' : ''}" data-select-home="${escapeHtmlAttr(sc.uri)}" title="${escapeHtmlAttr(sc.path)}">${icon} ${escapeHtmlAttr(sc.label)}</button>`;
+                    })
+                    .join('');
+                  subHtml = `<div class="mdv-ibx-shortcuts">${chips}</div>`;
+                }
+              }
+              return `
+                <div class="mdv-ibx-box-card${isExp ? ' is-expanded' : ''}">
+                  <div class="mdv-ibx-box-row">
+                    <button type="button" class="mdv-ibx-box-toggle" data-expand-ibx-home="${escapeHtmlAttr(b.name)}" title="Explorar rutas rápidas en ${escapeHtmlAttr(b.name)}">
+                      <span class="mdv-ibx-dot ${statusDotClass(b.status)}"></span>
+                      <strong>${escapeHtmlAttr(b.name)}</strong>
+                      <small>${escapeHtmlAttr(b.status)}</small>
+                    </button>
+                    <button type="button" class="mdv-mini-btn" data-open-ibx-term="${escapeHtmlAttr(b.name)}" title="Abrir terminal SSH en ${escapeHtmlAttr(b.name)}">&gt;_</button>
+                  </div>
+                  ${subHtml}
+                </div>`;
+            })
+            .join('');
+
+    homePopoverEl.innerHTML = `
+      <div class="mdv-pop-head">
+        <span>Home de Markdown (Local / Instabox)</span>
+        <div class="mdv-pop-head-actions">
+          <kbd class="mdv-kbd">Alt+H</kbd>
+          <button type="button" class="mdv-mini-btn" data-home-pop-refresh title="Actualizar sandboxes y rutas">↻</button>
+        </div>
+      </div>
+      <div class="mdv-pop-section-label">Accesos y terminales activas</div>
+      <div class="mdv-pop-list">${quickHtml || '<div class="mdv-pop-empty">Sin rutas recientes</div>'}</div>
+      <div class="mdv-pop-section-label">Sandboxes Instabox (Repos y Artifacts)</div>
+      <div class="mdv-pop-ibx-list">${boxesHtml}</div>
+      <form class="mdv-home-manual-form" data-home-manual-form>
+        <input type="text" class="mdv-home-manual-input" placeholder="Ruta local o instabox://box/ruta..." value="${escapeHtmlAttr(initCfg.workspaceDir || '')}" spellcheck="false" autocomplete="off" />
+        <button type="submit" class="mdv-pane-btn">Ir</button>
+      </form>`;
+  }
+
+  function toggleHomeMenu() {
+    if (!homePopoverEl) return;
+    if (!homePopoverEl.hidden) {
+      closeHomeMenu({ restoreTerminalFocus: true });
+      return;
+    }
+    closeSettingsMenu({ restoreTerminalFocus: false });
+    closeIbxMenu({ restoreTerminalFocus: false });
+    if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
+    homePopoverEl.hidden = false;
+    homeWrapEl?.classList.add('is-open');
+    btnHome?.setAttribute('aria-expanded', 'true');
+    homePopoverEl.innerHTML = `<div class="mdv-pop-loading">Cargando ubicaciones...</div>`;
+    renderHomePopover({ forceRefresh: false });
   }
 
   document.addEventListener('mousedown', (e) => {
@@ -1075,6 +1400,12 @@
       ) {
         closeSettingsMenu({ restoreTerminalFocus: false });
       }
+    }
+    if (isHomeMenuOpen() && !homeWrapEl?.contains(e.target)) {
+      closeHomeMenu({ restoreTerminalFocus: false });
+    }
+    if (isIbxMenuOpen() && !termIbxWrapEl?.contains(e.target)) {
+      closeIbxMenu({ restoreTerminalFocus: false });
     }
   });
 
@@ -1347,7 +1678,7 @@
     return '';
   }
 
-  function buildPaneHeaderHtml(id, kind, titleText, taskMeta = null, worktreeMeta = null) {
+  function buildPaneHeaderHtml(id, kind, titleText, taskMeta = null, worktreeMeta = null, instaboxName = null) {
     if (kind === 'terminal') {
       let leftBadge = `<span class="mdv-term-glyph">&gt;_</span>`;
       const safeStatusColor = sanitizeCssColor(taskMeta?.statusColor);
@@ -1366,6 +1697,7 @@
         const tip = taskMeta.status ? `Estado en ClickUp: ${taskMeta.status}` : taskMeta.code;
         leftBadge = `<span class="mdv-term-task-badge" data-pane-task-badge${colorStyleAttr} title="${escapeHtmlAttr(tip)}">${escapeHtmlAttr(taskMeta.code)}</span>`;
       }
+      const ibxBadge = `<span class="mdv-term-ibx-badge" data-pane-ibx-badge${instaboxName ? '' : ' hidden'}>☁ ${escapeHtmlAttr(instaboxName || '')}</span>`;
       const setHomeBtn =
         !taskMeta && !worktreeMeta
           ? `<button type="button" class="mdv-pane-btn mdv-set-home-btn" data-pane-set-home="${id}" hidden title="Establecer este directorio como nuevo Home de Markdown"><svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 7.5 8 2.6l5.8 4.9"/><path d="M4.2 6.7v6.3h7.6V6.7"/></svg><span>Nuevo Home</span></button>`
@@ -1383,6 +1715,7 @@
           <div class="mdv-pane-bar-left">
             <span class="mdv-pane-dot"></span>
             ${leftBadge}
+            ${ibxBadge}
             <span class="mdv-pane-title" data-pane-title>${escapeHtmlAttr(titleText)}</span>
           </div>
           <div class="mdv-pane-bar-right">
@@ -1470,8 +1803,13 @@
   }
 
   function normalizeComparablePath(rawPath) {
-    let s = String(rawPath || '').trim().replace(/\\/g, '/');
+    let s = String(rawPath || '').trim();
     if (!s) return '';
+    if (s.toLowerCase().startsWith('instabox://')) {
+      s = s.replace(/\/+$/, '');
+      return s;
+    }
+    s = s.replace(/\\/g, '/');
     if (s.length > 1 && !(s.length === 3 && /^[a-zA-Z]:\/$/.test(s))) {
       s = s.replace(/\/+$/, '');
     }
@@ -1498,21 +1836,47 @@
         termNorm !== homeNorm;
       btn.hidden = !shouldShow;
       if (shouldShow) {
-        btn.title = `Establecer "${termDir}" como nuevo Home de Markdown`;
+        btn.title = `Establecer "${formatHomeDisplayPath(termDir)}" como nuevo Home de Markdown`;
       }
     }
   }
 
-  function updateTerminalLiveCwd(pane, nextCwd) {
+  function updateTerminalLiveCwd(pane, nextCwd, meta = {}) {
     const cleaned = String(nextCwd || '').trim();
     if (!cleaned || !pane) return;
     const prevNorm = normalizeComparablePath(pane.liveCwd || pane.cwd);
     const nextNorm = normalizeComparablePath(cleaned);
     pane.liveCwd = cleaned;
-    pane.cwd = cleaned;
+    if (!pane.dedicatedInstabox) {
+      pane.cwd = cleaned;
+    }
+
+    const parsedIbx = parseInstaboxUri(cleaned);
+    const nextBox = meta.instabox !== undefined ? meta.instabox : parsedIbx?.boxName || null;
+    const nextRemote = meta.remotePath !== undefined ? meta.remotePath : parsedIbx?.remotePath || '';
+    pane.instabox = nextBox || null;
+    pane.remoteCwd = nextRemote || '';
+
+    if (pane.ibxBadgeEl) {
+      if (pane.instabox) {
+        pane.ibxBadgeEl.textContent = `☁ ${pane.instabox}`;
+        pane.ibxBadgeEl.hidden = false;
+      } else {
+        pane.ibxBadgeEl.hidden = true;
+      }
+    }
+
     if (!pane.taskMeta && !pane.worktreeMeta && !pane.hasCustomOscTitle && pane.titleEl) {
-      const shortDir = cleaned.split(/[/\\]/).filter(Boolean).pop() || 'wsl';
-      pane.titleEl.textContent = `WSL (${shortDir})`;
+      if (pane.instabox) {
+        const shortRemote =
+          pane.remoteCwd === '~' || pane.remoteCwd === '/'
+            ? pane.remoteCwd
+            : (pane.remoteCwd || '').split('/').filter(Boolean).pop() || '~';
+        pane.titleEl.textContent = `${pane.instabox} (${shortRemote})`;
+      } else {
+        const shortDir = cleaned.split(/[/\\]/).filter(Boolean).pop() || 'wsl';
+        pane.titleEl.textContent = `WSL (${shortDir})`;
+      }
     }
     refreshSetHomeButtons();
     if (prevNorm !== nextNorm) {
@@ -1523,6 +1887,11 @@
   async function setWorkspaceHome(newHomeDir) {
     const targetDir = String(newHomeDir || '').trim();
     if (!targetDir) return;
+    closeHomeMenu({ restoreTerminalFocus: false });
+    const parsedReqIbx = parseInstaboxUri(targetDir);
+    if (parsedReqIbx) {
+      showToast(`Conectando Home a ☁ ${parsedReqIbx.boxName}...`);
+    }
     try {
       const res = await fetch('/api/workspace-home', {
         method: 'POST',
@@ -1537,14 +1906,25 @@
       const data = await res.json();
       initCfg.workspaceDir = data.workspaceDir || targetDir;
       initCfg.workspaceName = data.workspaceName || targetDir.split(/[/\\]/).filter(Boolean).pop() || 'mdv';
+      initCfg.isRemoteHome = Boolean(data.isRemote);
+      initCfg.homeBoxName = data.boxName || null;
+      if (Array.isArray(data.recentHomes)) {
+        initCfg.recentHomes = data.recentHomes;
+      }
+      if (data.boxName) {
+        expandedShortcutBox = data.boxName;
+      }
 
+      if (homeCloudIconEl) {
+        homeCloudIconEl.hidden = !initCfg.isRemoteHome;
+      }
       if (workspaceCrumbEl) {
         workspaceCrumbEl.textContent = initCfg.workspaceName;
-        workspaceCrumbEl.title = initCfg.workspaceDir;
+        workspaceCrumbEl.title = formatHomeDisplayPath(initCfg.workspaceDir);
       }
       if (explorerWorkspaceTitleEl) {
         explorerWorkspaceTitleEl.textContent = initCfg.workspaceName;
-        explorerWorkspaceTitleEl.title = initCfg.workspaceDir;
+        explorerWorkspaceTitleEl.title = formatHomeDisplayPath(initCfg.workspaceDir);
       }
 
       // Collapse any extra secondary Markdown split panes from the previous Home
@@ -1605,14 +1985,17 @@
       refreshSetHomeButtons();
       refreshTaskTerminalWorktrees();
       requestAnimationFrame(() => fitAllTerminals());
-      showToast(`Nuevo Home: ${initCfg.workspaceName}`);
+      showToast(`Nuevo Home: ${initCfg.isRemoteHome ? '☁ ' : ''}${initCfg.workspaceName}`);
     } catch {
       showToast('Error de red al cambiar Home');
     }
   }
 
   function resolvePreferredCwd() {
-    return initCfg.workspaceDir || '';
+    if (initCfg.workspaceDir && !parseInstaboxUri(initCfg.workspaceDir)) {
+      return initCfg.workspaceDir;
+    }
+    return initCfg.localLaunchDir || '';
   }
 
   const utf8Encoder = new TextEncoder();
@@ -2335,6 +2718,8 @@
     id: requestedId = '',
     cwd = '',
     explicitCwd = false,
+    instabox = null,
+    remoteCwd = '',
     taskMeta = null,
     worktreeMeta = null
   } = {}) {
@@ -2350,13 +2735,26 @@
     } else {
       id = `term-${nextNodeSeq++}`;
     }
-    const targetCwd = explicitCwd && cwd ? cwd : initCfg.workspaceDir || cwd || '';
-    const shortDir = targetCwd.split(/[/\\]/).filter(Boolean).pop() || 'wsl';
+    const parsedFromCwd = parseInstaboxUri(cwd);
+    const effectiveIbx = instabox || parsedFromCwd?.boxName || null;
+    const effectiveRemoteCwd = remoteCwd || parsedFromCwd?.remotePath || (effectiveIbx ? '~' : '');
+    const targetCwd = effectiveIbx
+      ? resolvePreferredCwd()
+      : explicitCwd && cwd
+        ? cwd
+        : resolvePreferredCwd() || cwd || '';
+    const shortDir = effectiveIbx
+      ? effectiveRemoteCwd === '~' || effectiveRemoteCwd === '/'
+        ? effectiveRemoteCwd
+        : effectiveRemoteCwd.split('/').filter(Boolean).pop() || '~'
+      : targetCwd.split(/[/\\]/).filter(Boolean).pop() || 'wsl';
     const headerTitle = worktreeMeta
       ? `worktree (${worktreeMeta.repo || shortDir})`
       : taskMeta
         ? taskMeta.name
-        : `WSL (${shortDir})`;
+        : effectiveIbx
+          ? `${effectiveIbx} (${shortDir})`
+          : `WSL (${shortDir})`;
     const section = document.createElement('section');
     section.className = 'mdv-pane';
     section.setAttribute('data-pane-id', id);
@@ -2365,7 +2763,7 @@
       section.setAttribute('data-task-id', taskMeta?.id || worktreeMeta?.taskId);
     }
     section.innerHTML = `
-      ${buildPaneHeaderHtml(id, 'terminal', headerTitle, taskMeta, worktreeMeta)}
+      ${buildPaneHeaderHtml(id, 'terminal', headerTitle, taskMeta, worktreeMeta, effectiveIbx)}
       <div class="mdv-terminal-wrap">
         <div class="mdv-terminal-mount"></div>
       </div>`;
@@ -2373,6 +2771,7 @@
     const wrapEl = section.querySelector('.mdv-terminal-wrap');
     const mountEl = section.querySelector('.mdv-terminal-mount');
     const titleEl = section.querySelector('[data-pane-title]');
+    const ibxBadgeEl = section.querySelector('[data-pane-ibx-badge]');
     const wtSlotEl = section.querySelector('[data-pane-wt-slot]');
     const setHomeBtnEl = section.querySelector('[data-pane-set-home]');
 
@@ -2493,17 +2892,25 @@
       }
     };
 
+    const initialLiveCwd = effectiveIbx
+      ? `instabox://${effectiveIbx}${effectiveRemoteCwd === '~' ? '/~' : effectiveRemoteCwd.startsWith('~/') ? `/${effectiveRemoteCwd}` : effectiveRemoteCwd}`
+      : targetCwd;
+
     const pane = {
       type: 'pane',
       id,
       kind: 'terminal',
       cwd: targetCwd,
-      liveCwd: targetCwd,
+      liveCwd: initialLiveCwd,
+      dedicatedInstabox: Boolean(effectiveIbx),
+      instabox: effectiveIbx,
+      remoteCwd: effectiveRemoteCwd,
       hasCustomOscTitle: false,
       explicitCwd: Boolean(explicitCwd && cwd),
       taskMeta: taskMeta || null,
       worktreeMeta: worktreeMeta || null,
       worktrees: [],
+      ibxBadgeEl,
       wtSlotEl,
       setHomeBtnEl,
       claudeState: 'none',
@@ -2642,7 +3049,7 @@
             !ev.shiftKey &&
             !ev.metaKey &&
             !isAltGraph &&
-            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'KeyB'].includes(ev.code)
+            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'KeyB', 'KeyH'].includes(ev.code)
           ) {
             return false;
           }
@@ -2680,6 +3087,12 @@
             cols: String(term.cols),
             rows: String(term.rows)
           });
+          if (pane.dedicatedInstabox && pane.instabox) {
+            qp.set('instabox', pane.instabox);
+            if (pane.remoteCwd) {
+              qp.set('remote_cwd', pane.remoteCwd);
+            }
+          }
           if (pane.isHidden) qp.set('paused', '1');
           if (taskMeta?.id) qp.set('task_id', taskMeta.id);
           if (taskMeta?.code) qp.set('task_code', taskMeta.code);
@@ -2721,7 +3134,10 @@
                     setPaneClaudeState(pane, msg.claudeState);
                   }
                   if (msg.cwd) {
-                    updateTerminalLiveCwd(pane, msg.cwd);
+                    updateTerminalLiveCwd(pane, msg.cwd, {
+                      instabox: msg.instabox,
+                      remotePath: msg.remotePath
+                    });
                   }
                   if (msg.reattached) {
                     clearTimeout(readyTimer);
@@ -2740,12 +3156,21 @@
                   setPaneClaudeState(pane, msg.state);
                 } else if (msg.type === 'cwd') {
                   if (msg.cwd) {
-                    updateTerminalLiveCwd(pane, msg.cwd);
+                    updateTerminalLiveCwd(pane, msg.cwd, {
+                      instabox: msg.instabox,
+                      remotePath: msg.remotePath
+                    });
                   }
                 } else if (msg.type === 'exit') {
                   if (taskMeta || termPanes.size > 1) {
                     closeTerminalPane(id);
                   } else {
+                    if (pane.dedicatedInstabox) {
+                      pane.dedicatedInstabox = false;
+                      pane.instabox = null;
+                      pane.remoteCwd = '';
+                      if (pane.ibxBadgeEl) pane.ibxBadgeEl.hidden = true;
+                    }
                     fetch('/api/pty/kill', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
@@ -3259,13 +3684,22 @@
   }
 
   // Split inside Principal Terminal Zone (Left)
-  function splitTerminalPane(targetId, direction = 'vertical', cwd = '') {
+  function splitTerminalPane(targetId, direction = 'vertical', cwd = '', extra = {}) {
     const requested = targetId ? termPanes.get(targetId) : null;
     const targetPane = (requested && !requested.isHidden ? requested : null) || activeTermPane();
+    const explicitBox = extra.instabox || null;
+    const explicitRemote = extra.remoteCwd || '';
+
     if (!targetPane) {
-      const tp = createTerminalPane({ cwd });
+      const tp = createTerminalPane({
+        cwd: cwd || resolvePreferredCwd(),
+        explicitCwd: Boolean(cwd),
+        instabox: explicitBox,
+        remoteCwd: explicitRemote
+      });
       termRootTree = tp;
       termZoneEl.appendChild(tp.el);
+      if (termEmptyEl) termEmptyEl.hidden = true;
       focusedTermPaneId = tp.id;
       updateZoneCounts();
       tp.boot();
@@ -3273,7 +3707,24 @@
       scheduleSaveWorkspaceState();
       return tp;
     }
-    const newPane = createTerminalPane({ cwd: resolvePreferredCwd() });
+
+    const inheritBox = explicitBox || targetPane.instabox || null;
+    const inheritRemote = explicitBox
+      ? explicitRemote || '~'
+      : targetPane.instabox
+        ? targetPane.remoteCwd || '~'
+        : '';
+    const inheritLocalCwd =
+      !inheritBox && (cwd || (!parseInstaboxUri(targetPane.liveCwd) ? targetPane.liveCwd : ''))
+        ? cwd || targetPane.liveCwd
+        : resolvePreferredCwd();
+
+    const newPane = createTerminalPane({
+      cwd: inheritLocalCwd,
+      explicitCwd: Boolean(cwd || (!inheritBox && targetPane.liveCwd)),
+      instabox: inheritBox,
+      remoteCwd: inheritRemote
+    });
     const branch = createBranchAround(targetPane, newPane, direction);
     termRootTree = replaceTreeNode(termRootTree, targetPane.id, branch);
     updateZoneCounts();
@@ -3281,7 +3732,13 @@
     setFocusZone('terminal', newPane.id, false);
     requestAnimationFrame(() => fitAllTerminals());
     scheduleSaveWorkspaceState();
-    showToast(direction === 'vertical' ? 'Terminal Split Right' : 'Terminal Split Down');
+    showToast(
+      inheritBox
+        ? `Terminal Instabox (${inheritBox})`
+        : direction === 'vertical'
+          ? 'Terminal Split Right'
+          : 'Terminal Split Down'
+    );
     return newPane;
   }
 
@@ -4353,6 +4810,7 @@
             <h4>Terminales y Tabs</h4>
             <div class="mdv-help-row"><span>Moverse entre paneles y pestañas</span><span><kbd class="mdv-kbd">Alt + ← / ↓ / ↑ / →</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar tab Markdown / Clickup</span><span><kbd class="mdv-kbd">Alt+1/2</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar Home Local / Instabox</span><span><kbd class="mdv-kbd">Alt+H</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">Alt+B</kbd></span></div>
             <div class="mdv-help-row"><span>Split Right / Down en zona actual</span><span><kbd class="mdv-kbd">Ctrl+Alt+R</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+D</kbd></span></div>
             <div class="mdv-help-row"><span>Forzar nuevo Split Terminal</span><span><kbd class="mdv-kbd">Alt+Shift+R</kbd> / <kbd class="mdv-kbd">Alt+Shift+D</kbd></span></div>
@@ -4380,8 +4838,78 @@
     modalEl.hidden = false;
   }
 
+  btnHome?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    toggleHomeMenu();
+  });
+
+  btnTermInstabox?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    toggleIbxMenu();
+  });
+
+  document.addEventListener('submit', async (e) => {
+    const form = e.target.closest?.('[data-home-manual-form]');
+    if (!form) return;
+    e.preventDefault();
+    const inp = form.querySelector('input');
+    const val = inp?.value?.trim();
+    if (val) {
+      await setWorkspaceHome(val);
+    }
+  });
+
   // Delegated Clicks
   document.addEventListener('click', async (e) => {
+    const selectHomeBtn = e.target.closest('[data-select-home]');
+    if (selectHomeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const uri = selectHomeBtn.getAttribute('data-select-home');
+      if (uri) await setWorkspaceHome(uri);
+      return;
+    }
+
+    const expandIbxHomeBtn = e.target.closest('[data-expand-ibx-home]');
+    if (expandIbxHomeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const bname = expandIbxHomeBtn.getAttribute('data-expand-ibx-home') || '';
+      expandedShortcutBox = expandedShortcutBox === bname ? '' : bname;
+      await renderHomePopover({ forceRefresh: false });
+      return;
+    }
+
+    if (e.target.closest('[data-home-pop-refresh]')) {
+      e.preventDefault();
+      e.stopPropagation();
+      cachedBoxShortcuts.clear();
+      await renderHomePopover({ forceRefresh: true });
+      return;
+    }
+
+    if (e.target.closest('[data-ibx-term-refresh]')) {
+      e.preventDefault();
+      e.stopPropagation();
+      await renderIbxTermPopover({ forceRefresh: true });
+      return;
+    }
+
+    const openIbxTermBtn = e.target.closest('[data-open-ibx-term]');
+    if (openIbxTermBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const bname = openIbxTermBtn.getAttribute('data-open-ibx-term');
+      closeIbxMenu({ restoreTerminalFocus: false });
+      closeHomeMenu({ restoreTerminalFocus: false });
+      if (bname) {
+        splitTerminalPane(focusedTermPaneId, 'vertical', '', { instabox: bname });
+      }
+      return;
+    }
+
     const splitOpenBtn = e.target.closest('[data-open-in-split]');
     if (splitOpenBtn) {
       e.preventDefault();
@@ -4593,6 +5121,25 @@
         }
         return;
       }
+      if (isHomeMenuOpen()) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeHomeMenu({ restoreTerminalFocus: true });
+          return;
+        }
+        if (!(e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.code === 'KeyH')) {
+          return;
+        }
+      }
+      if (isIbxMenuOpen()) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeIbxMenu({ restoreTerminalFocus: true });
+        }
+        return;
+      }
       if (modalEl && !modalEl.hidden && e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -4732,6 +5279,12 @@
           e.preventDefault();
           e.stopPropagation();
           toggleSideZone(true);
+          return;
+        }
+        if (e.code === 'KeyH') {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleHomeMenu();
           return;
         }
       }
@@ -6956,6 +7509,8 @@
         id: savedNode.id,
         cwd: savedNode.cwd || '',
         explicitCwd: Boolean(savedNode.explicitCwd),
+        instabox: savedNode.instabox || null,
+        remoteCwd: savedNode.remoteCwd || '',
         taskMeta: savedNode.taskMeta || null,
         worktreeMeta: savedNode.worktreeMeta || null
       });
@@ -7007,6 +7562,8 @@
           id: ht.id,
           cwd: ht.cwd || '',
           explicitCwd: Boolean(ht.explicitCwd),
+          instabox: ht.instabox || null,
+          remoteCwd: ht.remoteCwd || '',
           taskMeta: ht.taskMeta || null,
           worktreeMeta: ht.worktreeMeta || null
         });

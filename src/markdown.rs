@@ -1,9 +1,9 @@
+use crate::instabox::{format_instabox_uri, FsLocation, INSTABOX_URI_PREFIX};
 use pulldown_cmark::{html, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::Serialize;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::OnceLock;
 
 #[derive(Clone, Debug, Serialize)]
@@ -396,14 +396,45 @@ fn extract_math_outside_code(md: &str, placeholders: &mut HashMap<String, String
     text
 }
 
-fn resolve_href(href: &str, base_dir: &Path, is_image: bool) -> (String, bool, bool) {
+fn is_md_target(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.ends_with(".md") || low.ends_with(".markdown")
+}
+
+fn resolve_href(href: &str, base_dir: &FsLocation, is_image: bool) -> (String, bool, bool) {
     // Returns (resolved_href, is_md_internal_link, is_external_http)
     let lower = href.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return (href.to_string(), false, true);
     }
-    if lower.starts_with("data:") || lower.starts_with("mailto:") || href.starts_with('#') {
+    if lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("conversation://")
+        || href.starts_with('#')
+    {
         return (href.to_string(), false, false);
+    }
+    if lower.starts_with(INSTABOX_URI_PREFIX) {
+        let (uri_part, hash_part) = match href.split_once('#') {
+            Some((u, h)) => (u, Some(h)),
+            None => (href, None),
+        };
+        let norm_uri = FsLocation::parse(uri_part)
+            .map(|l| l.to_uri_or_path())
+            .unwrap_or_else(|| uri_part.to_string());
+        if !is_image && is_md_target(uri_part) {
+            let h = hash_part.map(|x| format!("#{}", x)).unwrap_or_default();
+            return (
+                format!("/?file={}{}", urlencoding::encode(&norm_uri), h),
+                true,
+                false,
+            );
+        }
+        return (
+            format!("/local-file?path={}", urlencoding::encode(&norm_uri)),
+            false,
+            false,
+        );
     }
     if let Some(stripped) = href.strip_prefix("file://") {
         let (path_part, hash_part) = match stripped.split_once('#') {
@@ -413,18 +444,42 @@ fn resolve_href(href: &str, base_dir: &Path, is_image: bool) -> (String, bool, b
         let decoded = urlencoding::decode(path_part)
             .map(|c| c.into_owned())
             .unwrap_or_else(|_| path_part.to_string());
-        // Handle Windows file:///C:/... leading slash
-        #[cfg(windows)]
-        let decoded = if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
-            decoded[1..].to_string()
-        } else {
-            decoded
+
+        let is_win_drive_uri =
+            decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':');
+        let resolved_target = match base_dir {
+            FsLocation::Instabox { box_name, .. } if !is_win_drive_uri => {
+                format_instabox_uri(box_name, &decoded)
+            }
+            _ => {
+                #[cfg(windows)]
+                {
+                    if is_win_drive_uri {
+                        decoded[1..].to_string()
+                    } else {
+                        decoded
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    decoded
+                }
+            }
         };
-        if !is_image && (decoded.ends_with(".md") || decoded.ends_with(".markdown")) {
+
+        if !is_image && is_md_target(path_part) {
             let h = hash_part.map(|x| format!("#{}", x)).unwrap_or_default();
-            return (format!("/?file={}{}", urlencoding::encode(&decoded), h), true, false);
+            return (
+                format!("/?file={}{}", urlencoding::encode(&resolved_target), h),
+                true,
+                false,
+            );
         }
-        return (format!("/local-file?path={}", urlencoding::encode(&decoded)), false, false);
+        return (
+            format!("/local-file?path={}", urlencoding::encode(&resolved_target)),
+            false,
+            false,
+        );
     }
 
     let (clean_part, hash_part) = match href.split_once('#') {
@@ -434,18 +489,21 @@ fn resolve_href(href: &str, base_dir: &Path, is_image: bool) -> (String, bool, b
     let decoded_rel = urlencoding::decode(clean_part)
         .map(|c| c.into_owned())
         .unwrap_or_else(|_| clean_part.to_string());
-    let joined = base_dir.join(&decoded_rel);
-    let resolved = joined
-        .canonicalize()
-        .unwrap_or(joined)
-        .to_string_lossy()
-        .to_string();
+    let resolved = base_dir.join_relative(&decoded_rel).to_uri_or_path();
 
-    if !is_image && (clean_part.to_ascii_lowercase().ends_with(".md") || clean_part.to_ascii_lowercase().ends_with(".markdown")) {
+    if !is_image && is_md_target(clean_part) {
         let h = hash_part.map(|x| format!("#{}", x)).unwrap_or_default();
-        return (format!("/?file={}{}", urlencoding::encode(&resolved), h), true, false);
+        return (
+            format!("/?file={}{}", urlencoding::encode(&resolved), h),
+            true,
+            false,
+        );
     }
-    (format!("/local-file?path={}", urlencoding::encode(&resolved)), false, false)
+    (
+        format!("/local-file?path={}", urlencoding::encode(&resolved)),
+        false,
+        false,
+    )
 }
 
 fn heading_level_num(lvl: HeadingLevel) -> u8 {
@@ -459,7 +517,7 @@ fn heading_level_num(lvl: HeadingLevel) -> u8 {
     }
 }
 
-pub fn render_markdown_document(raw_markdown: &str, base_dir: &Path) -> RenderedDocument {
+pub fn render_markdown_document_at(raw_markdown: &str, base_dir: &FsLocation) -> RenderedDocument {
     let (without_fm, meta) = extract_frontmatter(raw_markdown);
     let mut toc = Vec::new();
     let mut seen_slugs = HashMap::new();
@@ -467,7 +525,7 @@ pub fn render_markdown_document(raw_markdown: &str, base_dir: &Path) -> Rendered
 
     fn render_fragment(
         md_source: &str,
-        base_dir: &Path,
+        base_dir: &FsLocation,
         is_nested: bool,
         toc: &mut Vec<TocItem>,
         seen_slugs: &mut HashMap<String, usize>,
@@ -734,5 +792,35 @@ pub fn render_markdown_document(raw_markdown: &str, base_dir: &Path) -> Rendered
         html: html_body,
         toc,
         title,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_instabox_relative_and_artifact_links() {
+        let base = FsLocation::instabox("debian", "/data/home/code/mdv/docs");
+        let md = concat!(
+            "# Arquitectura\n\n",
+            "![Logo](../assets/logo.svg)\n\n",
+            "[README](../README.md#uso)\n\n",
+            "![Captura](/data/home/.gemini/antigravity-cli/brain/123/shot.png)\n\n",
+            "[Plan](file:///data/home/.gemini/antigravity-cli/brain/123/plan.md#pasos)\n"
+        );
+        let doc = render_markdown_document_at(md, &base);
+        assert!(doc
+            .html
+            .contains("/local-file?path=instabox%3A%2F%2Fdebian%2Fdata%2Fhome%2Fcode%2Fmdv%2Fassets%2Flogo.svg"));
+        assert!(doc
+            .html
+            .contains("/?file=instabox%3A%2F%2Fdebian%2Fdata%2Fhome%2Fcode%2Fmdv%2FREADME.md#uso"));
+        assert!(doc
+            .html
+            .contains("/local-file?path=instabox%3A%2F%2Fdebian%2Fdata%2Fhome%2F.gemini%2Fantigravity-cli%2Fbrain%2F123%2Fshot.png"));
+        assert!(doc
+            .html
+            .contains("/?file=instabox%3A%2F%2Fdebian%2Fdata%2Fhome%2F.gemini%2Fantigravity-cli%2Fbrain%2F123%2Fplan.md#pasos"));
     }
 }

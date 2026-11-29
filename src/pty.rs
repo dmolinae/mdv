@@ -1,3 +1,4 @@
+use crate::instabox::{format_instabox_uri, is_valid_box_name, parse_instabox_spec, InstaboxManager};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -43,13 +44,152 @@ struct ClaudeTracker {
     state: ClaudeState,
     claude_alive: bool,
     osc_hint: Option<ClaudeState>,
-    pending_osc_cwd: Option<PathBuf>,
+    pending_osc_cwd: Option<String>,
+    dedicated_instabox: bool,
+    active_instabox: Option<String>,
+    remote_home_hint: String,
+    local_host_ident: Option<String>,
+    remote_ident_seen: Option<String>,
+    local_osc7_host: Option<String>,
+    saw_remote_prompt: bool,
     last_output_at: Instant,
     last_enter_at: Instant,
     last_keystroke_at: Instant,
     first_seen_at: Option<Instant>,
     osc_scan: OscScanState,
     osc_buf: Vec<u8>,
+}
+
+/// Parses an interactive `instabox ssh <box>` invocation from a submitted shell line.
+/// Ignores non-interactive one-shot commands containing `--` (`instabox ssh box -- ls`).
+pub fn parse_instabox_ssh_command(raw_line: &str) -> Option<String> {
+    let before_comment = raw_line.split('#').next().unwrap_or(raw_line);
+    // Support chained shells like `cd foo && instabox ssh debian`
+    let last_segment = before_comment
+        .rsplit(|c| c == ';' || c == '&' || c == '|')
+        .map(str::trim)
+        .find(|seg| !seg.is_empty())?;
+
+    let tokens: Vec<&str> = last_segment.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return None;
+    }
+
+    // Reject one-shot non-interactive command execution (`instabox ssh box -- cmd`)
+    if tokens.contains(&"--") {
+        return None;
+    }
+
+    // Match `instabox ssh ...` or `npx [flags] instabox[@ver] ssh ...`
+    let mut idx = 0usize;
+    while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('-') {
+        idx += 1; // leading KEY=VAL env assignment
+    }
+    if idx >= tokens.len() {
+        return None;
+    }
+
+    let bin_base = tokens[idx]
+        .trim_matches(|c| c == '"' || c == '\'')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    let bin_low = bin_base.to_ascii_lowercase();
+
+    let sub_idx = if bin_low == "instabox"
+        || bin_low == "instabox.exe"
+        || bin_low == "instabox.cmd"
+        || bin_low.starts_with("instabox@")
+    {
+        idx + 1
+    } else if bin_low == "node" || bin_low == "node.exe" || bin_low == "bun" || bin_low == "bun.exe" {
+        let mut j = idx + 1;
+        while j < tokens.len() && tokens[j].starts_with('-') {
+            j += 1;
+        }
+        if j >= tokens.len() {
+            return None;
+        }
+        let script_base = tokens[j]
+            .trim_matches(|c| c == '"' || c == '\'')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if script_base == "instabox" || script_base == "instabox.js" || script_base.starts_with("instabox@") {
+            j + 1
+        } else {
+            return None;
+        }
+    } else if bin_low == "npx" || bin_low == "npx.cmd" || bin_low == "bunx" {
+        let mut j = idx + 1;
+        while j < tokens.len() && tokens[j].starts_with('-') {
+            j += 1;
+        }
+        if j >= tokens.len() {
+            return None;
+        }
+        let pkg = tokens[j].to_ascii_lowercase();
+        if pkg == "instabox" || pkg.starts_with("instabox@") {
+            j + 1
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    if sub_idx >= tokens.len() || tokens[sub_idx] != "ssh" {
+        return None;
+    }
+
+    let mut k = sub_idx + 1;
+    while k < tokens.len() {
+        let tok = tokens[k].trim_matches(|c| c == '"' || c == '\'');
+        if tok == "-h" || tok == "--help" {
+            return None;
+        }
+        if tok == "--org" || tok == "-o" {
+            k += 2;
+            continue;
+        }
+        if tok.starts_with("--org=") {
+            k += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            k += 1;
+            continue;
+        }
+        if is_valid_box_name(tok) {
+            return Some(tok.to_string());
+        }
+        return None;
+    }
+    None
+}
+
+fn expand_remote_osc_dir(dir_part: &str, remote_user: &str, default_box_home: &str) -> Option<String> {
+    let d = dir_part.trim();
+    if d.is_empty() {
+        return None;
+    }
+    let home = if remote_user == "root" {
+        "/root"
+    } else if !default_box_home.is_empty() {
+        default_box_home
+    } else {
+        "/data/home"
+    };
+    if d == "~" {
+        Some(home.to_string())
+    } else if let Some(rest) = d.strip_prefix("~/") {
+        Some(format!("{}/{}", home.trim_end_matches('/'), rest))
+    } else if d.starts_with('/') {
+        Some(d.to_string())
+    } else {
+        None
+    }
 }
 
 fn normalize_cwd_path(raw: &str) -> Option<PathBuf> {
@@ -120,7 +260,7 @@ fn normalize_cwd_path(raw: &str) -> Option<PathBuf> {
 }
 
 impl ClaudeTracker {
-    fn new() -> Self {
+    fn new(dedicated_instabox: Option<String>, remote_home_hint: String) -> Self {
         let past = Instant::now()
             .checked_sub(Duration::from_secs(10))
             .unwrap_or_else(Instant::now);
@@ -129,6 +269,17 @@ impl ClaudeTracker {
             claude_alive: false,
             osc_hint: None,
             pending_osc_cwd: None,
+            dedicated_instabox: dedicated_instabox.is_some(),
+            active_instabox: dedicated_instabox,
+            remote_home_hint: if remote_home_hint.is_empty() {
+                "/data/home".to_string()
+            } else {
+                remote_home_hint
+            },
+            local_host_ident: None,
+            remote_ident_seen: None,
+            local_osc7_host: None,
+            saw_remote_prompt: false,
             last_output_at: past,
             last_enter_at: past,
             last_keystroke_at: past,
@@ -138,11 +289,24 @@ impl ClaudeTracker {
         }
     }
 
+    fn enter_instabox(&mut self, box_name: String, remote_home: String) {
+        self.active_instabox = Some(box_name);
+        self.remote_ident_seen = None;
+        self.saw_remote_prompt = false;
+        if !remote_home.is_empty() {
+            self.remote_home_hint = remote_home;
+        }
+    }
+
     fn handle_osc_payload(&mut self) {
         if let Some(raw_cwd) = self.osc_buf.strip_prefix(b"9;9;") {
+            if !self.dedicated_instabox {
+                self.active_instabox = None;
+                self.remote_ident_seen = None;
+            }
             let text = String::from_utf8_lossy(raw_cwd);
             if let Some(p) = normalize_cwd_path(&text) {
-                self.pending_osc_cwd = Some(p);
+                self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
             }
             return;
         }
@@ -151,12 +315,31 @@ impl ClaudeTracker {
             let uri = String::from_utf8_lossy(raw_uri);
             if let Some(after_scheme) = uri.trim().strip_prefix("file://") {
                 if let Some(slash_idx) = after_scheme.find('/') {
+                    let host_part = &after_scheme[..slash_idx];
                     let encoded_path = &after_scheme[slash_idx..];
                     let decoded = urlencoding::decode(encoded_path)
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| encoded_path.to_string());
+
+                    if let Some(ref box_name) = self.active_instabox.clone() {
+                        let returned_local = !self.dedicated_instabox
+                            && !host_part.is_empty()
+                            && self.local_osc7_host.as_deref() == Some(host_part);
+                        if returned_local {
+                            self.active_instabox = None;
+                            self.remote_ident_seen = None;
+                        } else {
+                            self.saw_remote_prompt = true;
+                            self.pending_osc_cwd = Some(format_instabox_uri(box_name, &decoded));
+                            return;
+                        }
+                    }
+
+                    if !host_part.is_empty() {
+                        self.local_osc7_host = Some(host_part.to_string());
+                    }
                     if let Some(p) = normalize_cwd_path(&decoded) {
-                        self.pending_osc_cwd = Some(p);
+                        self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                     }
                 }
             }
@@ -183,37 +366,64 @@ impl ClaudeTracker {
             Some(_) => {
                 // Non-Claude title (e.g. bash/zsh prompt title after exiting Claude)
                 self.osc_hint = None;
-                #[cfg(windows)]
                 if let Some((host_part, dir_part)) = title.rsplit_once(": ") {
-                    let d = dir_part.trim();
-                    if d == "~" || d.starts_with("~/") {
-                        let wsl_user = host_part
-                            .trim()
-                            .rsplit_once(' ')
-                            .map(|(_, u)| u)
-                            .unwrap_or_else(|| host_part.trim())
-                            .split('@')
-                            .next()
-                            .unwrap_or("")
-                            .trim();
-                        if !wsl_user.is_empty() {
-                            let base_home = if wsl_user == "root" {
-                                "/root".to_string()
-                            } else {
-                                format!("/home/{}", wsl_user)
-                            };
-                            let expanded = if d == "~" {
-                                base_home
-                            } else {
-                                format!("{}{}", base_home, &d[1..])
-                            };
-                            if let Some(p) = normalize_cwd_path(&expanded) {
-                                self.pending_osc_cwd = Some(p);
+                    let ident = host_part
+                        .trim()
+                        .rsplit_once(')')
+                        .map(|(_, rest)| rest.trim())
+                        .unwrap_or_else(|| host_part.trim());
+                    let shell_user = ident.split('@').next().unwrap_or("").trim();
+
+                    if let Some(ref box_name) = self.active_instabox.clone() {
+                        let returned_to_local = !self.dedicated_instabox
+                            && !ident.is_empty()
+                            && self.local_host_ident.as_deref() == Some(ident)
+                            && self.remote_ident_seen.as_deref() != Some(ident);
+                        if returned_to_local {
+                            self.active_instabox = None;
+                            self.remote_ident_seen = None;
+                        } else {
+                            if !ident.is_empty() && self.local_host_ident.as_deref() != Some(ident) {
+                                self.remote_ident_seen = Some(ident.to_string());
                             }
+                            if let Some(remote_dir) =
+                                expand_remote_osc_dir(dir_part, shell_user, &self.remote_home_hint)
+                            {
+                                self.saw_remote_prompt = true;
+                                self.pending_osc_cwd =
+                                    Some(format_instabox_uri(box_name, &remote_dir));
+                            }
+                            return;
                         }
-                    } else if d.starts_with('/') || (d.len() >= 3 && d.as_bytes()[1] == b':') {
-                        if let Some(p) = normalize_cwd_path(d) {
-                            self.pending_osc_cwd = Some(p);
+                    }
+
+                    if !ident.is_empty() {
+                        self.local_host_ident = Some(ident.to_string());
+                    }
+
+                    #[cfg(windows)]
+                    {
+                        let d = dir_part.trim();
+                        if d == "~" || d.starts_with("~/") {
+                            if !shell_user.is_empty() {
+                                let base_home = if shell_user == "root" {
+                                    "/root".to_string()
+                                } else {
+                                    format!("/home/{}", shell_user)
+                                };
+                                let expanded = if d == "~" {
+                                    base_home
+                                } else {
+                                    format!("{}{}", base_home, &d[1..])
+                                };
+                                if let Some(p) = normalize_cwd_path(&expanded) {
+                                    self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                                }
+                            }
+                        } else if d.starts_with('/') || (d.len() >= 3 && d.as_bytes()[1] == b':') {
+                            if let Some(p) = normalize_cwd_path(d) {
+                                self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                            }
                         }
                     }
                 }
@@ -376,10 +586,27 @@ fn is_claude_process_match(pid: u32, comm: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn detect_instabox_ssh_proc(pid: u32) -> Option<String> {
+    let cmdline_bytes = std::fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
+    let args: Vec<String> = cmdline_bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect();
+    if args.len() < 3 {
+        return None;
+    }
+    parse_instabox_ssh_command(&args.join(" "))
+}
+
+#[cfg(target_os = "linux")]
+type ProcChildInfo = (u32, bool, Option<String>);
+
+#[cfg(target_os = "linux")]
 fn build_proc_children_map(
-    pid_cache: &mut HashMap<u32, (String, bool)>,
-) -> HashMap<u32, Vec<(u32, bool)>> {
-    let mut children_map: HashMap<u32, Vec<(u32, bool)>> = HashMap::new();
+    pid_cache: &mut HashMap<u32, (String, bool, Option<String>)>,
+) -> HashMap<u32, Vec<ProcChildInfo>> {
+    let mut children_map: HashMap<u32, Vec<ProcChildInfo>> = HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return children_map;
     };
@@ -419,16 +646,22 @@ fn build_proc_children_map(
         };
 
         live_pids.insert(pid);
-        let is_claude = match pid_cache.get(&pid) {
-            Some((cached_comm, cached_match)) if cached_comm == comm_slice => *cached_match,
+        let (is_claude, ibx_box) = match pid_cache.get(&pid) {
+            Some((cached_comm, cached_match, cached_ibx)) if cached_comm == comm_slice => {
+                (*cached_match, cached_ibx.clone())
+            }
             _ => {
                 let matched = is_claude_process_match(pid, comm_slice);
-                pid_cache.insert(pid, (comm_slice.to_string(), matched));
-                matched
+                let ibx = detect_instabox_ssh_proc(pid);
+                pid_cache.insert(pid, (comm_slice.to_string(), matched, ibx.clone()));
+                (matched, ibx)
             }
         };
 
-        children_map.entry(ppid).or_default().push((pid, is_claude));
+        children_map
+            .entry(ppid)
+            .or_default()
+            .push((pid, is_claude, ibx_box));
     }
 
     pid_cache.retain(|pid, _| live_pids.contains(pid));
@@ -436,23 +669,32 @@ fn build_proc_children_map(
 }
 
 #[cfg(target_os = "linux")]
-fn has_claude_in_children_map(
+fn scan_children_tree(
     root_pid: u32,
-    children_map: &HashMap<u32, Vec<(u32, bool)>>,
-) -> bool {
+    children_map: &HashMap<u32, Vec<ProcChildInfo>>,
+) -> (bool, Option<String>) {
+    let mut has_claude = false;
+    let mut found_ibx = None;
     let mut queue = VecDeque::new();
     queue.push_back(root_pid);
     while let Some(cur) = queue.pop_front() {
         if let Some(kids) = children_map.get(&cur) {
-            for &(kpid, is_claude) in kids {
-                if is_claude {
-                    return true;
+            for (kpid, is_claude, ibx_opt) in kids {
+                if *is_claude {
+                    has_claude = true;
                 }
-                queue.push_back(kpid);
+                if found_ibx.is_none() && ibx_opt.is_some() {
+                    found_ibx = ibx_opt.clone();
+                }
+                queue.push_back(*kpid);
             }
         }
     }
-    false
+    // Check root_pid itself too (when spawned directly as `instabox ssh <box>`)
+    if found_ibx.is_none() {
+        found_ibx = detect_instabox_ssh_proc(root_pid);
+    }
+    (has_claude, found_ibx)
 }
 
 #[derive(Deserialize)]
@@ -472,6 +714,8 @@ pub struct TaskPtyEnv {
     pub code: Option<String>,
     pub name: Option<String>,
     pub url: Option<String>,
+    pub instabox: Option<String>,
+    pub remote_cwd: Option<String>,
 }
 
 #[derive(Clone)]
@@ -490,9 +734,12 @@ pub struct PtySession {
     child: Mutex<Box<dyn Child + Send + Sync>>,
     history: Mutex<VecDeque<u8>>,
     claude_tracker: Mutex<ClaudeTracker>,
+    input_line_buf: Mutex<Vec<u8>>,
+    pending_remote_cd: Mutex<Option<String>>,
+    in_instabox_fast: AtomicBool,
     claude_alive_fast: AtomicBool,
     osc_in_progress: AtomicBool,
-    current_cwd: Mutex<PathBuf>,
+    current_cwd: Mutex<String>,
     last_dims: Mutex<(u16, u16)>,
     output_tx: broadcast::Sender<PtyEvent>,
     exited: AtomicBool,
@@ -509,20 +756,21 @@ impl PtySession {
     fn current_cwd_string(&self) -> String {
         self.current_cwd
             .lock()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| p.clone())
             .unwrap_or_default()
     }
 
-    fn update_cwd(&self, next_path: PathBuf) {
-        if next_path.as_os_str().is_empty() {
+    fn update_cwd_str(&self, next_cwd: String) {
+        let trimmed = next_cwd.trim();
+        if trimmed.is_empty() {
             return;
         }
         let changed_str = if let Ok(mut guard) = self.current_cwd.lock() {
-            if *guard == next_path {
+            if guard.as_str() == trimmed {
                 None
             } else {
-                *guard = next_path.clone();
-                Some(next_path.to_string_lossy().to_string())
+                *guard = trimmed.to_string();
+                Some(trimmed.to_string())
             }
         } else {
             None
@@ -534,12 +782,16 @@ impl PtySession {
 
     #[cfg(target_os = "linux")]
     fn refresh_cwd_from_proc(&self) {
+        if self.in_instabox_fast.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(pid) = self.shell_pid else {
             return;
         };
         if let Ok(target) = std::fs::read_link(format!("/proc/{}/cwd", pid)) {
-            if !target.to_string_lossy().ends_with(" (deleted)") {
-                self.update_cwd(target);
+            let s = target.to_string_lossy();
+            if !s.ends_with(" (deleted)") {
+                self.update_cwd_str(s.to_string());
             }
         }
     }
@@ -555,12 +807,18 @@ impl PtySession {
         }
         let mut changed = None;
         let mut osc_cwd = None;
+        let mut ready_for_remote_cd = false;
         if let Ok(mut tr) = self.claude_tracker.lock() {
             let now = Instant::now();
             tr.ingest_output(chunk, now);
             self.osc_in_progress
                 .store(tr.osc_scan != OscScanState::Normal, Ordering::Relaxed);
+            self.in_instabox_fast
+                .store(tr.active_instabox.is_some(), Ordering::Relaxed);
             osc_cwd = tr.pending_osc_cwd.take();
+            if tr.saw_remote_prompt {
+                ready_for_remote_cd = true;
+            }
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = self.shell_pid;
@@ -568,29 +826,92 @@ impl PtySession {
                 self.claude_alive_fast
                     .store(tr.claude_alive, Ordering::Relaxed);
             }
+            #[cfg(target_os = "linux")]
+            if tr.active_instabox.is_some() && tr.osc_hint.is_some() {
+                tr.claude_alive = true;
+                self.claude_alive_fast.store(true, Ordering::Relaxed);
+            }
             let next = tr.evaluate(now);
             if next != tr.state {
                 tr.state = next;
                 changed = Some(next);
             }
         }
-        if let Some(cwd_path) = osc_cwd {
-            self.update_cwd(cwd_path);
+        if ready_for_remote_cd {
+            if let Ok(mut cd_guard) = self.pending_remote_cd.lock() {
+                if let Some(target_dir) = cd_guard.take() {
+                    let cmd_str = format!(
+                        "cd {} 2>/dev/null && clear\r",
+                        crate::instabox::shell_single_quote(&target_dir)
+                    );
+                    if let Ok(mut w) = self.writer.lock() {
+                        let _ = w.write_all(cmd_str.as_bytes());
+                        let _ = w.flush();
+                    }
+                }
+            }
+        }
+        if let Some(cwd_val) = osc_cwd {
+            self.update_cwd_str(cwd_val);
         }
         if let Some(next) = changed {
             let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
         }
     }
 
-    fn on_user_input(&self, data: &[u8]) {
+    fn on_user_input(&self, data: &[u8], instabox_mgr: &InstaboxManager) {
+        let mut submitted_ibx: Option<String> = None;
+        if let Ok(mut buf) = self.input_line_buf.lock() {
+            let mut in_esc = false;
+            for &b in data {
+                if in_esc {
+                    if b.is_ascii_alphabetic() || b == b'~' {
+                        in_esc = false;
+                    }
+                    continue;
+                }
+                match b {
+                    0x1b => {
+                        in_esc = true;
+                    }
+                    b'\r' | b'\n' => {
+                        if !buf.is_empty() {
+                            let line = String::from_utf8_lossy(&buf);
+                            if let Some(box_name) = parse_instabox_ssh_command(&line) {
+                                submitted_ibx = Some(box_name);
+                            }
+                            buf.clear();
+                        }
+                    }
+                    0x03 | 0x15 => {
+                        buf.clear();
+                    }
+                    0x08 | 0x7f => {
+                        buf.pop();
+                    }
+                    c if c >= 0x20 && buf.len() < 220 => {
+                        buf.push(c);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let has_enter = data.contains(&b'\r') || data.contains(&b'\n');
         // Fast path: if Claude is not running in this PTY and user didn't press Enter,
         // avoid locking claude_tracker on normal typing keystrokes (e.g. Vim, bash, zsh)!
-        if !has_enter && !self.claude_alive_fast.load(Ordering::Relaxed) {
+        if !has_enter && submitted_ibx.is_none() && !self.claude_alive_fast.load(Ordering::Relaxed) {
             return;
         }
         let mut changed = None;
+        let mut immediate_cwd = None;
         if let Ok(mut tr) = self.claude_tracker.lock() {
+            if let Some(box_name) = submitted_ibx {
+                let home = instabox_mgr.known_home_for_box(&box_name);
+                immediate_cwd = Some(format_instabox_uri(&box_name, &home));
+                tr.enter_instabox(box_name, home);
+                self.in_instabox_fast.store(true, Ordering::Relaxed);
+            }
             let now = Instant::now();
             tr.ingest_input(data, now);
             let next = tr.evaluate(now);
@@ -599,24 +920,58 @@ impl PtySession {
                 changed = Some(next);
             }
         }
+        if let Some(cwd_val) = immediate_cwd {
+            self.update_cwd_str(cwd_val);
+        }
         if let Some(next) = changed {
             let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn refresh_with_proc_map(&self, proc_map: Option<&HashMap<u32, Vec<(u32, bool)>>>) {
-        let alive_update = proc_map.map(|m| {
+    fn refresh_with_proc_map(
+        &self,
+        proc_map: Option<&HashMap<u32, Vec<ProcChildInfo>>>,
+        instabox_mgr: &InstaboxManager,
+    ) {
+        let scan_res = proc_map.map(|m| {
             self.shell_pid
-                .map(|pid| has_claude_in_children_map(pid, m))
-                .unwrap_or(false)
+                .map(|pid| scan_children_tree(pid, m))
+                .unwrap_or((false, None))
         });
-        if alive_update.is_none() && !self.claude_alive_fast.load(Ordering::Relaxed) {
+        if scan_res.is_none()
+            && !self.claude_alive_fast.load(Ordering::Relaxed)
+            && !self.in_instabox_fast.load(Ordering::Relaxed)
+        {
             return;
         }
         let mut changed = None;
+        let mut entered_cwd = None;
+        let mut exited_ibx = false;
         if let Ok(mut tr) = self.claude_tracker.lock() {
-            if let Some(alive) = alive_update {
+            if let Some((local_claude, proc_ibx)) = scan_res {
+                if !tr.dedicated_instabox {
+                    match (&tr.active_instabox, proc_ibx) {
+                        (None, Some(b)) => {
+                            let home = instabox_mgr.known_home_for_box(&b);
+                            entered_cwd = Some(format_instabox_uri(&b, &home));
+                            tr.enter_instabox(b, home);
+                        }
+                        (Some(_), None) => {
+                            tr.active_instabox = None;
+                            tr.remote_ident_seen = None;
+                            exited_ibx = true;
+                        }
+                        _ => {}
+                    }
+                    self.in_instabox_fast
+                        .store(tr.active_instabox.is_some(), Ordering::Relaxed);
+                }
+                let alive = if tr.active_instabox.is_some() {
+                    local_claude || tr.osc_hint.is_some()
+                } else {
+                    local_claude
+                };
                 tr.claude_alive = alive;
                 self.claude_alive_fast.store(alive, Ordering::Relaxed);
                 if !alive {
@@ -628,6 +983,11 @@ impl PtySession {
                 tr.state = next;
                 changed = Some(next);
             }
+        }
+        if let Some(cwd_val) = entered_cwd {
+            self.update_cwd_str(cwd_val);
+        } else if exited_ibx {
+            self.refresh_cwd_from_proc();
         }
         if let Some(next) = changed {
             let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
@@ -692,6 +1052,21 @@ impl PtyManager {
             .unwrap_or(0)
     }
 
+    pub fn active_cwds(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(map) = self.sessions.lock() {
+            for sess in map.values() {
+                if !sess.exited.load(Ordering::Relaxed) {
+                    let c = sess.current_cwd_string();
+                    if !c.is_empty() && !out.contains(&c) {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn kill_session(&self, session_id: &str) -> bool {
         let removed = self
             .sessions
@@ -731,6 +1106,7 @@ impl PtyManager {
         cols: u16,
         rows: u16,
         task_env: TaskPtyEnv,
+        instabox_mgr: &Arc<InstaboxManager>,
     ) -> Option<(Arc<PtySession>, bool)> {
         if let Ok(map) = self.sessions.lock() {
             if let Some(existing) = map.get(session_id) {
@@ -748,8 +1124,22 @@ impl PtyManager {
             pixel_height: 0,
         };
 
+        let dedicated_box = task_env
+            .instabox
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| is_valid_box_name(b))
+            .map(str::to_string);
+
         let pair = pty_system.openpty(size).ok()?;
-        let cmd = build_shell_command(&cwd, &task_env);
+        let cmd = if let Some(ref bname) = dedicated_box {
+            instabox_mgr
+                .build_pty_ssh_command(bname)
+                .unwrap_or_else(|| build_shell_command(&cwd, &task_env))
+        } else {
+            build_shell_command(&cwd, &task_env)
+        };
+
         let mut child = pair.slave.spawn_command(cmd).ok()?;
         let shell_pid = child.process_id();
         // Drop slave handle in parent so EOF triggers cleanly when shell exits
@@ -770,6 +1160,30 @@ impl PtyManager {
             }
         };
 
+        let remote_home = dedicated_box
+            .as_deref()
+            .map(|b| instabox_mgr.known_home_for_box(b))
+            .unwrap_or_else(|| "/data/home".to_string());
+
+        let (initial_cwd_str, pending_cd) = if let Some(ref bname) = dedicated_box {
+            let r_cwd = task_env
+                .remote_cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match r_cwd {
+                Some(rc) if rc != "~" && rc != remote_home => (
+                    format_instabox_uri(bname, rc),
+                    Some(rc.to_string()),
+                ),
+                Some(rc) => (format_instabox_uri(bname, rc), None),
+                None => (format_instabox_uri(bname, &remote_home), None),
+            }
+        } else {
+            (cwd.to_string_lossy().to_string(), None)
+        };
+
+        let is_ded_ibx = dedicated_box.is_some();
         let (output_tx, _) = broadcast::channel::<PtyEvent>(512);
         let session = Arc::new(PtySession {
             id: session_id.to_string(),
@@ -778,10 +1192,13 @@ impl PtyManager {
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
             history: Mutex::new(VecDeque::with_capacity(16384)),
-            claude_tracker: Mutex::new(ClaudeTracker::new()),
+            claude_tracker: Mutex::new(ClaudeTracker::new(dedicated_box, remote_home)),
+            input_line_buf: Mutex::new(Vec::with_capacity(64)),
+            pending_remote_cd: Mutex::new(pending_cd),
+            in_instabox_fast: AtomicBool::new(is_ded_ibx),
             claude_alive_fast: AtomicBool::new(false),
             osc_in_progress: AtomicBool::new(false),
-            current_cwd: Mutex::new(cwd),
+            current_cwd: Mutex::new(initial_cwd_str),
             last_dims: Mutex::new((size.cols, size.rows)),
             output_tx,
             exited: AtomicBool::new(false),
@@ -794,12 +1211,14 @@ impl PtyManager {
         // Start a single shared OS thread across ALL PTY sessions (zero Tokio worker impact)
         if !self.monitor_started.swap(true, Ordering::SeqCst) {
             let mgr_weak = Arc::downgrade(self);
+            let ibx_mgr_mon = Arc::clone(instabox_mgr);
             let _ = std::thread::Builder::new()
                 .name("mdv-pty-mon".into())
                 .spawn(move || {
                     let mut tick: u32 = 0;
                     #[cfg(target_os = "linux")]
-                    let mut pid_cache: HashMap<u32, (String, bool)> = HashMap::with_capacity(256);
+                    let mut pid_cache: HashMap<u32, (String, bool, Option<String>)> =
+                        HashMap::with_capacity(256);
                     loop {
                         std::thread::sleep(Duration::from_millis(450));
                         let Some(mgr) = mgr_weak.upgrade() else {
@@ -824,8 +1243,8 @@ impl PtyManager {
                             };
                             for sess in &active_sessions {
                                 if !sess.exited.load(Ordering::Relaxed) {
+                                    sess.refresh_with_proc_map(proc_map.as_ref(), &ibx_mgr_mon);
                                     sess.refresh_cwd_from_proc();
-                                    sess.refresh_with_proc_map(proc_map.as_ref());
                                 }
                             }
                             tick = tick.wrapping_add(1);
@@ -833,7 +1252,7 @@ impl PtyManager {
                         #[cfg(not(target_os = "linux"))]
                         {
                             tick = tick.wrapping_add(1);
-                            let _ = tick;
+                            let _ = (&ibx_mgr_mon, tick);
                             for sess in &active_sessions {
                                 if !sess.exited.load(Ordering::Relaxed) {
                                     sess.refresh_non_linux();
@@ -1160,9 +1579,23 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> CommandBuilder {
     }
 }
 
+fn build_cwd_ws_json(msg_type: &str, cwd_val: &str) -> serde_json::Value {
+    let (ibx, rpath) = match parse_instabox_spec(cwd_val) {
+        Some((b, p)) => (Some(b), Some(p)),
+        None => (None, None),
+    };
+    serde_json::json!({
+        "type": msg_type,
+        "cwd": cwd_val,
+        "instabox": ibx,
+        "remotePath": rpath,
+    })
+}
+
 pub async fn handle_pty_ws(
     socket: WebSocket,
     pty_mgr: Arc<PtyManager>,
+    instabox_mgr: Arc<InstaboxManager>,
     session_id: String,
     cwd: PathBuf,
     cols: u16,
@@ -1170,7 +1603,9 @@ pub async fn handle_pty_ws(
     initial_paused: bool,
     task_env: TaskPtyEnv,
 ) {
-    let Some((session, is_reattach)) = pty_mgr.get_or_create(&session_id, cwd, cols, rows, task_env) else {
+    let Some((session, is_reattach)) =
+        pty_mgr.get_or_create(&session_id, cwd, cols, rows, task_env, &instabox_mgr)
+    else {
         return;
     };
 
@@ -1194,12 +1629,18 @@ pub async fn handle_pty_ws(
 
     let initial_claude_state = session.current_claude_state();
     let initial_cwd = session.current_cwd_string();
+    let (init_ibx, init_rpath) = match parse_instabox_spec(&initial_cwd) {
+        Some((b, p)) => (Some(b), Some(p)),
+        None => (None, None),
+    };
     let ready_msg = serde_json::json!({
         "type": "ready",
         "sessionId": session.id,
         "reattached": is_reattach,
         "claudeState": initial_claude_state.as_str(),
         "cwd": initial_cwd,
+        "instabox": init_ibx,
+        "remotePath": init_rpath,
     })
     .to_string();
 
@@ -1237,11 +1678,7 @@ pub async fn handle_pty_ws(
                 }
             }
             if let Some(cwd_val) = pending_cwd.take() {
-                let payload = serde_json::json!({
-                    "type": "cwd",
-                    "cwd": cwd_val,
-                })
-                .to_string();
+                let payload = build_cwd_ws_json("cwd", &cwd_val).to_string();
                 if ws_sender.send(Message::Text(payload)).await.is_err() {
                     break;
                 }
@@ -1332,11 +1769,7 @@ pub async fn handle_pty_ws(
                             }
                         }
                         Ok(PtyEvent::CwdChanged(cwd_val)) => {
-                            let payload = serde_json::json!({
-                                "type": "cwd",
-                                "cwd": cwd_val,
-                            })
-                            .to_string();
+                            let payload = build_cwd_ws_json("cwd", &cwd_val).to_string();
                             if ws_sender.send(Message::Text(payload)).await.is_err() {
                                 break;
                             }
@@ -1384,7 +1817,7 @@ pub async fn handle_pty_ws(
                     let _ = w.write_all(&bin);
                     let _ = w.flush();
                 }
-                session.on_user_input(&bin);
+                session.on_user_input(&bin, &instabox_mgr);
             }
             Message::Text(txt) => {
                 if let Ok(parsed) = serde_json::from_str::<PtyClientMsg>(&txt) {
@@ -1395,7 +1828,7 @@ pub async fn handle_pty_ws(
                                 let _ = w.write_all(bytes);
                                 let _ = w.flush();
                             }
-                            session.on_user_input(bytes);
+                            session.on_user_input(bytes, &instabox_mgr);
                         }
                         PtyClientMsg::Resize { cols, rows } => {
                             let safe_rows = rows.max(2);
@@ -1434,4 +1867,60 @@ pub async fn handle_pty_ws(
 
     // Disconnect WebSocket ONLY; keep the underlying PTY process alive in PtyManager!
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_instabox_ssh_command_variations() {
+        assert_eq!(
+            parse_instabox_ssh_command("instabox ssh debian"),
+            Some("debian".to_string())
+        );
+        assert_eq!(
+            parse_instabox_ssh_command("npx instabox@latest ssh --org myteam work-1"),
+            Some("work-1".to_string())
+        );
+        assert_eq!(
+            parse_instabox_ssh_command("node /home/user/.local/bin/instabox ssh m_abc123"),
+            Some("m_abc123".to_string())
+        );
+        assert_eq!(
+            parse_instabox_ssh_command("cd ~/code && instabox ssh debian"),
+            Some("debian".to_string())
+        );
+        // One-shot command after `--` must NOT be treated as an interactive SSH session
+        assert_eq!(
+            parse_instabox_ssh_command("instabox ssh debian -- ls -la"),
+            None
+        );
+    }
+
+    #[test]
+    fn tracks_remote_instabox_osc_cwd_and_exit_back_to_local() {
+        let now = Instant::now();
+        let mut tr = ClaudeTracker::new(None, "/data/home".to_string());
+
+        // 1. Local WSL prompt records local_host_ident ("daniel@laptop")
+        tr.ingest_output(b"\x1b]0;daniel@laptop: ~/projects\x07", now);
+        assert_eq!(tr.local_host_ident.as_deref(), Some("daniel@laptop"));
+        let _ = tr.pending_osc_cwd.take();
+
+        // 2. User runs `instabox ssh debian`
+        tr.enter_instabox("debian".to_string(), "/data/home".to_string());
+
+        // 3. Remote Instabox bash prompt emits OSC 0: `user@debian: ~/code/corvex`
+        tr.ingest_output(b"\x1b]0;user@debian: ~/code/corvex\x07", now);
+        assert_eq!(
+            tr.pending_osc_cwd.take().as_deref(),
+            Some("instabox://debian/data/home/code/corvex")
+        );
+        assert!(tr.saw_remote_prompt);
+
+        // 4. User exits SSH back to local prompt `daniel@laptop: ~/projects`
+        tr.ingest_output(b"\x1b]0;daniel@laptop: ~/projects\x07", now);
+        assert_eq!(tr.active_instabox, None);
+    }
 }
