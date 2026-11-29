@@ -1409,6 +1409,566 @@
     }
   });
 
+  // =========================================================================
+  // INTERACTIVE TERMINAL LINK BROWSER PICKER + MULTI-LINE URL LINK PROVIDER
+  // =========================================================================
+  let cachedInstalledBrowsers = null;
+  let browserPickerBackdropEl = null;
+  const bpState = {
+    open: false,
+    url: '',
+    browsers: [],
+    selectedIndex: 0,
+    launching: false,
+    lastOpenedAt: 0,
+    lastOpenedUrl: ''
+  };
+
+  function isBrowserPickerOpen() {
+    return bpState.open && Boolean(browserPickerBackdropEl) && !browserPickerBackdropEl.hidden;
+  }
+
+  function renderBrowserBrandSvg(kind) {
+    switch (kind) {
+      case 'chrome':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9.5" stroke="#4285F4" stroke-width="2"/><path d="M12 7.5h8.2M8.1 14.2 4 7.1M15.9 14.2l-4.1 7.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" opacity="0.85"/><circle cx="12" cy="12" r="4" fill="#4285F4"/></svg>`;
+      case 'brave':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><path d="M6.5 3.5h11l2.5 4.2-2.2 9.1L12 21l-5.8-4.2L4 7.7 6.5 3.5Z" stroke="#FB542B" stroke-width="1.8" stroke-linejoin="round"/><path d="M9 9.5h6l-1.2 4.3L12 15.5l-1.8-1.7L9 9.5Z" fill="#FB542B"/></svg>`;
+      case 'firefox':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="12.5" r="8.8" stroke="#FF7139" stroke-width="1.9"/><path d="M16.8 6.8c-2.6-.7-5.8.4-6.8 3.2-.8 2.3.5 5 3.1 5.4 2.1.3 4.1-1.1 4.4-3.2" stroke="#FFB703" stroke-width="1.9" stroke-linecap="round"/></svg>`;
+      case 'edge':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><path d="M4.2 14.5C3.6 9.2 7.6 4.2 13 4.2c4.3 0 7.5 3 7.5 6.5 0 2.8-2.1 4.6-4.8 4.6-2.2 0-3.7-1.2-3.7-2.8 0-1.4 1.1-2.5 2.7-2.5" stroke="#0EA5E9" stroke-width="2" stroke-linecap="round"/><path d="M5.5 16.8c1.9 2.3 4.8 3.4 8.2 3.1 2.4-.2 4.5-1.1 5.8-2.3" stroke="#10B981" stroke-width="2" stroke-linecap="round"/></svg>`;
+      case 'zen':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="#F472B6" stroke-width="1.9"/><circle cx="12" cy="12" r="4.8" stroke="#F472B6" stroke-width="1.7" opacity="0.85"/><circle cx="12" cy="12" r="1.6" fill="#F472B6"/></svg>`;
+      case 'arc':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><path d="M4.5 18.5C4.5 10.5 7.8 5 12 5s7.5 5.5 7.5 13.5" stroke="#A78BFA" stroke-width="2.1" stroke-linecap="round"/><path d="M8.2 18.5c0-4.8 1.7-8.2 3.8-8.2s3.8 3.4 3.8 8.2" stroke="#60A5FA" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+      case 'vivaldi':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><rect x="3.2" y="3.2" width="17.6" height="17.6" rx="5" stroke="#EF3939" stroke-width="1.9"/><path d="M7.5 8l4.3 8.2L16.5 8" stroke="#EF3939" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      case 'opera':
+      case 'opera-gx':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="#FF1B2D" stroke-width="2"/><ellipse cx="12.5" cy="12" rx="4.2" ry="6.6" stroke="#FF1B2D" stroke-width="1.8"/></svg>`;
+      case 'safari':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9.2" stroke="#38BDF8" stroke-width="1.9"/><polygon points="16.4,7.6 13.5,13.5 7.6,16.4 10.5,10.5" fill="#38BDF8"/></svg>`;
+      case 'chromium':
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9.2" stroke="#60A5FA" stroke-width="1.9"/><circle cx="12" cy="12" r="3.8" fill="#60A5FA"/></svg>`;
+      default:
+        return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 12h17M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" stroke="currentColor" stroke-width="1.5"/></svg>`;
+    }
+  }
+
+  async function fetchInstalledBrowsers(forceRefresh = false) {
+    if (!forceRefresh && Array.isArray(cachedInstalledBrowsers) && cachedInstalledBrowsers.length > 0) {
+      return cachedInstalledBrowsers;
+    }
+    try {
+      const qs = forceRefresh ? '?refresh=1' : '';
+      const res = await fetch(`/api/browsers${qs}`, { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.browsers) && data.browsers.length > 0) {
+          cachedInstalledBrowsers = data.browsers;
+          return cachedInstalledBrowsers;
+        }
+      }
+    } catch {}
+    return (
+      cachedInstalledBrowsers || [
+        {
+          id: 'system-default',
+          name: 'Navegador predeterminado del sistema',
+          kind: 'default',
+          supportsPrivate: false,
+          isDefaultFallback: true
+        }
+      ]
+    );
+  }
+
+  function ensureBrowserPickerDom() {
+    if (browserPickerBackdropEl) return browserPickerBackdropEl;
+    const backdrop = document.createElement('div');
+    backdrop.id = 'mdv-browser-picker';
+    backdrop.className = 'mdv-bp-backdrop';
+    backdrop.hidden = true;
+    backdrop.innerHTML = `
+      <div class="mdv-bp-dialog" role="dialog" aria-modal="true" aria-labelledby="mdv-bp-title" tabindex="-1">
+        <div class="mdv-bp-header">
+          <div class="mdv-bp-title-wrap">
+            <span class="mdv-bp-title-icon" aria-hidden="true">↗</span>
+            <h3 id="mdv-bp-title" class="mdv-bp-title">Abrir enlace en navegador</h3>
+          </div>
+          <div class="mdv-bp-header-actions">
+            <button type="button" class="mdv-bp-icon-btn" data-bp-refresh title="Volver a escanear navegadores instalados (R)">↻</button>
+            <kbd class="mdv-kbd">Esc</kbd>
+            <button type="button" class="mdv-bp-icon-btn" data-bp-close title="Cerrar (Esc)">✕</button>
+          </div>
+        </div>
+        <div class="mdv-bp-url-box">
+          <span class="mdv-bp-url-text" data-bp-url></span>
+          <button type="button" class="mdv-bp-copy-btn" data-bp-copy title="Copiar URL al portapapeles (C)">Copiar</button>
+        </div>
+        <div class="mdv-bp-list" role="listbox" data-bp-list></div>
+        <div class="mdv-bp-footer">
+          <span><kbd class="mdv-kbd">↑↓</kbd> elegir</span>
+          <span><kbd class="mdv-kbd">Enter</kbd> abrir</span>
+          <span><kbd class="mdv-kbd">Shift+Enter</kbd> privado</span>
+          <span><kbd class="mdv-kbd">1-9</kbd> directo</span>
+          <span><kbd class="mdv-kbd">C</kbd> copiar</span>
+        </div>
+      </div>
+    `;
+
+    backdrop.addEventListener('mousedown', (ev) => {
+      if (ev.target === backdrop) {
+        ev.preventDefault();
+        closeBrowserPicker({ restoreTerminalFocus: true });
+      }
+    });
+
+    backdrop.addEventListener('click', async (ev) => {
+      const closeBtn = ev.target.closest('[data-bp-close]');
+      if (closeBtn) {
+        ev.preventDefault();
+        closeBrowserPicker({ restoreTerminalFocus: true });
+        return;
+      }
+
+      const refreshBtn = ev.target.closest('[data-bp-refresh]');
+      if (refreshBtn) {
+        ev.preventDefault();
+        await loadAndRenderBrowserPickerList(true);
+        return;
+      }
+
+      const copyBtn = ev.target.closest('[data-bp-copy]');
+      if (copyBtn) {
+        ev.preventDefault();
+        if (bpState.url) {
+          await copyTextToClipboard(bpState.url);
+          showToast('Enlace copiado al portapapeles');
+          closeBrowserPicker({ restoreTerminalFocus: true });
+        }
+        return;
+      }
+
+      const privBtn = ev.target.closest('[data-bp-private-idx]');
+      if (privBtn) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const idx = Number(privBtn.getAttribute('data-bp-private-idx'));
+        if (Number.isInteger(idx) && bpState.browsers[idx]) {
+          await launchBrowserFromPicker(idx, true);
+        }
+        return;
+      }
+
+      const itemBtn = ev.target.closest('[data-bp-idx]');
+      if (itemBtn) {
+        ev.preventDefault();
+        const idx = Number(itemBtn.getAttribute('data-bp-idx'));
+        if (Number.isInteger(idx) && bpState.browsers[idx]) {
+          await launchBrowserFromPicker(idx, Boolean(ev.shiftKey));
+        }
+      }
+    });
+
+    document.body.appendChild(backdrop);
+    browserPickerBackdropEl = backdrop;
+    return backdrop;
+  }
+
+  function updateBrowserPickerSelectionUi() {
+    if (!browserPickerBackdropEl) return;
+    const rows = browserPickerBackdropEl.querySelectorAll('[data-bp-idx]');
+    rows.forEach((row) => {
+      const idx = Number(row.getAttribute('data-bp-idx'));
+      const active = idx === bpState.selectedIndex;
+      row.classList.toggle('is-selected', active);
+      row.setAttribute('aria-selected', active ? 'true' : 'false');
+      if (active) {
+        row.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  function renderBrowserPickerList() {
+    if (!browserPickerBackdropEl) return;
+    const listEl = browserPickerBackdropEl.querySelector('[data-bp-list]');
+    if (!listEl) return;
+    const preferredId = localStorage.getItem('mdv-preferred-browser') || '';
+
+    if (!bpState.browsers.length) {
+      listEl.innerHTML = `<div class="mdv-bp-loading">No se encontraron navegadores instalados.</div>`;
+      return;
+    }
+
+    listEl.innerHTML = bpState.browsers
+      .map((b, idx) => {
+        const active = idx === bpState.selectedIndex;
+        const isPref = preferredId && b.id === preferredId && !b.isDefaultFallback;
+        const numHint = idx < 9 ? `<kbd class="mdv-kbd mdv-bp-num">${idx + 1}</kbd>` : '';
+        const prefBadge = isPref ? `<span class="mdv-bp-pref-pill">Reciente</span>` : '';
+        const privBtn = b.supportsPrivate
+          ? `<span role="button" tabindex="-1" class="mdv-bp-priv-btn" data-bp-private-idx="${idx}" title="Abrir en ventana privada / incógnito">Privado</span>`
+          : '';
+        return `
+          <div class="mdv-bp-item${active ? ' is-selected' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-bp-idx="${idx}" data-kind="${escapeHtmlAttr(b.kind || 'default')}">
+            <span class="mdv-bp-brand">${renderBrowserBrandSvg(b.kind)}</span>
+            <span class="mdv-bp-name-wrap">
+              <span class="mdv-bp-name">${escapeHtml(b.name)}</span>
+              ${prefBadge}
+            </span>
+            <span class="mdv-bp-right">
+              ${privBtn}
+              ${numHint}
+            </span>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  async function loadAndRenderBrowserPickerList(forceRefresh = false) {
+    const backdrop = ensureBrowserPickerDom();
+    const listEl = backdrop.querySelector('[data-bp-list]');
+    if (forceRefresh || !cachedInstalledBrowsers) {
+      if (listEl) {
+        listEl.innerHTML = `<div class="mdv-bp-loading">Detectando navegadores instalados en el sistema…</div>`;
+      }
+    }
+    const browsers = await fetchInstalledBrowsers(forceRefresh);
+    bpState.browsers = browsers;
+    const preferredId = localStorage.getItem('mdv-preferred-browser') || '';
+    const prefIdx = preferredId ? browsers.findIndex((b) => b.id === preferredId) : -1;
+    bpState.selectedIndex = prefIdx >= 0 ? prefIdx : 0;
+    renderBrowserPickerList();
+  }
+
+  async function launchBrowserFromPicker(index, privateWindow = false) {
+    if (bpState.launching) return;
+    const browser = bpState.browsers[index];
+    const targetUrl = bpState.url;
+    if (!browser || !targetUrl) return;
+    bpState.launching = true;
+    try {
+      localStorage.setItem('mdv-preferred-browser', browser.id);
+      const usePriv = Boolean(privateWindow && browser.supportsPrivate);
+      const res = await fetch('/api/open-browser', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: targetUrl,
+          browserId: browser.id,
+          privateWindow: usePriv
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        showToast(data?.error || 'No se pudo abrir el navegador');
+        bpState.launching = false;
+        return;
+      }
+      closeBrowserPicker({ restoreTerminalFocus: true });
+      const label = data.browserName || browser.name;
+      showToast(usePriv ? `Abriendo en ${label} (privado)` : `Abriendo en ${label}`);
+    } catch {
+      showToast('Error de red al abrir el navegador');
+    } finally {
+      bpState.launching = false;
+    }
+  }
+
+  function closeBrowserPicker({ restoreTerminalFocus = true } = {}) {
+    if (!browserPickerBackdropEl) return;
+    bpState.open = false;
+    bpState.launching = false;
+    browserPickerBackdropEl.hidden = true;
+    if (restoreTerminalFocus && focusZone === 'terminal') {
+      requestAnimationFrame(() => {
+        activeTermPane()?.term?.focus?.();
+      });
+    }
+  }
+
+  async function openBrowserPicker(rawUrl) {
+    const url = normalizeTerminalUrl(rawUrl);
+    if (!url) return;
+    const now = performance.now();
+    if (bpState.open && bpState.url === url && now - bpState.lastOpenedAt < 180) {
+      return;
+    }
+    bpState.lastOpenedAt = now;
+    bpState.lastOpenedUrl = url;
+    bpState.url = url;
+    bpState.open = true;
+    bpState.launching = false;
+
+    closeSettingsMenu({ restoreTerminalFocus: false });
+    closeHomeMenu({ restoreTerminalFocus: false });
+    closeIbxMenu({ restoreTerminalFocus: false });
+    if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
+
+    const backdrop = ensureBrowserPickerDom();
+    const urlEl = backdrop.querySelector('[data-bp-url]');
+    if (urlEl) {
+      urlEl.textContent = url;
+      urlEl.title = url;
+    }
+    backdrop.hidden = false;
+    const dialogEl = backdrop.querySelector('.mdv-bp-dialog');
+    dialogEl?.focus?.({ preventScroll: true });
+
+    await loadAndRenderBrowserPickerList(false);
+  }
+
+  async function handleBrowserPickerKeydown(e) {
+    if (!isBrowserPickerOpen()) return;
+    const key = e.key || '';
+    const kLow = key.toLowerCase();
+
+    if (key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeBrowserPicker({ restoreTerminalFocus: true });
+      return;
+    }
+
+    if (key === 'ArrowDown' || (!e.ctrlKey && !e.metaKey && !e.altKey && kLow === 'j') || (key === 'Tab' && !e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (bpState.browsers.length > 0) {
+        bpState.selectedIndex = (bpState.selectedIndex + 1) % bpState.browsers.length;
+        updateBrowserPickerSelectionUi();
+      }
+      return;
+    }
+
+    if (key === 'ArrowUp' || (!e.ctrlKey && !e.metaKey && !e.altKey && kLow === 'k') || (key === 'Tab' && e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (bpState.browsers.length > 0) {
+        bpState.selectedIndex = (bpState.selectedIndex - 1 + bpState.browsers.length) % bpState.browsers.length;
+        updateBrowserPickerSelectionUi();
+      }
+      return;
+    }
+
+    if (key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (bpState.browsers.length > 0) {
+        await launchBrowserFromPicker(bpState.selectedIndex, Boolean(e.shiftKey));
+      }
+      return;
+    }
+
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[1-9]$/.test(key)) {
+      const idx = Number(key) - 1;
+      if (idx >= 0 && idx < bpState.browsers.length) {
+        e.preventDefault();
+        e.stopPropagation();
+        await launchBrowserFromPicker(idx, Boolean(e.shiftKey));
+      }
+      return;
+    }
+
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && kLow === 'c') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (bpState.url) {
+        await copyTextToClipboard(bpState.url);
+        showToast('Enlace copiado al portapapeles');
+        closeBrowserPicker({ restoreTerminalFocus: true });
+      }
+      return;
+    }
+
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && kLow === 'r') {
+      e.preventDefault();
+      e.stopPropagation();
+      await loadAndRenderBrowserPickerList(true);
+      return;
+    }
+  }
+
+  function normalizeTerminalUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (/^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{2,5}(?:\/|$)/i.test(trimmed)) {
+      const normalizedHost = trimmed.replace(/^0\.0\.0\.0:/, 'localhost:');
+      return `http://${normalizedHost}`;
+    }
+    return '';
+  }
+
+  function trimTrailingUrlPunctuation(rawMatch) {
+    let s = rawMatch;
+    while (s.length > 4) {
+      const last = s[s.length - 1];
+      if ('. ,;:!?\'"`>'.includes(last)) {
+        s = s.slice(0, -1);
+        continue;
+      }
+      if (last === ')') {
+        const opens = (s.match(/\(/g) || []).length;
+        const closes = (s.match(/\)/g) || []).length;
+        if (closes > opens) {
+          s = s.slice(0, -1);
+          continue;
+        }
+      }
+      if (last === ']') {
+        const opens = (s.match(/\[/g) || []).length;
+        const closes = (s.match(/\]/g) || []).length;
+        if (closes > opens) {
+          s = s.slice(0, -1);
+          continue;
+        }
+      }
+      if (last === '}') {
+        const opens = (s.match(/\{/g) || []).length;
+        const closes = (s.match(/\}/g) || []).length;
+        if (closes > opens) {
+          s = s.slice(0, -1);
+          continue;
+        }
+      }
+      break;
+    }
+    return s;
+  }
+
+  const TERMINAL_URL_RE =
+    /(?:https?:\/\/[^\s<>"'`\x00-\x1f\x7f]+|(?<![a-zA-Z0-9._/-])(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{2,5}(?:\/[^\s<>"'`\x00-\x1f\x7f]*)?)/gi;
+
+  function registerTerminalLinkProvider(term) {
+    if (!term || typeof term.registerLinkProvider !== 'function') return null;
+    let workCell = null;
+
+    return term.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        try {
+          const buf = term.buffer?.active;
+          if (!buf) {
+            callback(undefined);
+            return;
+          }
+          const targetRow = bufferLineNumber - 1;
+          if (targetRow < 0 || targetRow >= buf.length) {
+            callback(undefined);
+            return;
+          }
+
+          let startRow = targetRow;
+          let stepsBack = 0;
+          while (startRow > 0 && stepsBack < 8 && buf.getLine(startRow)?.isWrapped) {
+            startRow--;
+            stepsBack++;
+          }
+
+          let endRow = targetRow;
+          let stepsFwd = 0;
+          while (endRow + 1 < buf.length && stepsFwd < 8 && buf.getLine(endRow + 1)?.isWrapped) {
+            endRow++;
+            stepsFwd++;
+          }
+
+          if (!workCell && typeof buf.getNullCell === 'function') {
+            workCell = buf.getNullCell();
+          }
+
+          const mapRow = [];
+          const mapColStart = [];
+          const mapColEnd = [];
+          let text = '';
+
+          for (let r = startRow; r <= endRow; r++) {
+            const line = buf.getLine(r);
+            if (!line) continue;
+
+            if (workCell && typeof line.getCell === 'function') {
+              let lastWrittenCol = -1;
+              for (let c = line.length - 1; c >= 0; c--) {
+                line.getCell(c, workCell);
+                if (workCell.getWidth() === 0) continue;
+                if (workCell.getCode() !== 0 || workCell.getChars() !== '') {
+                  lastWrittenCol = c;
+                  break;
+                }
+              }
+              for (let c = 0; c <= lastWrittenCol; c++) {
+                line.getCell(c, workCell);
+                const w = workCell.getWidth();
+                if (w === 0) continue;
+                const ch = workCell.getChars() || ' ';
+                const endCol = c + Math.max(1, w) - 1;
+                for (let u = 0; u < ch.length; u++) {
+                  mapRow.push(r);
+                  mapColStart.push(c);
+                  mapColEnd.push(endCol);
+                }
+                text += ch;
+              }
+            } else {
+              const rowStr = line.translateToString(true);
+              for (let c = 0; c < rowStr.length; c++) {
+                mapRow.push(r);
+                mapColStart.push(c);
+                mapColEnd.push(c);
+              }
+              text += rowStr;
+            }
+          }
+
+          if (!text) {
+            callback(undefined);
+            return;
+          }
+
+          TERMINAL_URL_RE.lastIndex = 0;
+          const links = [];
+          let match;
+          while ((match = TERMINAL_URL_RE.exec(text)) !== null) {
+            const cleaned = trimTrailingUrlPunctuation(match[0]);
+            if (!cleaned) continue;
+            const normalizedUrl = normalizeTerminalUrl(cleaned);
+            if (!normalizedUrl) continue;
+
+            const startIdx = match.index;
+            const endIdx = startIdx + cleaned.length - 1;
+            if (endIdx < startIdx || endIdx >= mapRow.length) continue;
+
+            const sRow = mapRow[startIdx];
+            const eRow = mapRow[endIdx];
+            if (targetRow < sRow || targetRow > eRow) continue;
+
+            links.push({
+              text: cleaned,
+              range: {
+                start: { x: mapColStart[startIdx] + 1, y: sRow + 1 },
+                end: { x: mapColEnd[endIdx] + 1, y: eRow + 1 }
+              },
+              decorations: {
+                pointerCursor: true,
+                underline: true
+              },
+              activate(ev) {
+                if (term.hasSelection()) return;
+                if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
+                openBrowserPicker(normalizedUrl);
+              }
+            });
+          }
+
+          callback(links.length > 0 ? links : undefined);
+        } catch {
+          callback(undefined);
+        }
+      }
+    });
+  }
+
   window.addEventListener('resize', () => {
     activeOpenCombobox?.positionPopover?.();
   });
@@ -2558,12 +3118,13 @@
       }
     };
 
-    if (core._linkifier?.value) {
-      sub(core._linkifier.value.onShowLinkUnderline, (e) => {
+    const linkifier = core._linkifier2 || core._linkifier?.value || core._linkifier;
+    if (linkifier) {
+      sub(linkifier.onShowLinkUnderline, (e) => {
         hoverLinkRange = e;
         fireRedraw(e.y1, e.y2);
       });
-      sub(core._linkifier.value.onHideLinkUnderline, (e) => {
+      sub(linkifier.onHideLinkUnderline, (e) => {
         hoverLinkRange = null;
         fireRedraw(e.y1, e.y2);
       });
@@ -2787,6 +3348,16 @@
           scrollback: 3000,
           overviewRulerWidth: 0,
           allowProposedApi: true,
+          linkHandler: {
+            activate(ev, text) {
+              if (term?.hasSelection?.()) return;
+              if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
+              const normalized = normalizeTerminalUrl(text);
+              if (normalized) {
+                openBrowserPicker(normalized);
+              }
+            }
+          },
           theme: XTERM_THEMES[currentThemeName()] || XTERM_THEMES.tokyo
         })
       : null;
@@ -2967,6 +3538,7 @@
         if (!mountEl.querySelector('.mdv-fast-canvas')) {
           try { attachFastCanvasRenderer(term); } catch {}
         }
+        registerTerminalLinkProvider(term);
 
         // Right-click in terminal: copy active selection (and clear it), or paste clipboard when nothing is selected
         let pendingRightClickSelection = '';
@@ -3021,6 +3593,7 @@
 
         // Pass app-level spatial & split shortcuts cleanly out of xterm
         term.attachCustomKeyEventHandler((ev) => {
+          if (isBrowserPickerOpen()) return false;
           const isAltGraph = Boolean(ev.getModifierState && ev.getModifierState('AltGraph'));
           if (!ev.altKey && !ev.ctrlKey && !ev.metaKey && !isAltGraph) {
             return true;
@@ -5105,6 +5678,10 @@
   window.addEventListener(
     'keydown',
     async (e) => {
+      if (isBrowserPickerOpen()) {
+        await handleBrowserPickerKeydown(e);
+        return;
+      }
       if (activeOpenCombobox) {
         if (e.key === 'Escape') {
           e.preventDefault();

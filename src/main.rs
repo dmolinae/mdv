@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod assets;
+mod browsers;
 mod clickup;
 mod github;
 mod instabox;
@@ -471,6 +472,7 @@ pub(crate) struct AppState {
     pub(crate) clickup: clickup::ClickUpRuntime,
     pub(crate) github: github::GitHubRuntime,
     pub(crate) updater: updater::UpdaterRuntime,
+    pub(crate) browsers: browsers::BrowserRuntime,
     pub(crate) pty_mgr: Arc<pty::PtyManager>,
     pub(crate) instabox_mgr: Arc<instabox::InstaboxManager>,
 }
@@ -771,7 +773,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.20.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.21.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1118,7 +1120,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.20.0"></script>
+  <script src="/assets/app.js?v=2.21.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -3191,6 +3193,7 @@ fn main() {
             clickup: clickup::ClickUpRuntime::default(),
             github: github::GitHubRuntime::default(),
             updater: updater::UpdaterRuntime::default(),
+            browsers: browsers::BrowserRuntime::default(),
             pty_mgr: Arc::new(pty::PtyManager::default()),
             instabox_mgr,
         });
@@ -3301,6 +3304,8 @@ fn main() {
             .route("/api/prefs", post(api_prefs_handler))
             .route("/api/app-quit", post(api_app_quit_handler))
             .route("/api/open-external", post(api_open_external_handler))
+            .route("/api/browsers", get(browsers::api_list_browsers_handler))
+            .route("/api/open-browser", post(browsers::api_open_in_browser_handler))
             .route("/api/clickup/status", get(clickup::api_clickup_status_handler))
             .route("/api/clickup/connect", post(clickup::api_clickup_connect_handler))
             .route("/api/clickup/disconnect", post(clickup::api_clickup_disconnect_handler))
