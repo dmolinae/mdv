@@ -349,9 +349,160 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn install_release_binary_blocking(tag: &str) -> Result<PathBuf, String> {
+enum InstallOutcome {
+    InPlace(PathBuf),
+    DeferredHelper(PathBuf),
+}
+
+#[cfg(not(windows))]
+enum InstallOutcome {
+    InPlace(PathBuf),
+}
+
+#[cfg(windows)]
+fn cleanup_unlocked_old_binaries(dir: &Path) {
+    let _ = fs::remove_file(dir.join("mdv.exe.old"));
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("mdv.exe.") && s.ends_with(".old") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn build_deferred_windows_update_script(
+    tmp_dir: &Path,
+    staged_exe: &Path,
+    target_exe: &Path,
+    ws_dir: &Path,
+    clean_ver: &str,
+    needs_elevation: bool,
+) -> Result<PathBuf, String> {
+    let parent_dir = target_exe
+        .parent()
+        .ok_or_else(|| "Ruta de mdv.exe inválida".to_string())?;
+
+    let esc = |s: &str| s.replace('\'', "''");
+    let staged_s = esc(&staged_exe.to_string_lossy());
+    let target_s = esc(&target_exe.to_string_lossy());
+    let appdir_s = esc(&parent_dir.to_string_lossy());
+    let ws_s = esc(&ws_dir.to_string_lossy());
+    let ver_s = esc(clean_ver);
+    let tmp_s = esc(&tmp_dir.to_string_lossy());
+    let elev_literal = if needs_elevation { "$true" } else { "$false" };
+
+    let ps_body = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$StagedExe = '{staged_s}'
+$TargetExe = '{target_s}'
+$AppDir    = '{appdir_s}'
+$WsDir     = '{ws_s}'
+$CleanVer  = '{ver_s}'
+$TmpDir    = '{tmp_s}'
+$NeedsElev = {elev_literal}
+
+Start-Sleep -Milliseconds 350
+
+# Cerrar procesos mdv.exe activos (servidor y ventana nativa WebView2) para liberar handles sobre mdv.exe
+Get-Process -Name 'mdv' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+& taskkill.exe /F /IM mdv.exe 2>$null | Out-Null
+
+$Copied = $false
+if (-not $NeedsElev) {{
+    for ($i = 0; $i -lt 35; $i++) {{
+        Start-Sleep -Milliseconds 200
+        try {{
+            Copy-Item -LiteralPath $StagedExe -Destination $TargetExe -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $TargetExe) {{
+                $Copied = $true
+                break
+            }}
+        }} catch {{
+            Get-Process -Name 'mdv' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+}}
+
+if (-not $Copied) {{
+    $EscStaged = $StagedExe.Replace("'", "''")
+    $EscTarget = $TargetExe.Replace("'", "''")
+    $ElevCmd = "Get-Process -Name 'mdv' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 350; Copy-Item -LiteralPath '$EscStaged' -Destination '$EscTarget' -Force"
+    $Proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $ElevCmd)
+    if ($Proc -and $Proc.ExitCode -eq 0) {{
+        $Copied = $true
+    }}
+}}
+
+Remove-Item -LiteralPath (Join-Path $AppDir 'mdv.exe.old') -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $AppDir -Filter 'mdv.exe.*.old' -ErrorAction SilentlyContinue | ForEach-Object {{
+    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+}}
+
+$UninstReg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\mdv'
+if (Test-Path $UninstReg) {{
+    Set-ItemProperty -Path $UninstReg -Name 'DisplayVersion' -Value $CleanVer -ErrorAction SilentlyContinue
+}}
+
+if (Test-Path -LiteralPath $TargetExe) {{
+    $SafeCwd = if ($WsDir -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $WsDir)) {{
+        $WsDir
+    }} elseif ($env:USERPROFILE -and (Test-Path -LiteralPath $env:USERPROFILE)) {{
+        $env:USERPROFILE
+    }} else {{
+        'C:\'
+    }}
+    $TargetArg = if ($WsDir) {{ $WsDir }} else {{ $SafeCwd }}
+    Start-Process -FilePath $TargetExe -ArgumentList @('--', $TargetArg) -WorkingDirectory $SafeCwd
+}}
+
+Start-Sleep -Milliseconds 600
+Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
+"#
+    );
+
+    let script_path = tmp_dir.join("apply-update.ps1");
+    // Prepend UTF-8 BOM so Windows PowerShell 5.1 parses Unicode / UNC paths accurately
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(ps_body.as_bytes());
+    fs::write(&script_path, bytes)
+        .map_err(|e| format!("No se pudo crear script de actualización: {}", e))?;
+    Ok(script_path)
+}
+
+#[cfg(windows)]
+fn spawn_deferred_windows_helper(script_path: &Path) {
+    crate::win_app::allow_foreground_activation(None);
+    let mut ps = Command::new("powershell.exe");
+    configure_hidden_cmd(&mut ps);
+    ps.current_dir(std::env::temp_dir())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(script_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(child) = ps.spawn() {
+        crate::win_app::allow_foreground_activation(Some(child.id()));
+    }
+}
+
+#[cfg(windows)]
+fn install_release_binary_blocking(tag: &str, ws_dir: &Path) -> Result<InstallOutcome, String> {
     let self_exe =
         std::env::current_exe().map_err(|e| format!("No se pudo ubicar mdv.exe: {}", e))?;
+    let parent_dir = self_exe
+        .parent()
+        .ok_or_else(|| "Ruta de mdv.exe inválida".to_string())?;
     let tmp_dir = std::env::temp_dir().join(format!("mdv-self-update-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("Crear carpeta temporal: {}", e))?;
@@ -373,7 +524,7 @@ fn install_release_binary_blocking(tag: &str) -> Result<PathBuf, String> {
     );
     let mut ps = Command::new("powershell.exe");
     configure_hidden_cmd(&mut ps);
-    ps.args([
+    ps.current_dir(std::env::temp_dir()).args([
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
@@ -393,32 +544,59 @@ fn install_release_binary_blocking(tag: &str) -> Result<PathBuf, String> {
     }
 
     let staged_exe = extract_dir.join("mdv.exe");
-    let meta = fs::metadata(&staged_exe).map_err(|_| "El paquete descargado no contiene mdv.exe".to_string())?;
+    let meta = fs::metadata(&staged_exe)
+        .map_err(|_| "El paquete descargado no contiene mdv.exe".to_string())?;
     if meta.len() < 512_000 {
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err("El ejecutable descargado está incompleto o corrupto.".to_string());
     }
 
-    // Rename running mdv.exe -> mdv.exe.old (allowed by NTFS on active executables!) and place new mdv.exe
-    let old_exe = self_exe.with_extension("exe.old");
-    let _ = fs::remove_file(&old_exe);
-    fs::rename(&self_exe, &old_exe).map_err(|e| {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        format!("No se pudo preparar reemplazo de mdv.exe: {}", e)
-    })?;
+    cleanup_unlocked_old_binaries(parent_dir);
 
-    if let Err(e) = fs::copy(&staged_exe, &self_exe) {
-        // Roll back rename if copy failed
-        let _ = fs::rename(&old_exe, &self_exe);
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(format!("No se pudo escribir el nuevo mdv.exe: {}", e));
+    let clean_ver = tag.trim_start_matches(['v', 'V']);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let unique_old = parent_dir.join(format!("mdv.exe.{}.{}.old", std::process::id(), stamp));
+
+    // Try direct rename first; if WebView2 / another mdv.exe / Defender blocks DELETE share (os error 5),
+    // seamlessly fall back to an out-of-process PowerShell swapper that closes mdv.exe, copies the new binary,
+    // and relaunches the app window automatically!
+    let mut in_place_ok = false;
+    if fs::rename(&self_exe, &unique_old).is_ok() {
+        if fs::copy(&staged_exe, &self_exe).is_ok() {
+            in_place_ok = true;
+        } else {
+            let _ = fs::rename(&unique_old, &self_exe);
+        }
+    }
+
+    if !in_place_ok {
+        let probe_path = parent_dir.join(format!(".mdv-write-probe-{}", std::process::id()));
+        let needs_elevation = match fs::write(&probe_path, b"ok") {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe_path);
+                false
+            }
+            Err(_) => true,
+        };
+        let script_path = build_deferred_windows_update_script(
+            &tmp_dir,
+            &staged_exe,
+            &self_exe,
+            ws_dir,
+            clean_ver,
+            needs_elevation,
+        )?;
+        return Ok(InstallOutcome::DeferredHelper(script_path));
     }
 
     // Update Uninstall DisplayVersion in HKCU if installed via mdv-setup
-    let clean_ver = tag.trim_start_matches(['v', 'V']).replace('\'', "''");
+    let clean_ver_esc = clean_ver.replace('\'', "''");
     let mut reg_ps = Command::new("powershell.exe");
     configure_hidden_cmd(&mut reg_ps);
-    reg_ps.args([
+    reg_ps.current_dir(std::env::temp_dir()).args([
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
@@ -426,17 +604,17 @@ fn install_release_binary_blocking(tag: &str) -> Result<PathBuf, String> {
         "-Command",
         &format!(
             "if (Test-Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\mdv') {{ Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\mdv' -Name 'DisplayVersion' -Value '{}' }}",
-            clean_ver
+            clean_ver_esc
         ),
     ]);
     let _ = reg_ps.status();
 
     let _ = fs::remove_dir_all(&tmp_dir);
-    Ok(self_exe)
+    Ok(InstallOutcome::InPlace(self_exe))
 }
 
 #[cfg(not(windows))]
-fn install_release_binary_blocking(tag: &str) -> Result<PathBuf, String> {
+fn install_release_binary_blocking(tag: &str, _ws_dir: &Path) -> Result<InstallOutcome, String> {
     use std::os::unix::fs::PermissionsExt;
 
     let self_exe =
@@ -538,7 +716,7 @@ fn install_release_binary_blocking(tag: &str) -> Result<PathBuf, String> {
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
-    Ok(self_exe)
+    Ok(InstallOutcome::InPlace(self_exe))
 }
 
 fn spawn_hot_restart_server(new_exe: &Path, ws_dir: &Path, port: u16, reopen_window: bool) {
@@ -560,6 +738,7 @@ fn spawn_hot_restart_server(new_exe: &Path, ws_dir: &Path, port: u16, reopen_win
             )
         };
         let _ = Command::new("cmd.exe")
+            .current_dir(std::env::temp_dir())
             .args(["/d", "/c", &cmd_line])
             .creation_flags(0x08000000)
             .stdin(Stdio::null())
@@ -680,12 +859,14 @@ pub async fn api_update_install_handler(
             .into_response();
     }
 
+    let ws_dir = state.workspace_dir();
     let tag_for_task = target_tag.clone();
+    let ws_for_task = ws_dir.clone();
     let install_res =
-        tokio::task::spawn_blocking(move || install_release_binary_blocking(&tag_for_task)).await;
+        tokio::task::spawn_blocking(move || install_release_binary_blocking(&tag_for_task, &ws_for_task)).await;
 
-    let new_exe = match install_res {
-        Ok(Ok(p)) => p,
+    let outcome = match install_res {
+        Ok(Ok(o)) => o,
         Ok(Err(e)) => {
             if let Ok(mut g) = state.updater.installing.lock() {
                 *g = false;
@@ -710,13 +891,23 @@ pub async fn api_update_install_handler(
 
     let new_version = target_tag.trim_start_matches(['v', 'V']).to_string();
     let bound_port = state.bound_port.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    let reopen_win = state.is_foreground_win || matches!(outcome, InstallOutcome::DeferredHelper(_));
+    #[cfg(not(windows))]
     let reopen_win = state.is_foreground_win;
-    let ws_dir = state.workspace_dir();
 
     let st = Arc::clone(&state);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(220)).await;
-        spawn_hot_restart_server(&new_exe, &ws_dir, bound_port, reopen_win);
+        match outcome {
+            InstallOutcome::InPlace(new_exe) => {
+                spawn_hot_restart_server(&new_exe, &ws_dir, bound_port, reopen_win);
+            }
+            #[cfg(windows)]
+            InstallOutcome::DeferredHelper(script_path) => {
+                spawn_deferred_windows_helper(&script_path);
+            }
+        }
         st.pty_mgr.kill_all();
         std::process::exit(0);
     });

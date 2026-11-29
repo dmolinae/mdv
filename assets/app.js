@@ -6811,6 +6811,9 @@
       }
 
       if (data.reopenWindow) {
+        if (statusTextEl) {
+          statusTextEl.textContent = `✓ Instalando mdv v${data.newVersion || info.latestVersion} y reabriendo ventana...`;
+        }
         return;
       }
 

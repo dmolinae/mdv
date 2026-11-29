@@ -1046,7 +1046,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.19.0"></script>
+  <script src="/assets/app.js?v=2.19.1"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -2304,6 +2304,17 @@ fn main() {
         win_app::init_windows_process();
         if let Ok(exe) = std::env::current_exe() {
             let _ = fs::remove_file(exe.with_extension("exe.old"));
+            if let Some(parent) = exe.parent() {
+                if let Ok(entries) = fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let s = name.to_string_lossy();
+                        if s.starts_with("mdv.exe.") && s.ends_with(".old") {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
         }
     }
 

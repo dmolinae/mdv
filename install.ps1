@@ -10,7 +10,14 @@ $ZipAsset   = $Release.assets | Where-Object { $_.name -eq "mdv-windows-x86_64.z
 
 # Cerrar cualquier instancia o demonio en segundo plano de mdv.exe antes de actualizar
 Get-Process -Name "mdv" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 150
+& taskkill.exe /F /IM mdv.exe 2>$null | Out-Null
+Start-Sleep -Milliseconds 300
+if (Test-Path $InstallDir) {
+    Remove-Item -LiteralPath (Join-Path $InstallDir "mdv.exe.old") -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $InstallDir -Filter "mdv.exe.*.old" -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+    }
+}
 
 $InstalledViaSetup = $false
 if ($SetupAsset -and (-not $ZipAsset -or [datetime]$SetupAsset.updated_at -ge ([datetime]$ZipAsset.updated_at).AddMinutes(-15))) {

@@ -245,13 +245,41 @@ mod win_setup {
         // Ensure any running background daemon or window of mdv.exe is closed before writing
         stop_running_mdv();
 
-        // Write mdv.exe
-        fs::write(&exe_path, EMBEDDED_MDV_EXE).map_err(|e| {
-            format!(
+        // Clean up any stale .old update backups
+        let _ = fs::remove_file(dir.join("mdv.exe.old"));
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let s = entry.file_name().to_string_lossy().to_string();
+                if s.starts_with("mdv.exe.") && s.ends_with(".old") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        // Write mdv.exe with retries while WebView2 / Windows releases process image handles
+        let mut last_err = None;
+        for attempt in 0..16 {
+            match fs::write(&exe_path, EMBEDDED_MDV_EXE) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt % 4 == 3 {
+                        stop_running_mdv();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(format!(
                 "Escribir mdv.exe (cierra ventanas activas de mdv e intenta de nuevo): {}",
                 e
-            )
-        })?;
+            ));
+        }
 
         // Copy current setup binary as uninstaller
         if let Ok(self_exe) = env::current_exe() {
