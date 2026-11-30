@@ -2557,8 +2557,6 @@
             ${setHomeBtn}
             ${wtSlot}
             ${hideBtn}
-            <button type="button" class="mdv-pane-btn" data-pane-action="term-right" data-target-pane="${id}" title="Split Terminal a la derecha (Ctrl+Alt+R)">+|</button>
-            <button type="button" class="mdv-pane-btn" data-pane-action="term-down" data-target-pane="${id}" title="Split Terminal abajo (Ctrl+Alt+D)">+—</button>
             <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="terminal" title="Cerrar esta terminal (Ctrl+Shift+W / Ctrl+Alt+W)">✕</button>
           </div>
         </div>`;
@@ -6079,8 +6077,6 @@
       const pid = paneActionBtn.getAttribute('data-target-pane');
       if (action === 'md-right') await splitMarkdownPane(pid, 'vertical');
       else if (action === 'md-down') await splitMarkdownPane(pid, 'horizontal');
-      else if (action === 'term-right') splitTerminalPane(pid, 'vertical');
-      else if (action === 'term-down') splitTerminalPane(pid, 'horizontal');
       return;
     }
 
