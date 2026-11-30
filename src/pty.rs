@@ -2,7 +2,7 @@ use crate::instabox::{format_instabox_uri, is_valid_box_name, parse_instabox_spe
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 const MAX_HISTORY_BYTES: usize = 262_144; // 256 KiB scrollback ring buffer per terminal
+const WSL_DISTRO_CACHE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WslDistroInfo {
+    pub name: String,
+    pub is_default: bool,
+    pub version: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaudeState {
@@ -57,6 +66,7 @@ struct ClaudeTracker {
     pending_osc_cwd: Option<String>,
     dedicated_instabox: bool,
     active_instabox: Option<String>,
+    wsl_distro: Option<String>,
     remote_home_hint: String,
     local_hostname: String,
     local_host_ident: Option<String>,
@@ -324,7 +334,7 @@ fn expand_remote_osc_dir(dir_part: &str, remote_user: &str, default_box_home: &s
     }
 }
 
-fn normalize_cwd_path(raw: &str) -> Option<PathBuf> {
+fn normalize_cwd_path(raw: &str, preferred_wsl_distro: Option<&str>) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
         return None;
@@ -354,7 +364,12 @@ fn normalize_cwd_path(raw: &str) -> Option<PathBuf> {
             }
         }
         if fwd.starts_with('/') && !fwd.starts_with("//") {
-            if let Some(distro) = default_wsl_distro_name() {
+            let distro_opt = preferred_wsl_distro
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(default_wsl_distro_name);
+            if let Some(distro) = distro_opt {
                 let unc = PathBuf::from(format!(
                     r"\\wsl.localhost\{}{}",
                     distro,
@@ -382,6 +397,7 @@ fn normalize_cwd_path(raw: &str) -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
+        let _ = preferred_wsl_distro;
         let p = PathBuf::from(trimmed);
         if p.is_dir() {
             Some(p)
@@ -392,7 +408,11 @@ fn normalize_cwd_path(raw: &str) -> Option<PathBuf> {
 }
 
 impl ClaudeTracker {
-    fn new(dedicated_instabox: Option<String>, remote_home_hint: String) -> Self {
+    fn new(
+        dedicated_instabox: Option<String>,
+        remote_home_hint: String,
+        wsl_distro: Option<String>,
+    ) -> Self {
         let past = Instant::now()
             .checked_sub(Duration::from_secs(10))
             .unwrap_or_else(Instant::now);
@@ -403,6 +423,7 @@ impl ClaudeTracker {
             pending_osc_cwd: None,
             dedicated_instabox: dedicated_instabox.is_some(),
             active_instabox: dedicated_instabox,
+            wsl_distro,
             remote_home_hint: if remote_home_hint.is_empty() {
                 "/data/home".to_string()
             } else {
@@ -442,7 +463,7 @@ impl ClaudeTracker {
                 self.remote_ident_seen = None;
             }
             let text = String::from_utf8_lossy(raw_cwd);
-            if let Some(p) = normalize_cwd_path(&text) {
+            if let Some(p) = normalize_cwd_path(&text, self.wsl_distro.as_deref()) {
                 self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
             }
             return;
@@ -493,7 +514,7 @@ impl ClaudeTracker {
                     if !host_part.is_empty() {
                         self.local_osc7_host = Some(host_part.to_string());
                     }
-                    if let Some(p) = normalize_cwd_path(&decoded) {
+                    if let Some(p) = normalize_cwd_path(&decoded, self.wsl_distro.as_deref()) {
                         self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                     }
                 }
@@ -608,7 +629,9 @@ impl ClaudeTracker {
                                 } else {
                                     format!("{}{}", base_home, &d[1..])
                                 };
-                                if let Some(p) = normalize_cwd_path(&expanded) {
+                                if let Some(p) =
+                                    normalize_cwd_path(&expanded, self.wsl_distro.as_deref())
+                                {
                                     self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                                 }
                             }
@@ -628,7 +651,7 @@ impl ClaudeTracker {
                             }
                         }
                     } else if d.starts_with('/') || (d.len() >= 3 && d.as_bytes()[1] == b':') {
-                        if let Some(p) = normalize_cwd_path(d) {
+                        if let Some(p) = normalize_cwd_path(d, self.wsl_distro.as_deref()) {
                             self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                         }
                     }
@@ -711,7 +734,7 @@ impl ClaudeTracker {
                 self.saw_remote_prompt = false;
                 if let Some(d) = dir_opt {
                     if d.starts_with('/') {
-                        if let Some(p) = normalize_cwd_path(d) {
+                        if let Some(p) = normalize_cwd_path(d, self.wsl_distro.as_deref()) {
                             self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                         }
                     }
@@ -728,6 +751,31 @@ impl ClaudeTracker {
         }
 
         self.local_host_ident = Some(ident);
+        #[cfg(windows)]
+        if let Some(d) = dir_opt {
+            let dt = d.trim();
+            if dt == "~" || dt.starts_with("~/") {
+                if !shell_user.is_empty() {
+                    let base_home = if shell_user == "root" {
+                        "/root".to_string()
+                    } else {
+                        format!("/home/{}", shell_user)
+                    };
+                    let expanded = if dt == "~" {
+                        base_home
+                    } else {
+                        format!("{}{}", base_home, &dt[1..])
+                    };
+                    if let Some(p) = normalize_cwd_path(&expanded, self.wsl_distro.as_deref()) {
+                        self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                    }
+                }
+            } else if dt.starts_with('/') {
+                if let Some(p) = normalize_cwd_path(dt, self.wsl_distro.as_deref()) {
+                    self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                }
+            }
+        }
     }
 
     fn inspect_visible_line(&mut self, is_newline: bool, now: Instant) {
@@ -756,7 +804,7 @@ impl ClaudeTracker {
                         self.active_instabox = None;
                         self.remote_ident_seen = None;
                         self.saw_remote_prompt = false;
-                        if let Some(p) = normalize_cwd_path(wd) {
+                        if let Some(p) = normalize_cwd_path(wd, self.wsl_distro.as_deref()) {
                             self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                         }
                         return;
@@ -1208,6 +1256,7 @@ pub struct TaskPtyEnv {
     pub url: Option<String>,
     pub instabox: Option<String>,
     pub remote_cwd: Option<String>,
+    pub wsl_distro: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1221,6 +1270,7 @@ enum PtyEvent {
 pub struct PtySession {
     pub id: String,
     shell_pid: Option<u32>,
+    wsl_distro: Option<String>,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
@@ -1238,6 +1288,10 @@ pub struct PtySession {
 }
 
 impl PtySession {
+    pub fn wsl_distro(&self) -> Option<String> {
+        self.wsl_distro.clone()
+    }
+
     fn current_claude_state(&self) -> ClaudeState {
         self.claude_tracker
             .lock()
@@ -1638,10 +1692,11 @@ impl PtyManager {
             .map(str::to_string);
 
         let pair = pty_system.openpty(size).ok()?;
-        let cmd = if let Some(ref bname) = dedicated_box {
-            instabox_mgr
-                .build_pty_ssh_command(bname)
-                .unwrap_or_else(|| build_shell_command(&cwd, &task_env))
+        let (cmd, active_wsl_distro) = if let Some(ref bname) = dedicated_box {
+            match instabox_mgr.build_pty_ssh_command(bname) {
+                Some(ibx_cmd) => (ibx_cmd, None),
+                None => build_shell_command(&cwd, &task_env),
+            }
         } else {
             build_shell_command(&cwd, &task_env)
         };
@@ -1694,11 +1749,16 @@ impl PtyManager {
         let session = Arc::new(PtySession {
             id: session_id.to_string(),
             shell_pid,
+            wsl_distro: active_wsl_distro.clone(),
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
             history: Mutex::new(VecDeque::with_capacity(16384)),
-            claude_tracker: Mutex::new(ClaudeTracker::new(dedicated_box, remote_home)),
+            claude_tracker: Mutex::new(ClaudeTracker::new(
+                dedicated_box,
+                remote_home,
+                active_wsl_distro,
+            )),
             input_line_buf: Mutex::new(Vec::with_capacity(64)),
             pending_remote_cd: Mutex::new(pending_cd),
             in_instabox_fast: AtomicBool::new(is_ded_ibx),
@@ -1939,12 +1999,516 @@ fn query_hkcu_reg_string(subkey_str: &str, value_str: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn has_installed_wsl_distro() -> bool {
-    query_hkcu_reg_string(
-        r"Software\Microsoft\Windows\CurrentVersion\Lxss",
-        "DefaultDistribution",
-    )
-    .is_some()
+fn query_hkcu_reg_dword(subkey_str: &str, value_str: &str) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    const HKEY_CURRENT_USER: isize = (0x8000_0001u32 as i32) as isize;
+    const KEY_READ: u32 = 0x20019;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *const u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    let subkey: Vec<u16> = std::ffi::OsStr::new(subkey_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = std::ffi::OsStr::new(value_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut reg_type: u32 = 0;
+        let mut val: u32 = 0;
+        let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+        let status = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            (&mut val as *mut u32) as *mut u8,
+            &mut data_len,
+        );
+        let _ = RegCloseKey(hkey);
+        if status == 0 && reg_type == REG_DWORD && data_len == 4 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn is_internal_wsl_distro(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low == "docker-desktop"
+        || low == "docker-desktop-data"
+        || low.starts_with("docker-desktop-")
+        || low == "rancher-desktop-data"
+        || low == "podman-machine-default-root"
+}
+
+fn sort_and_dedup_wsl_distros(list: &mut Vec<WslDistroInfo>) {
+    list.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|d| seen.insert(d.name.to_ascii_lowercase()));
+}
+
+pub fn decode_wsl_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let looks_utf16le = bytes.starts_with(&[0xFF, 0xFE])
+        || (bytes.len() >= 4
+            && bytes
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .take(16)
+                .filter(|&&b| b == 0)
+                .count()
+                >= 2);
+    let raw = if looks_utf16le {
+        let start = if bytes.starts_with(&[0xFF, 0xFE]) { 2 } else { 0 };
+        let units: Vec<u16> = bytes[start..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    raw.replace(['\u{feff}', '\0'], "")
+}
+
+pub fn parse_wsl_list_verbose(raw: &str) -> Vec<WslDistroInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (is_default, rest) = match trimmed.strip_prefix('*') {
+            Some(r) => (true, r.trim_start()),
+            None => (false, trimmed),
+        };
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        let Ok(version) = tokens[tokens.len() - 1].parse::<u32>() else {
+            continue;
+        };
+        if version != 1 && version != 2 {
+            continue;
+        }
+        let name = tokens[..tokens.len() - 2].join(" ");
+        if is_internal_wsl_distro(&name) {
+            continue;
+        }
+        out.push(WslDistroInfo {
+            name,
+            is_default,
+            version,
+        });
+    }
+    sort_and_dedup_wsl_distros(&mut out);
+    out
+}
+
+#[cfg(any(unix, test))]
+fn parse_reg_dword_token(raw: &str) -> Option<u32> {
+    let t = raw.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+#[cfg(any(unix, test))]
+pub fn parse_lxss_reg_query(raw: &str) -> Vec<WslDistroInfo> {
+    #[derive(Default)]
+    struct RawSubkey {
+        guid: String,
+        name: Option<String>,
+        version: Option<u32>,
+        state: Option<u32>,
+    }
+
+    let mut default_guid: Option<String> = None;
+    let mut subkeys: Vec<RawSubkey> = Vec::new();
+    let mut current_subkey_idx: Option<usize> = None;
+    let mut in_root_lxss = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with(r"hkey_current_user\software\microsoft\windows\currentversion\lxss") {
+            let suffix = &trimmed
+                [r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss".len()..];
+            let sub = suffix.trim_matches('\\');
+            if sub.is_empty() {
+                in_root_lxss = true;
+                current_subkey_idx = None;
+            } else if !sub.contains('\\') {
+                in_root_lxss = false;
+                subkeys.push(RawSubkey {
+                    guid: sub.to_string(),
+                    ..Default::default()
+                });
+                current_subkey_idx = Some(subkeys.len() - 1);
+            } else {
+                in_root_lxss = false;
+                current_subkey_idx = None;
+            }
+            continue;
+        }
+
+        if in_root_lxss {
+            if let Some(idx) = trimmed.find("REG_SZ") {
+                let key_name = trimmed[..idx].trim();
+                let val = trimmed[idx + "REG_SZ".len()..].trim();
+                if key_name.eq_ignore_ascii_case("DefaultDistribution") && !val.is_empty() {
+                    default_guid = Some(val.to_string());
+                }
+            }
+        } else if let Some(sk_idx) = current_subkey_idx {
+            if let Some(idx) = trimmed.find("REG_SZ") {
+                let key_name = trimmed[..idx].trim();
+                let val = trimmed[idx + "REG_SZ".len()..].trim();
+                if key_name.eq_ignore_ascii_case("DistributionName") && !val.is_empty() {
+                    subkeys[sk_idx].name = Some(val.to_string());
+                }
+            } else if let Some(idx) = trimmed.find("REG_DWORD") {
+                let key_name = trimmed[..idx].trim();
+                let val = trimmed[idx + "REG_DWORD".len()..].trim();
+                if key_name.eq_ignore_ascii_case("Version") {
+                    subkeys[sk_idx].version = parse_reg_dword_token(val);
+                } else if key_name.eq_ignore_ascii_case("State") {
+                    subkeys[sk_idx].state = parse_reg_dword_token(val);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for sk in subkeys {
+        if let Some(st) = sk.state {
+            if st != 1 {
+                continue;
+            }
+        }
+        let Some(name) = sk.name else {
+            continue;
+        };
+        if is_internal_wsl_distro(&name) {
+            continue;
+        }
+        let is_default = default_guid
+            .as_deref()
+            .map(|dg| dg.eq_ignore_ascii_case(&sk.guid))
+            .unwrap_or(false);
+        out.push(WslDistroInfo {
+            name,
+            is_default,
+            version: sk.version.unwrap_or(2),
+        });
+    }
+    sort_and_dedup_wsl_distros(&mut out);
+    out
+}
+
+#[cfg(windows)]
+fn enumerate_windows_lxss_distros() -> Vec<WslDistroInfo> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    const HKEY_CURRENT_USER: isize = (0x8000_0001u32 as i32) as isize;
+    const KEY_READ: u32 = 0x20019;
+    const LXSS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            hkey: isize,
+            dw_index: u32,
+            lp_name: *mut u16,
+            lpcch_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_class: *mut u16,
+            lpcch_class: *mut u32,
+            lpft_last_write_time: *mut u64,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    let default_guid = query_hkcu_reg_string(LXSS_KEY, "DefaultDistribution");
+    let wsub: Vec<u16> = std::ffi::OsStr::new(LXSS_KEY)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut subkey_guids = Vec::new();
+    unsafe {
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+            let mut idx: u32 = 0;
+            loop {
+                let mut name_buf = [0u16; 128];
+                let mut name_len = name_buf.len() as u32;
+                let mut ft: u64 = 0;
+                let status = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut ft,
+                );
+                if status != 0 {
+                    break;
+                }
+                let guid = std::ffi::OsString::from_wide(&name_buf[..name_len as usize])
+                    .to_string_lossy()
+                    .to_string();
+                if !guid.is_empty() {
+                    subkey_guids.push(guid);
+                }
+                idx += 1;
+                if idx > 256 {
+                    break;
+                }
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    let mut out = Vec::new();
+    for guid in subkey_guids {
+        let child_key = format!(r"{}\{}", LXSS_KEY, guid);
+        if let Some(state) = query_hkcu_reg_dword(&child_key, "State") {
+            if state != 1 {
+                continue;
+            }
+        }
+        let Some(name) = query_hkcu_reg_string(&child_key, "DistributionName") else {
+            continue;
+        };
+        if is_internal_wsl_distro(&name) {
+            continue;
+        }
+        let version = query_hkcu_reg_dword(&child_key, "Version").unwrap_or(2);
+        let is_default = default_guid
+            .as_deref()
+            .map(|dg| dg.eq_ignore_ascii_case(&guid))
+            .unwrap_or(false);
+        out.push(WslDistroInfo {
+            name,
+            is_default,
+            version,
+        });
+    }
+    sort_and_dedup_wsl_distros(&mut out);
+
+    if out.is_empty() {
+        let wsl_exe = Path::new(r"C:\Windows\System32\wsl.exe");
+        if wsl_exe.is_file() {
+            use std::os::windows::process::CommandExt;
+            use std::process::{Command, Stdio};
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            if let Ok(res) = Command::new(wsl_exe)
+                .args(["-l", "-v"])
+                .env("WSL_UTF8", "1")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if res.status.success() {
+                    let decoded = decode_wsl_output(&res.stdout);
+                    out = parse_wsl_list_verbose(&decoded);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn enumerate_wsl_bridge_distros() -> Vec<WslDistroInfo> {
+    use std::process::{Command, Stdio};
+
+    for reg_cand in [
+        "/mnt/c/Windows/System32/reg.exe",
+        "/mnt/c/WINDOWS/system32/reg.exe",
+    ] {
+        let p = Path::new(reg_cand);
+        if p.is_file() {
+            let mut cmd = Command::new(p);
+            cmd.args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss",
+                "/s",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+            if Path::new("/mnt/c").is_dir() {
+                cmd.current_dir("/mnt/c");
+            }
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let parsed = parse_lxss_reg_query(&text);
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    for wsl_cand in [
+        "/mnt/c/Windows/System32/wsl.exe",
+        "/mnt/c/WINDOWS/system32/wsl.exe",
+    ] {
+        let p = Path::new(wsl_cand);
+        if p.is_file() {
+            let mut cmd = Command::new(p);
+            cmd.args(["-l", "-v"])
+                .env("WSL_UTF8", "1")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            if Path::new("/mnt/c").is_dir() {
+                cmd.current_dir("/mnt/c");
+            }
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    let decoded = decode_wsl_output(&out.stdout);
+                    let parsed = parse_wsl_list_verbose(&decoded);
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    Vec::new()
+}
+
+pub fn discover_wsl_distros(force_refresh: bool) -> Vec<WslDistroInfo> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<WslDistroInfo>)>>> = OnceLock::new();
+    let cache_mutex = CACHE.get_or_init(|| Mutex::new(None));
+
+    if !force_refresh {
+        if let Ok(guard) = cache_mutex.lock() {
+            if let Some((ts, ref cached)) = *guard {
+                if ts.elapsed() < WSL_DISTRO_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    let fresh = enumerate_windows_lxss_distros();
+    #[cfg(unix)]
+    let fresh = enumerate_wsl_bridge_distros();
+
+    if let Ok(mut guard) = cache_mutex.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+pub fn current_host_wsl_distro() -> Option<String> {
+    std::env::var("WSL_DISTRO_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn resolve_effective_wsl_distro(
+    requested: Option<&str>,
+    configured: &str,
+    distros: &[WslDistroInfo],
+) -> Option<String> {
+    for cand_opt in [requested, Some(configured)] {
+        if let Some(cand) = cand_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(found) = distros.iter().find(|d| d.name.eq_ignore_ascii_case(cand)) {
+                return Some(found.name.clone());
+            }
+        }
+    }
+    distros
+        .iter()
+        .find(|d| d.is_default)
+        .or_else(|| distros.first())
+        .map(|d| d.name.clone())
+}
+
+#[cfg(any(windows, test))]
+pub fn resolve_target_wsl_distro(
+    requested: Option<&str>,
+    unc_distro: Option<&str>,
+    distros: &[WslDistroInfo],
+) -> Option<String> {
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = distros.iter().find(|d| d.name.eq_ignore_ascii_case(req)) {
+            return Some(found.name.clone());
+        }
+    }
+    if let Some(unc) = unc_distro.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = distros.iter().find(|d| d.name.eq_ignore_ascii_case(unc)) {
+            return Some(found.name.clone());
+        }
+    }
+    distros
+        .iter()
+        .find(|d| d.is_default)
+        .or_else(|| distros.first())
+        .map(|d| d.name.clone())
 }
 
 #[cfg(windows)]
@@ -2000,9 +2564,56 @@ fn parse_wsl_unc_path(path: &Path) -> Option<(String, String)> {
     }
 }
 
-fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> CommandBuilder {
+fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Option<String>) {
     #[cfg(unix)]
     {
+        let host_distro = current_host_wsl_distro();
+        if let Some(req) = task_env
+            .wsl_distro
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let differs_from_host = host_distro
+                .as_deref()
+                .map(|hd| !hd.eq_ignore_ascii_case(req))
+                .unwrap_or(true);
+            if differs_from_host {
+                for wsl_cand in [
+                    "/mnt/c/Windows/System32/wsl.exe",
+                    "/mnt/c/WINDOWS/system32/wsl.exe",
+                ] {
+                    let wsl_p = Path::new(wsl_cand);
+                    if wsl_p.is_file() {
+                        let distros = discover_wsl_distros(false);
+                        if let Some(found) =
+                            distros.iter().find(|d| d.name.eq_ignore_ascii_case(req))
+                        {
+                            let mut cmd = CommandBuilder::new(wsl_p);
+                            if Path::new("/mnt/c").is_dir() {
+                                cmd.cwd("/mnt/c");
+                            }
+                            cmd.arg("-d");
+                            cmd.arg(&found.name);
+                            let cwd_str = cwd.to_string_lossy();
+                            if cwd_str.starts_with("/mnt/") {
+                                cmd.arg("--cd");
+                                cmd.arg(cwd_str.as_ref());
+                            } else {
+                                cmd.arg("--cd");
+                                cmd.arg("~");
+                            }
+                            cmd.env("TERM", "xterm-256color");
+                            cmd.env("COLORTERM", "truecolor");
+                            apply_task_env(&mut cmd, task_env);
+                            return (cmd, Some(found.name.clone()));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
         let shell_bin = if Path::new(&shell).exists() {
             shell
@@ -2015,7 +2626,7 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> CommandBuilder {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         apply_task_env(&mut cmd, task_env);
-        cmd
+        (cmd, host_distro)
     }
 
     #[cfg(windows)]
@@ -2025,16 +2636,38 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> CommandBuilder {
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
 
         let wsl_exe = Path::new(r"C:\Windows\System32\wsl.exe");
-        if wsl_exe.exists() && has_installed_wsl_distro() {
+        let distros = discover_wsl_distros(false);
+        if wsl_exe.exists() && (!distros.is_empty() || default_wsl_distro_name().is_some()) {
             let mut cmd = CommandBuilder::new(wsl_exe);
             // Always give ConPTY CreateProcessW a local Win32 drive directory (never UNC)
             cmd.cwd(&safe_win_cwd);
 
-            if let Some((distro, linux_path)) = parse_wsl_unc_path(cwd) {
+            let unc_parsed = parse_wsl_unc_path(cwd);
+            let chosen_distro = resolve_target_wsl_distro(
+                task_env.wsl_distro.as_deref(),
+                unc_parsed.as_ref().map(|(d, _)| d.as_str()),
+                &distros,
+            )
+            .or_else(default_wsl_distro_name);
+
+            if let Some(ref d_name) = chosen_distro {
                 cmd.arg("-d");
-                cmd.arg(&distro);
-                cmd.arg("--cd");
-                cmd.arg(&linux_path);
+                cmd.arg(d_name);
+            }
+
+            if let Some((unc_distro, linux_path)) = unc_parsed {
+                let same_distro = chosen_distro
+                    .as_deref()
+                    .map(|d| d.eq_ignore_ascii_case(&unc_distro))
+                    .unwrap_or(true);
+                if same_distro || linux_path.starts_with("/mnt/") {
+                    cmd.arg("--cd");
+                    cmd.arg(&linux_path);
+                } else {
+                    // CWD belongs to another WSL distro's private rootfs: start cleanly at `~`
+                    cmd.arg("--cd");
+                    cmd.arg("~");
+                }
             } else {
                 let cwd_str = cwd.to_string_lossy();
                 let cleaned = cwd_str.strip_prefix(r"\\?\").unwrap_or(&cwd_str).trim();
@@ -2060,7 +2693,7 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> CommandBuilder {
             cmd.env("TERM", "xterm-256color");
             cmd.env("COLORTERM", "truecolor");
             apply_task_env(&mut cmd, task_env);
-            return cmd;
+            return (cmd, chosen_distro);
         }
         let pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
         let shell = if pwsh.exists() {
@@ -2081,7 +2714,7 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> CommandBuilder {
             cmd.cwd(&safe_win_cwd);
         }
         apply_task_env(&mut cmd, task_env);
-        cmd
+        (cmd, None)
     }
 }
 
@@ -2147,6 +2780,7 @@ pub async fn handle_pty_ws(
         "cwd": initial_cwd,
         "instabox": init_ibx,
         "remotePath": init_rpath,
+        "wslDistro": session.wsl_distro(),
     })
     .to_string();
 
@@ -2422,7 +3056,7 @@ mod tests {
     #[test]
     fn tracks_remote_instabox_osc_cwd_and_exit_back_to_local() {
         let now = Instant::now();
-        let mut tr = ClaudeTracker::new(None, "/data/home".to_string());
+        let mut tr = ClaudeTracker::new(None, "/data/home".to_string(), None);
         tr.local_hostname = "daniel-laptop".to_string();
 
         // 1. Local WSL prompt records local_host_ident ("daniel@daniel-laptop")
@@ -2456,7 +3090,7 @@ mod tests {
     #[test]
     fn detects_preexec_osc_title_for_custom_hostname_box() {
         let now = Instant::now();
-        let mut tr = ClaudeTracker::new(None, "/data/home".to_string());
+        let mut tr = ClaudeTracker::new(None, "/data/home".to_string(), None);
         tr.local_hostname = "my-pc".to_string();
 
         // Local Oh-My-Zsh `preexec` emits `\e]2;instabox ssh workbox\a`
@@ -2471,7 +3105,7 @@ mod tests {
     #[test]
     fn detects_windows_conpty_clobbered_agnoster_prompt_and_short_osc_cd() {
         let now = Instant::now();
-        let mut tr = ClaudeTracker::new(None, "/data/home".to_string());
+        let mut tr = ClaudeTracker::new(None, "/data/home".to_string(), None);
         tr.local_hostname = "DESKTOP-WIN11".to_string();
 
         // Simulate exact Windows ConPTY output when Oh-My-Zsh `agnoster` runs inside `instabox ssh debian`:
@@ -2496,5 +3130,79 @@ mod tests {
         // User exits SSH back to PowerShell `PS C:\Users\daniel\code>`
         tr.ingest_output(b"\r\nConnection to ssh.instabox.sh closed.\r\n", now);
         assert_eq!(tr.active_instabox, None);
+    }
+
+    #[test]
+    fn parses_lxss_registry_and_wsl_verbose_distros() {
+        let reg_sample = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss
+    DefaultDistribution    REG_SZ    {b2222222-2222-2222-2222-222222222222}
+
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{a1111111-1111-1111-1111-111111111111}
+    State    REG_DWORD    0x1
+    DistributionName    REG_SZ    Ubuntu-22.04
+    Version    REG_DWORD    0x2
+
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{b2222222-2222-2222-2222-222222222222}
+    State    REG_DWORD    0x1
+    DistributionName    REG_SZ    Ubuntu-24.04
+    Version    REG_DWORD    0x2
+
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-3333-3333-333333333333}
+    State    REG_DWORD    0x1
+    DistributionName    REG_SZ    docker-desktop-data
+    Version    REG_DWORD    0x2
+"#;
+        let distros = parse_lxss_reg_query(reg_sample);
+        assert_eq!(
+            distros,
+            vec![
+                WslDistroInfo {
+                    name: "Ubuntu-24.04".to_string(),
+                    is_default: true,
+                    version: 2,
+                },
+                WslDistroInfo {
+                    name: "Ubuntu-22.04".to_string(),
+                    is_default: false,
+                    version: 2,
+                },
+            ]
+        );
+
+        // User chooses Ubuntu-22.04 even though Ubuntu-24.04 is Windows default
+        assert_eq!(
+            resolve_effective_wsl_distro(None, "ubuntu-22.04", &distros).as_deref(),
+            Some("Ubuntu-22.04")
+        );
+        assert_eq!(
+            resolve_effective_wsl_distro(None, "", &distros).as_deref(),
+            Some("Ubuntu-24.04")
+        );
+        // Uninstalled configured distro falls back cleanly to installed default
+        assert_eq!(
+            resolve_effective_wsl_distro(None, "Debian-Old", &distros).as_deref(),
+            Some("Ubuntu-24.04")
+        );
+
+        assert_eq!(
+            resolve_target_wsl_distro(Some("Ubuntu-22.04"), Some("Ubuntu-24.04"), &distros)
+                .as_deref(),
+            Some("Ubuntu-22.04")
+        );
+        assert_eq!(
+            resolve_target_wsl_distro(None, Some("Ubuntu-22.04"), &distros).as_deref(),
+            Some("Ubuntu-22.04")
+        );
+
+        // Also test UTF-16LE `wsl.exe -l -v` output (localized Spanish header)
+        let wsl_text = "  NOMBRE                   ESTADO          VERSIÓN\r\n* Ubuntu-24.04             Running         2\r\n  Ubuntu-22.04             Stopped         2\r\n  docker-desktop           Stopped         2\r\n";
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for u in wsl_text.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let decoded = decode_wsl_output(&utf16_bytes);
+        let parsed_verbose = parse_wsl_list_verbose(&decoded);
+        assert_eq!(parsed_verbose, distros);
     }
 }

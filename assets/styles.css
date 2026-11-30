@@ -340,6 +340,31 @@ html.is-native-win .mdv-topbar {
   flex-shrink: 0;
 }
 
+.mdv-combobox-wsl-icon {
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(249, 115, 22, 0.14);
+  border: 1px solid rgba(249, 115, 22, 0.36);
+  color: #fb923c;
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.61rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+[data-theme="light"] .mdv-combobox-wsl-icon {
+  color: #ea580c;
+}
+
+.mdv-settings-row[hidden] {
+  display: none !important;
+}
+
 .mdv-combobox.is-area .mdv-combobox-trigger {
   min-width: 150px;
   max-width: 224px;
@@ -3869,11 +3894,16 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
    Hybrid Local + Instabox Home Switcher, Remote Terminal Menu & Cloud Badges
    ============================================================================ */
 .mdv-home-wrap,
+.mdv-term-wsl-wrap,
 .mdv-term-ibx-wrap {
   position: relative;
   display: inline-flex;
   align-items: center;
   min-width: 0;
+}
+
+.mdv-term-wsl-wrap[hidden] {
+  display: none !important;
 }
 
 .mdv-home-trigger {
@@ -3923,9 +3953,28 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   transition: transform 0.15s ease;
 }
 
-.mdv-home-wrap.is-open .mdv-home-caret {
+.mdv-home-wrap.is-open .mdv-home-caret,
+.mdv-term-wsl-wrap.is-open .mdv-home-caret {
   transform: rotate(180deg);
   color: var(--accent);
+}
+
+.mdv-term-wsl-btn {
+  gap: 5px;
+  padding: 0 8px;
+  max-width: 170px;
+}
+
+.mdv-term-wsl-btn #mdv-term-wsl-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mdv-term-wsl-wrap.is-open .mdv-term-wsl-btn {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .mdv-term-ibx-btn {
@@ -3939,6 +3988,7 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
 }
 
 .mdv-home-popover,
+.mdv-wsl-popover,
 .mdv-ibx-popover {
   position: absolute;
   top: calc(100% + 7px);
@@ -3958,18 +4008,43 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   animation: mdvComboIn 0.12s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.mdv-wsl-popover {
+  width: 288px;
+}
+
 .mdv-ibx-popover {
   width: 268px;
 }
 
 [data-theme="light"] .mdv-home-popover,
+[data-theme="light"] .mdv-wsl-popover,
 [data-theme="light"] .mdv-ibx-popover {
   box-shadow: 0 16px 34px rgba(15, 23, 42, 0.16), 0 3px 9px rgba(15, 23, 42, 0.08);
 }
 
 .mdv-home-popover[hidden],
+.mdv-wsl-popover[hidden],
 .mdv-ibx-popover[hidden] {
   display: none !important;
+}
+
+.mdv-wsl-pop-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mdv-wsl-pop-row .mdv-wsl-main-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mdv-wsl-split-btn {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 0.72rem;
+  font-weight: 650;
 }
 
 .mdv-pop-head {
@@ -4209,6 +4284,38 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
 
 .mdv-home-manual-input:focus {
   border-color: var(--accent);
+}
+
+.mdv-term-wsl-badge {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(249, 115, 22, 0.13);
+  border: 1px solid rgba(249, 115, 22, 0.34);
+  color: #fb923c;
+  font-family: inherit;
+  font-size: 0.67rem;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.mdv-term-wsl-badge:hover {
+  background: rgba(249, 115, 22, 0.22);
+  border-color: rgba(249, 115, 22, 0.52);
+}
+
+[data-theme="light"] .mdv-term-wsl-badge {
+  color: #ea580c;
+  background: rgba(234, 88, 12, 0.1);
+}
+
+.mdv-term-wsl-badge[hidden] {
+  display: none !important;
 }
 
 .mdv-term-ibx-badge {

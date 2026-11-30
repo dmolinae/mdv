@@ -145,6 +145,8 @@ pub(crate) struct UserConfig {
     #[serde(default = "default_term_font")]
     pub term_font: String,
     #[serde(default)]
+    pub wsl_distro: String,
+    #[serde(default)]
     pub clickup: clickup::ClickUpConfig,
     #[serde(default)]
     pub recent_homes: Vec<RecentHomeEntry>,
@@ -175,6 +177,7 @@ impl Default for UserConfig {
             zoom: 100,
             font_pt: default_font_pt(),
             term_font: default_term_font(),
+            wsl_distro: String::new(),
             clickup: clickup::ClickUpConfig::default(),
             recent_homes: Vec::new(),
         }
@@ -534,6 +537,11 @@ struct InstaboxBoxesQuery {
     refresh: Option<u8>,
 }
 
+#[derive(Deserialize, Default)]
+struct WslDistrosQuery {
+    refresh: Option<u8>,
+}
+
 #[derive(Deserialize)]
 struct InstaboxShortcutsQuery {
     #[serde(rename = "box")]
@@ -551,6 +559,7 @@ struct PtyQuery {
     cwd: Option<String>,
     instabox: Option<String>,
     remote_cwd: Option<String>,
+    wsl_distro: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
     paused: Option<u8>,
@@ -711,6 +720,31 @@ fn build_html_shell(
         }
     };
 
+    let wsl_distros = pty::discover_wsl_distros(false);
+    let effective_wsl_distro =
+        pty::resolve_effective_wsl_distro(None, &user_cfg.wsl_distro, &wsl_distros);
+    let wsl_available = !wsl_distros.is_empty();
+    let wsl_wrap_hidden = if wsl_available { "" } else { " hidden" };
+    let wsl_btn_label = effective_wsl_distro
+        .clone()
+        .unwrap_or_else(|| "WSL".to_string());
+    let wsl_options_html: String = wsl_distros
+        .iter()
+        .map(|d| {
+            let sel = effective_wsl_distro
+                .as_deref()
+                .map(|eff| eff.eq_ignore_ascii_case(&d.name))
+                .unwrap_or(false);
+            let sel_attr = if sel { " selected" } else { "" };
+            format!(
+                r#"<option value="{val}"{sel}>{txt}</option>"#,
+                val = workspace::escape_html_attr(&d.name),
+                sel = sel_attr,
+                txt = workspace::escape_html_attr(&d.name),
+            )
+        })
+        .collect();
+
     let cu = &user_cfg.clickup;
     let init_json = serde_json::json!({
         "appVersion": env!("CARGO_PKG_VERSION"),
@@ -733,6 +767,13 @@ fn build_html_shell(
         "defaultTermFont": user_cfg.term_font,
         "maximized": user_cfg.maximized,
         "savedWorkspaceState": load_workspace_state(&state.local_launch_dir),
+        "wsl": {
+            "available": wsl_available,
+            "distros": wsl_distros,
+            "selectedDistro": user_cfg.wsl_distro,
+            "effectiveDistro": effective_wsl_distro,
+            "currentHostDistro": pty::current_host_wsl_distro(),
+        },
         "clickup": {
             "connected": cu.effective_token().is_some(),
             "hasSavedToken": cu.api_token.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
@@ -779,7 +820,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.24.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.25.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -822,6 +863,14 @@ fn build_html_shell(
         <button type="button" id="mdv-term-horizontal" class="mdv-tool-btn mdv-term-btn" title="Dividir Terminal abajo (Ctrl+Alt+D o Alt+Shift+D)">
           <span>+—</span>
         </button>
+        <div id="mdv-term-wsl-wrap" class="mdv-term-wsl-wrap"{wsl_wrap_hidden}>
+          <button type="button" id="mdv-term-wsl-btn" class="mdv-tool-btn mdv-term-btn mdv-term-wsl-btn" aria-haspopup="true" aria-expanded="false" title="Seleccionar instancia de WSL para la terminal">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2"/><path d="m4.75 6.25 2.25 1.75-2.25 1.75M8.5 9.75h2.75"/></svg>
+            <span id="mdv-term-wsl-label">{wsl_btn_label}</span>
+            <span class="mdv-home-caret">▾</span>
+          </button>
+          <div id="mdv-term-wsl-popover" class="mdv-wsl-popover" hidden></div>
+        </div>
         <div id="mdv-term-ibx-wrap" class="mdv-term-ibx-wrap">
           <button type="button" id="mdv-term-instabox-btn" class="mdv-tool-btn mdv-term-btn mdv-term-ibx-btn" aria-haspopup="true" aria-expanded="false" title="Abrir terminal remota en Instabox">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 12.5h7.9a2.9 2.9 0 0 0 .4-5.77A4.2 4.2 0 0 0 4.3 5.6a3.3 3.3 0 0 0-.1 6.9Z"/></svg>
@@ -840,6 +889,11 @@ fn build_html_shell(
         </button>
 
         <div id="mdv-settings-popover" class="mdv-settings-popover" hidden>
+          <div id="mdv-wsl-settings-row" class="mdv-settings-row"{wsl_wrap_hidden}>
+            <span class="mdv-settings-label">WSL</span>
+            <select id="mdv-wsl-select" class="mdv-theme-select" aria-label="Instancia de WSL" title="Instancia de WSL predeterminada para terminales">{wsl_options_html}</select>
+          </div>
+
           <div class="mdv-settings-row">
             <span class="mdv-settings-label">Tamaño</span>
             <select id="mdv-font-pt-select" class="mdv-theme-select" aria-label="Tamaño de letra (pt)" title="Tamaño de letra en pt (- / + / 0)">
@@ -1126,7 +1180,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.24.0"></script>
+  <script src="/assets/app.js?v=2.25.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -1137,6 +1191,9 @@ fn build_html_shell(
         active_btn_cls = active_btn_cls,
         total_files = root_listing.total_entries(),
         remote_badge_hidden = remote_badge_hidden,
+        wsl_wrap_hidden = wsl_wrap_hidden,
+        wsl_btn_label = workspace::escape_html_attr(&wsl_btn_label),
+        wsl_options_html = wsl_options_html,
         ws_name = workspace::escape_html_attr(&workspace_name),
         ws_full = workspace::escape_html_attr(&ws_full_str),
         rel_display = workspace::escape_html_attr(&rel_display),
@@ -1885,6 +1942,23 @@ async fn api_set_workspace_home_handler(
     }
 }
 
+async fn api_wsl_distros_handler(Query(q): Query<WslDistrosQuery>) -> impl IntoResponse {
+    let force = q.refresh == Some(1);
+    let distros = tokio::task::spawn_blocking(move || pty::discover_wsl_distros(force))
+        .await
+        .unwrap_or_default();
+    let cfg = load_user_config();
+    let effective = pty::resolve_effective_wsl_distro(None, &cfg.wsl_distro, &distros);
+    Json(serde_json::json!({
+        "ok": true,
+        "available": !distros.is_empty(),
+        "distros": distros,
+        "selectedDistro": cfg.wsl_distro,
+        "effectiveDistro": effective,
+        "currentHostDistro": pty::current_host_wsl_distro(),
+    }))
+}
+
 async fn api_instabox_boxes_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<InstaboxBoxesQuery>,
@@ -2446,6 +2520,17 @@ async fn pty_ws_handler(
     let cols = q.cols.unwrap_or(90);
     let rows = q.rows.unwrap_or(26);
     let initial_paused = q.paused == Some(1);
+    let requested_wsl = q
+        .wsl_distro
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let cfg = load_user_config();
+            let s = cfg.wsl_distro.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        });
     let task_env = pty::TaskPtyEnv {
         id: q.task_id,
         code: q.task_code,
@@ -2453,6 +2538,7 @@ async fn pty_ws_handler(
         url: q.task_url,
         instabox: explicit_ibx,
         remote_cwd: explicit_remote_cwd,
+        wsl_distro: requested_wsl,
     };
     let pty_mgr = Arc::clone(&state.pty_mgr);
     let instabox_mgr = Arc::clone(&state.instabox_mgr);
@@ -3293,6 +3379,7 @@ fn main() {
             .route("/api/daemon-stop", post(api_daemon_stop_handler))
             .route("/api/workspace-home", post(api_set_workspace_home_handler))
             .route("/api/homes", get(api_homes_handler))
+            .route("/api/wsl/distros", get(api_wsl_distros_handler))
             .route("/api/instabox/boxes", get(api_instabox_boxes_handler))
             .route("/api/instabox/shortcuts", get(api_instabox_shortcuts_handler))
             .route(

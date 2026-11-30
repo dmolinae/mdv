@@ -106,6 +106,8 @@
   const reloadPillEl = document.getElementById('mdv-reload-pill');
   const termFontSelect = document.getElementById('mdv-term-font-select');
   const themeSelect = document.getElementById('mdv-theme-select');
+  const wslSettingsRowEl = document.getElementById('mdv-wsl-settings-row');
+  const wslSelect = document.getElementById('mdv-wsl-select');
   const btnFiles = document.getElementById('mdv-toggle-files');
   const btnMdRefresh = document.getElementById('mdv-md-refresh');
   const btnTreeRefresh = document.getElementById('mdv-tree-refresh');
@@ -131,6 +133,10 @@
   const btnHome = document.getElementById('mdv-home-btn');
   const homeCloudIconEl = document.getElementById('mdv-home-cloud-icon');
   const homePopoverEl = document.getElementById('mdv-home-popover');
+  const termWslWrapEl = document.getElementById('mdv-term-wsl-wrap');
+  const btnTermWsl = document.getElementById('mdv-term-wsl-btn');
+  const termWslLabelEl = document.getElementById('mdv-term-wsl-label');
+  const termWslPopoverEl = document.getElementById('mdv-term-wsl-popover');
   const termIbxWrapEl = document.getElementById('mdv-term-ibx-wrap');
   const btnTermInstabox = document.getElementById('mdv-term-instabox-btn');
   const termIbxPopoverEl = document.getElementById('mdv-term-ibx-popover');
@@ -172,7 +178,7 @@
     const isInteractiveTopbarTarget = (target) =>
       Boolean(
         target?.closest?.(
-          'button, select, input, a, .mdv-combobox, .mdv-combobox-popover, .mdv-settings-wrap, .mdv-settings-popover, .mdv-home-wrap, .mdv-home-popover, .mdv-term-ibx-wrap, .mdv-ibx-popover, .mdv-btn-pill-group, .mdv-win-controls'
+          'button, select, input, a, .mdv-combobox, .mdv-combobox-popover, .mdv-settings-wrap, .mdv-settings-popover, .mdv-home-wrap, .mdv-home-popover, .mdv-term-wsl-wrap, .mdv-wsl-popover, .mdv-term-ibx-wrap, .mdv-ibx-popover, .mdv-btn-pill-group, .mdv-win-controls'
         )
       );
 
@@ -479,6 +485,7 @@
         id: node.id,
         cwd: node.cwd || '',
         explicitCwd: Boolean(node.explicitCwd),
+        wslDistro: node.dedicatedInstabox ? '' : node.wslDistro || '',
         instabox: node.dedicatedInstabox ? node.instabox || null : null,
         remoteCwd: node.dedicatedInstabox ? node.remoteCwd || '' : '',
         taskMeta: node.taskMeta || null,
@@ -502,6 +509,7 @@
           id: p.id,
           cwd: p.cwd || '',
           explicitCwd: Boolean(p.explicitCwd),
+          wslDistro: p.dedicatedInstabox ? '' : p.wslDistro || '',
           instabox: p.dedicatedInstabox ? p.instabox || null : null,
           remoteCwd: p.dedicatedInstabox ? p.remoteCwd || '' : '',
           taskMeta: p.taskMeta || null,
@@ -784,6 +792,9 @@
       }
       if (kind === 'fontsize') {
         return `<span class="mdv-combobox-size-icon">T</span>`;
+      }
+      if (kind === 'wsl') {
+        return `<span class="mdv-combobox-wsl-icon">&gt;_</span>`;
       }
       if (kind === 'area') {
         const col = CU_AREA_META[val]?.color || '#64748b';
@@ -1068,12 +1079,107 @@
   const cachedBoxShortcuts = new Map();
   let expandedShortcutBox = initCfg.homeBoxName || '';
 
+  const wslState = {
+    available: Boolean(
+      initCfg.wsl?.available && Array.isArray(initCfg.wsl?.distros) && initCfg.wsl.distros.length > 0
+    ),
+    distros: Array.isArray(initCfg.wsl?.distros) ? initCfg.wsl.distros : [],
+    selectedDistro: localStorage.getItem('mdv-wsl-distro') || initCfg.wsl?.selectedDistro || '',
+    effectiveDistro: initCfg.wsl?.effectiveDistro || '',
+    targetPaneId: null
+  };
+
+  function findInstalledWslDistro(name) {
+    const q = String(name || '').trim().toLowerCase();
+    if (!q) return null;
+    return wslState.distros.find((d) => String(d.name || '').toLowerCase() === q) || null;
+  }
+
+  function resolveCurrentWslDistro() {
+    const fromSel = findInstalledWslDistro(wslState.selectedDistro);
+    if (fromSel) return fromSel.name;
+    const fromEff = findInstalledWslDistro(wslState.effectiveDistro);
+    if (fromEff) return fromEff.name;
+    const def = wslState.distros.find((d) => d.isDefault) || wslState.distros[0] || null;
+    return def ? def.name : '';
+  }
+
+  function syncWslTopbarLabel() {
+    if (!termWslLabelEl) return;
+    const focused = focusedTermPaneId ? termPanes.get(focusedTermPaneId) : null;
+    const paneDistro =
+      focused && !focused.isHidden && !focused.dedicatedInstabox && focused.wslDistro
+        ? focused.wslDistro
+        : '';
+    const label = paneDistro || resolveCurrentWslDistro() || 'WSL';
+    termWslLabelEl.textContent = label;
+    if (btnTermWsl) {
+      btnTermWsl.title = `Instancia WSL activa: ${label} — clic para cambiar`;
+    }
+  }
+
+  function syncWslControlsUi() {
+    wslState.available = wslState.distros.length > 0;
+    const eff = resolveCurrentWslDistro();
+    wslState.effectiveDistro = eff;
+
+    if (termWslWrapEl) {
+      termWslWrapEl.hidden = !wslState.available;
+    }
+    if (wslSettingsRowEl) {
+      wslSettingsRowEl.hidden = !wslState.available;
+    }
+    if (wslSelect) {
+      const currentValues = Array.from(wslSelect.options).map((o) => o.value).join('\n');
+      const nextValues = wslState.distros.map((d) => d.name).join('\n');
+      if (currentValues !== nextValues) {
+        wslSelect.innerHTML = wslState.distros
+          .map((d) => `<option value="${escapeHtmlAttr(d.name)}">${escapeHtmlText(d.name)}</option>`)
+          .join('');
+      }
+      if (eff) {
+        wslSelect.value = eff;
+      }
+    }
+    wslCombobox?.syncFromSelect();
+    syncWslTopbarLabel();
+  }
+
+  async function fetchWslDistros(forceRefresh = false) {
+    if (!forceRefresh && wslState.distros.length > 0) {
+      return wslState;
+    }
+    try {
+      const qs = forceRefresh ? '?refresh=1' : '';
+      const res = await fetch(`/api/wsl/distros${qs}`, { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.distros)) {
+          wslState.distros = data.distros;
+          wslState.available = Boolean(data.available && data.distros.length > 0);
+          if (!wslState.selectedDistro && data.selectedDistro) {
+            wslState.selectedDistro = data.selectedDistro;
+          }
+          if (data.effectiveDistro) {
+            wslState.effectiveDistro = data.effectiveDistro;
+          }
+          syncWslControlsUi();
+        }
+      }
+    } catch {}
+    return wslState;
+  }
+
   function isSettingsMenuOpen() {
     return Boolean(settingsPopoverEl && !settingsPopoverEl.hidden);
   }
 
   function isHomeMenuOpen() {
     return Boolean(homePopoverEl && !homePopoverEl.hidden);
+  }
+
+  function isWslMenuOpen() {
+    return Boolean(termWslPopoverEl && !termWslPopoverEl.hidden);
   }
 
   function isIbxMenuOpen() {
@@ -1085,6 +1191,17 @@
     homePopoverEl.hidden = true;
     homeWrapEl?.classList.remove('is-open');
     btnHome?.setAttribute('aria-expanded', 'false');
+    if (restoreTerminalFocus && focusZone === 'terminal') {
+      activeTermPane()?.term?.focus?.();
+    }
+  }
+
+  function closeWslMenu({ restoreTerminalFocus = false } = {}) {
+    if (!termWslPopoverEl || termWslPopoverEl.hidden) return;
+    termWslPopoverEl.hidden = true;
+    termWslWrapEl?.classList.remove('is-open');
+    btnTermWsl?.setAttribute('aria-expanded', 'false');
+    wslState.targetPaneId = null;
     if (restoreTerminalFocus && focusZone === 'terminal') {
       activeTermPane()?.term?.focus?.();
     }
@@ -1104,7 +1221,8 @@
     if (!settingsPopoverEl || settingsPopoverEl.hidden) return;
     if (
       activeOpenCombobox &&
-      (activeOpenCombobox === fontPtCombobox ||
+      (activeOpenCombobox === wslCombobox ||
+        activeOpenCombobox === fontPtCombobox ||
         activeOpenCombobox === termFontCombobox ||
         activeOpenCombobox === themeCombobox)
     ) {
@@ -1125,6 +1243,7 @@
       return;
     }
     closeHomeMenu({ restoreTerminalFocus: false });
+    closeWslMenu({ restoreTerminalFocus: false });
     closeIbxMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) {
       activeOpenCombobox.close({ restoreTerminalFocus: false });
@@ -1132,6 +1251,108 @@
     settingsPopoverEl.hidden = false;
     settingsWrapEl?.classList.add('is-open');
     btnSettings?.setAttribute('aria-expanded', 'true');
+  }
+
+  async function renderWslTermPopover({ forceRefresh = false } = {}) {
+    if (!termWslPopoverEl) return;
+    if (forceRefresh || !wslState.distros.length) {
+      termWslPopoverEl.innerHTML = `<div class="mdv-pop-loading">Detectando instancias de WSL...</div>`;
+    }
+    await fetchWslDistros(forceRefresh);
+    if (!isWslMenuOpen()) return;
+
+    const targetPane =
+      (wslState.targetPaneId && termPanes.get(wslState.targetPaneId)) || activeTermPane();
+    const activeDistro =
+      (targetPane && !targetPane.dedicatedInstabox && targetPane.wslDistro) ||
+      resolveCurrentWslDistro();
+
+    if (!wslState.distros.length) {
+      termWslPopoverEl.innerHTML = `
+        <div class="mdv-pop-head">
+          <span>Instancias de WSL</span>
+          <button type="button" class="mdv-mini-btn" data-wsl-term-refresh title="Volver a detectar WSL">↻</button>
+        </div>
+        <div class="mdv-pop-empty">No se detectaron distribuciones WSL instaladas.</div>`;
+      return;
+    }
+
+    const rowsHtml = wslState.distros
+      .map((d) => {
+        const isCurrent =
+          Boolean(activeDistro) && d.name.toLowerCase() === activeDistro.toLowerCase();
+        const subParts = [`WSL ${d.version || 2}`];
+        if (d.isDefault) subParts.push('Default en Windows');
+        return `
+          <div class="mdv-wsl-pop-row${isCurrent ? ' is-current' : ''}">
+            <button type="button" class="mdv-pop-item mdv-wsl-main-btn${isCurrent ? ' is-current' : ''}" data-select-wsl-distro="${escapeHtmlAttr(d.name)}" title="Usar ${escapeHtmlAttr(d.name)} en la terminal activa y como predeterminada">
+              <span class="mdv-ibx-dot ${isCurrent ? 'is-running' : ''}"></span>
+              <span class="mdv-pop-item-main">
+                <strong>${escapeHtmlText(d.name)}</strong>
+                <small>${escapeHtmlText(subParts.join(' · '))}</small>
+              </span>
+              ${isCurrent ? '<span class="mdv-home-pill is-active">Actual</span>' : ''}
+            </button>
+            <button type="button" class="mdv-mini-btn mdv-wsl-split-btn" data-split-wsl-distro="${escapeHtmlAttr(d.name)}" title="Abrir nueva terminal dividida en ${escapeHtmlAttr(d.name)}">+|</button>
+          </div>`;
+      })
+      .join('');
+
+    termWslPopoverEl.innerHTML = `
+      <div class="mdv-pop-head">
+        <span>Instancia de WSL (Terminal)</span>
+        <button type="button" class="mdv-mini-btn" data-wsl-term-refresh title="Actualizar instancias instaladas">↻</button>
+      </div>
+      <div class="mdv-pop-list">${rowsHtml}</div>`;
+  }
+
+  function toggleWslMenu(targetPaneId = null) {
+    if (!termWslPopoverEl) return;
+    if (!termWslPopoverEl.hidden && (!targetPaneId || wslState.targetPaneId === targetPaneId)) {
+      closeWslMenu({ restoreTerminalFocus: true });
+      return;
+    }
+    closeSettingsMenu({ restoreTerminalFocus: false });
+    closeHomeMenu({ restoreTerminalFocus: false });
+    closeWslMenu({ restoreTerminalFocus: false });
+    closeIbxMenu({ restoreTerminalFocus: false });
+    if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
+    wslState.targetPaneId = targetPaneId || focusedTermPaneId || null;
+    termWslPopoverEl.hidden = false;
+    termWslWrapEl?.classList.add('is-open');
+    btnTermWsl?.setAttribute('aria-expanded', 'true');
+    renderWslTermPopover({ forceRefresh: false });
+  }
+
+  async function selectWslDistro(
+    distroName,
+    { targetPaneId = null, switchActivePane = true } = {}
+  ) {
+    const matched = findInstalledWslDistro(distroName);
+    const chosen = matched ? matched.name : String(distroName || '').trim();
+    if (!chosen) return;
+
+    const resolvedTargetId = targetPaneId || wslState.targetPaneId || focusedTermPaneId;
+    closeWslMenu({ restoreTerminalFocus: false });
+
+    wslState.selectedDistro = chosen;
+    wslState.effectiveDistro = chosen;
+    localStorage.setItem('mdv-wsl-distro', chosen);
+    savePrefs({ wsl_distro: chosen });
+
+    const pane = (resolvedTargetId && termPanes.get(resolvedTargetId)) || activeTermPane();
+    if (switchActivePane && pane) {
+      if (pane.dedicatedInstabox) {
+        splitTerminalPane(pane.id, 'vertical', '', { wslDistro: chosen });
+      } else if (String(pane.wslDistro || '').toLowerCase() !== chosen.toLowerCase()) {
+        await pane.switchWslDistro?.(chosen);
+      } else {
+        pane.term?.focus?.();
+      }
+    }
+    syncWslControlsUi();
+    scheduleSaveWorkspaceState();
+    showToast(`WSL: ${chosen}`);
   }
 
   async function fetchInstaboxBoxes(forceRefresh = false) {
@@ -1226,6 +1447,7 @@
     }
     closeSettingsMenu({ restoreTerminalFocus: false });
     closeHomeMenu({ restoreTerminalFocus: false });
+    closeWslMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
     termIbxPopoverEl.hidden = false;
     termIbxWrapEl?.classList.add('is-open');
@@ -1376,6 +1598,7 @@
       return;
     }
     closeSettingsMenu({ restoreTerminalFocus: false });
+    closeWslMenu({ restoreTerminalFocus: false });
     closeIbxMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
     homePopoverEl.hidden = false;
@@ -1404,6 +1627,13 @@
     }
     if (isHomeMenuOpen() && !homeWrapEl?.contains(e.target)) {
       closeHomeMenu({ restoreTerminalFocus: false });
+    }
+    if (
+      isWslMenuOpen() &&
+      !termWslWrapEl?.contains(e.target) &&
+      !e.target.closest('[data-pane-wsl-badge]')
+    ) {
+      closeWslMenu({ restoreTerminalFocus: false });
     }
     if (isIbxMenuOpen() && !termIbxWrapEl?.contains(e.target)) {
       closeIbxMenu({ restoreTerminalFocus: false });
@@ -1706,6 +1936,7 @@
 
     closeSettingsMenu({ restoreTerminalFocus: false });
     closeHomeMenu({ restoreTerminalFocus: false });
+    closeWslMenu({ restoreTerminalFocus: false });
     closeIbxMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
 
@@ -1974,6 +2205,7 @@
     activeOpenCombobox?.positionPopover?.();
   });
 
+  let wslCombobox = null;
   let fontPtCombobox = null;
   let termFontCombobox = null;
   let themeCombobox = null;
@@ -2239,7 +2471,15 @@
     return '';
   }
 
-  function buildPaneHeaderHtml(id, kind, titleText, taskMeta = null, worktreeMeta = null, instaboxName = null) {
+  function buildPaneHeaderHtml(
+    id,
+    kind,
+    titleText,
+    taskMeta = null,
+    worktreeMeta = null,
+    instaboxName = null,
+    wslDistroName = null
+  ) {
     if (kind === 'terminal') {
       let leftBadge = `<span class="mdv-term-glyph">&gt;_</span>`;
       const safeStatusColor = sanitizeCssColor(taskMeta?.statusColor);
@@ -2258,6 +2498,10 @@
         const tip = taskMeta.status ? `Estado en ClickUp: ${taskMeta.status}` : taskMeta.code;
         leftBadge = `<span class="mdv-term-task-badge" data-pane-task-badge${colorStyleAttr} title="${escapeHtmlAttr(tip)}">${escapeHtmlAttr(taskMeta.code)}</span>`;
       }
+      const showWslBadge = Boolean(wslDistroName && !instaboxName);
+      const wslBadge = `<button type="button" class="mdv-term-wsl-badge" data-pane-wsl-badge="${id}" title="${escapeHtmlAttr(
+        wslDistroName ? `Instancia WSL: ${wslDistroName} (clic para cambiar)` : 'Cambiar instancia WSL'
+      )}"${showWslBadge ? '' : ' hidden'}>${escapeHtmlAttr(wslDistroName || '')}</button>`;
       const ibxBadge = `<button type="button" class="mdv-term-ibx-badge" data-pane-ibx-badge="${id}"${instaboxName ? '' : ' hidden'}>☁ ${escapeHtmlAttr(instaboxName || '')}</button>`;
       const setHomeBtn =
         !taskMeta && !worktreeMeta
@@ -2276,6 +2520,7 @@
           <div class="mdv-pane-bar-left">
             <span class="mdv-pane-dot"></span>
             ${leftBadge}
+            ${wslBadge}
             ${ibxBadge}
             <span class="mdv-pane-title" data-pane-title>${escapeHtmlAttr(titleText)}</span>
           </div>
@@ -2434,6 +2679,9 @@
       } else {
         pane.ibxBadgeEl.hidden = true;
       }
+    }
+    if (pane.wslBadgeEl) {
+      pane.wslBadgeEl.hidden = Boolean(pane.instabox || !pane.wslDistro || !wslState.available);
     }
 
     if (!pane.taskMeta && !pane.worktreeMeta && !pane.hasCustomOscTitle && pane.titleEl) {
@@ -3359,6 +3607,7 @@
     id: requestedId = '',
     cwd = '',
     explicitCwd = false,
+    wslDistro = '',
     instabox = null,
     remoteCwd = '',
     taskMeta = null,
@@ -3379,7 +3628,10 @@
     const parsedFromCwd = parseInstaboxUri(cwd);
     const effectiveIbx = instabox || parsedFromCwd?.boxName || null;
     const effectiveRemoteCwd = remoteCwd || parsedFromCwd?.remotePath || (effectiveIbx ? '~' : '');
-    const targetCwd = effectiveIbx
+    const effectiveWslDistro = effectiveIbx
+      ? ''
+      : (findInstalledWslDistro(wslDistro)?.name || String(wslDistro || '').trim() || resolveCurrentWslDistro());
+    let targetCwd = effectiveIbx
       ? resolvePreferredCwd()
       : explicitCwd && cwd
         ? cwd
@@ -3404,7 +3656,15 @@
       section.setAttribute('data-task-id', taskMeta?.id || worktreeMeta?.taskId);
     }
     section.innerHTML = `
-      ${buildPaneHeaderHtml(id, 'terminal', headerTitle, taskMeta, worktreeMeta, effectiveIbx)}
+      ${buildPaneHeaderHtml(
+        id,
+        'terminal',
+        headerTitle,
+        taskMeta,
+        worktreeMeta,
+        effectiveIbx,
+        wslState.available ? effectiveWslDistro : null
+      )}
       <div class="mdv-terminal-wrap">
         <div class="mdv-terminal-mount"></div>
       </div>`;
@@ -3412,6 +3672,7 @@
     const wrapEl = section.querySelector('.mdv-terminal-wrap');
     const mountEl = section.querySelector('.mdv-terminal-mount');
     const titleEl = section.querySelector('[data-pane-title]');
+    const wslBadgeEl = section.querySelector('[data-pane-wsl-badge]');
     const ibxBadgeEl = section.querySelector('[data-pane-ibx-badge]');
     const wtSlotEl = section.querySelector('[data-pane-wt-slot]');
     const setHomeBtnEl = section.querySelector('[data-pane-set-home]');
@@ -3448,6 +3709,7 @@
     }
 
     let ws = null;
+    let connectShellFn = null;
     let resizeObserver = null;
     let resizeRaf = 0;
     let lastSentCols = 0;
@@ -3553,6 +3815,7 @@
       kind: 'terminal',
       cwd: targetCwd,
       liveCwd: initialLiveCwd,
+      wslDistro: effectiveWslDistro,
       dedicatedInstabox: Boolean(effectiveIbx),
       instabox: effectiveIbx,
       remoteCwd: effectiveRemoteCwd,
@@ -3561,6 +3824,7 @@
       taskMeta: taskMeta || null,
       worktreeMeta: worktreeMeta || null,
       worktrees: [],
+      wslBadgeEl,
       ibxBadgeEl,
       wtSlotEl,
       setHomeBtnEl,
@@ -3572,6 +3836,57 @@
       titleEl,
       term,
       fitAddon,
+      async switchWslDistro(nextDistro) {
+        const cleanedDistro = String(nextDistro || '').trim();
+        if (disposed || !cleanedDistro) return;
+        pane.dedicatedInstabox = false;
+        pane.instabox = null;
+        pane.remoteCwd = '';
+        pane.wslDistro = cleanedDistro;
+        pane.hasCustomOscTitle = false;
+        if (pane.ibxBadgeEl) pane.ibxBadgeEl.hidden = true;
+        if (pane.wslBadgeEl) {
+          pane.wslBadgeEl.textContent = cleanedDistro;
+          pane.wslBadgeEl.title = `Instancia WSL: ${cleanedDistro} (clic para cambiar)`;
+          pane.wslBadgeEl.hidden = !wslState.available;
+        }
+        const uncMatch = String(targetCwd || '')
+          .replace(/\//g, '\\')
+          .match(/^\\\\wsl(?:\.localhost|\$)\\([^\\]+)(?:\\|$)/i);
+        if (uncMatch && uncMatch[1].toLowerCase() !== cleanedDistro.toLowerCase()) {
+          targetCwd = initCfg.localLaunchDir || '';
+          pane.cwd = targetCwd;
+          pane.liveCwd = targetCwd;
+        }
+        if (!pane.taskMeta && !pane.worktreeMeta && pane.titleEl) {
+          const dirName = (targetCwd || '').split(/[/\\]/).filter(Boolean).pop() || 'wsl';
+          pane.titleEl.textContent = `WSL (${dirName})`;
+        }
+        clearTimeout(readyTimer);
+        shellReady = false;
+        if (ws) {
+          try {
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            ws.close();
+          } catch {}
+          ws = null;
+        }
+        await fetch('/api/pty/kill', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: id })
+        }).catch(() => {});
+        if (disposed) return;
+        clearPendingWriteQueue();
+        term?.reset?.();
+        connectShellFn?.();
+        if (!pane.isHidden) {
+          requestAnimationFrame(() => term?.focus?.());
+        }
+      },
       setOutputPaused(paused) {
         if (paused) {
           clearPendingWriteQueue();
@@ -3745,6 +4060,8 @@
             if (pane.remoteCwd) {
               qp.set('remote_cwd', pane.remoteCwd);
             }
+          } else if (pane.wslDistro) {
+            qp.set('wsl_distro', pane.wslDistro);
           }
           if (pane.isHidden) qp.set('paused', '1');
           if (taskMeta?.id) qp.set('task_id', taskMeta.id);
@@ -3793,6 +4110,17 @@
               try {
                 const msg = JSON.parse(ev.data);
                 if (msg.type === 'ready') {
+                  if (msg.wslDistro && !pane.dedicatedInstabox) {
+                    pane.wslDistro = msg.wslDistro;
+                    if (pane.wslBadgeEl) {
+                      pane.wslBadgeEl.textContent = msg.wslDistro;
+                      pane.wslBadgeEl.title = `Instancia WSL: ${msg.wslDistro} (clic para cambiar)`;
+                      pane.wslBadgeEl.hidden = Boolean(pane.instabox || !wslState.available);
+                    }
+                    if (pane.id === focusedTermPaneId) {
+                      syncWslTopbarLabel();
+                    }
+                  }
                   if (msg.claudeState) {
                     setPaneClaudeState(pane, msg.claudeState);
                   }
@@ -3832,7 +4160,12 @@
                       pane.dedicatedInstabox = false;
                       pane.instabox = null;
                       pane.remoteCwd = '';
+                      pane.wslDistro = resolveCurrentWslDistro();
                       if (pane.ibxBadgeEl) pane.ibxBadgeEl.hidden = true;
+                      if (pane.wslBadgeEl && pane.wslDistro && wslState.available) {
+                        pane.wslBadgeEl.textContent = pane.wslDistro;
+                        pane.wslBadgeEl.hidden = false;
+                      }
                     }
                     fetch('/api/pty/kill', {
                       method: 'POST',
@@ -3849,6 +4182,7 @@
           };
         };
 
+        connectShellFn = connectShell;
         connectShell();
 
         if (document.fonts?.load) {
@@ -4352,11 +4686,13 @@
     const targetPane = (requested && !requested.isHidden ? requested : null) || activeTermPane();
     const explicitBox = extra.instabox || null;
     const explicitRemote = extra.remoteCwd || '';
+    const explicitWsl = extra.wslDistro || '';
 
     if (!targetPane) {
       const tp = createTerminalPane({
         cwd: cwd || resolvePreferredCwd(),
         explicitCwd: Boolean(cwd),
+        wslDistro: explicitWsl || resolveCurrentWslDistro(),
         instabox: explicitBox,
         remoteCwd: explicitRemote
       });
@@ -4371,20 +4707,32 @@
       return tp;
     }
 
-    const inheritBox = explicitBox || targetPane.instabox || null;
+    const inheritBox = explicitWsl ? null : explicitBox || targetPane.instabox || null;
     const inheritRemote = explicitBox
       ? explicitRemote || '~'
-      : targetPane.instabox
+      : inheritBox
         ? targetPane.remoteCwd || '~'
         : '';
-    const inheritLocalCwd =
+    const inheritWsl = inheritBox
+      ? ''
+      : explicitWsl || targetPane.wslDistro || resolveCurrentWslDistro();
+    let inheritLocalCwd =
       !inheritBox && (cwd || (!parseInstaboxUri(targetPane.liveCwd) ? targetPane.liveCwd : ''))
         ? cwd || targetPane.liveCwd
         : resolvePreferredCwd();
+    if (inheritWsl) {
+      const uncM = String(inheritLocalCwd || '')
+        .replace(/\//g, '\\')
+        .match(/^\\\\wsl(?:\.localhost|\$)\\([^\\]+)(?:\\|$)/i);
+      if (uncM && uncM[1].toLowerCase() !== inheritWsl.toLowerCase()) {
+        inheritLocalCwd = initCfg.localLaunchDir || '';
+      }
+    }
 
     const newPane = createTerminalPane({
       cwd: inheritLocalCwd,
-      explicitCwd: Boolean(cwd || (!inheritBox && targetPane.liveCwd)),
+      explicitCwd: Boolean(cwd || (!inheritBox && inheritLocalCwd)),
+      wslDistro: inheritWsl,
       instabox: inheritBox,
       remoteCwd: inheritRemote
     });
@@ -4398,9 +4746,11 @@
     showToast(
       inheritBox
         ? `Terminal Instabox (${inheritBox})`
-        : direction === 'vertical'
-          ? 'Terminal Split Right'
-          : 'Terminal Split Down'
+        : explicitWsl
+          ? `Terminal WSL (${explicitWsl})`
+          : direction === 'vertical'
+            ? 'Terminal Split Right'
+            : 'Terminal Split Down'
     );
     return newPane;
   }
@@ -4648,6 +4998,7 @@
       }
       tp.section.classList.add('is-zone-focused');
       refreshSetHomeButtons();
+      syncWslTopbarLabel();
       syncFocusedTerminalTaskHighlight({ scrollCard: changedFocus });
       if (changedFocus) {
         scheduleSaveWorkspaceState();
@@ -4905,7 +5256,23 @@
     });
   });
 
-    if (fontPtSelect) fontPtSelect.value = String(fontPt);
+  if (wslSelect) {
+    syncWslControlsUi();
+    wslCombobox = createMdvCombobox(wslSelect, {
+      kind: 'wsl',
+      searchable: false,
+      getDynamicHint(val) {
+        const d = findInstalledWslDistro(val);
+        if (!d) return '';
+        return d.isDefault ? `WSL ${d.version || 2} · Def.` : `WSL ${d.version || 2}`;
+      }
+    });
+    syncWslControlsUi();
+    wslSelect.addEventListener('change', (e) => {
+      selectWslDistro(e.target.value, { switchActivePane: true });
+    });
+  }
+  if (fontPtSelect) fontPtSelect.value = String(fontPt);
   fontPtCombobox = createMdvCombobox(fontPtSelect, {
     kind: 'fontsize',
     searchable: false
@@ -5507,6 +5874,12 @@
     toggleHomeMenu();
   });
 
+  btnTermWsl?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    toggleWslMenu(focusedTermPaneId);
+  });
+
   btnTermInstabox?.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -5550,6 +5923,54 @@
       e.stopPropagation();
       cachedBoxShortcuts.clear();
       await renderHomePopover({ forceRefresh: true });
+      return;
+    }
+
+    if (e.target.closest('[data-wsl-term-refresh]')) {
+      e.preventDefault();
+      e.stopPropagation();
+      await renderWslTermPopover({ forceRefresh: true });
+      return;
+    }
+
+    const selectWslBtn = e.target.closest('[data-select-wsl-distro]');
+    if (selectWslBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const dName = selectWslBtn.getAttribute('data-select-wsl-distro');
+      if (dName) {
+        await selectWslDistro(dName, {
+          targetPaneId: wslState.targetPaneId,
+          switchActivePane: true
+        });
+      }
+      return;
+    }
+
+    const splitWslBtn = e.target.closest('[data-split-wsl-distro]');
+    if (splitWslBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const dName = splitWslBtn.getAttribute('data-split-wsl-distro');
+      const srcPaneId = wslState.targetPaneId || focusedTermPaneId;
+      closeWslMenu({ restoreTerminalFocus: false });
+      if (dName) {
+        splitTerminalPane(srcPaneId, 'vertical', '', { wslDistro: dName });
+      }
+      return;
+    }
+
+    const wslBadgeBtn = e.target.closest('[data-pane-wsl-badge]');
+    if (wslBadgeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const pid = wslBadgeBtn.getAttribute('data-pane-wsl-badge');
+      if (pid) {
+        if (focusZone !== 'terminal' || focusedTermPaneId !== pid) {
+          setFocusZone('terminal', pid, false);
+        }
+        toggleWslMenu(pid);
+      }
       return;
     }
 
@@ -5815,6 +6236,14 @@
         if (!(e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.code === 'KeyH')) {
           return;
         }
+      }
+      if (isWslMenuOpen()) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeWslMenu({ restoreTerminalFocus: true });
+        }
+        return;
       }
       if (isIbxMenuOpen()) {
         if (e.key === 'Escape') {
@@ -8220,6 +8649,7 @@
         id: savedNode.id,
         cwd: savedNode.cwd || '',
         explicitCwd: Boolean(savedNode.explicitCwd),
+        wslDistro: savedNode.wslDistro || '',
         instabox: savedNode.instabox || null,
         remoteCwd: savedNode.remoteCwd || '',
         taskMeta: savedNode.taskMeta || null,
@@ -8273,6 +8703,7 @@
           id: ht.id,
           cwd: ht.cwd || '',
           explicitCwd: Boolean(ht.explicitCwd),
+          wslDistro: ht.wslDistro || '',
           instabox: ht.instabox || null,
           remoteCwd: ht.remoteCwd || '',
           taskMeta: ht.taskMeta || null,
