@@ -45,7 +45,10 @@ extern "system" {
 /// Start Menu / WSL2 never flashes a black console window.
 pub fn init_windows_process() {
     let is_gui_background = std::env::args().any(|a| {
-        a == "--server-child" || a == "--app-url" || a.starts_with("--app-url=")
+        a == "--server-child"
+            || a == "--apply-staged-update"
+            || a == "--app-url"
+            || a.starts_with("--app-url=")
     });
     if !is_gui_background {
         unsafe {

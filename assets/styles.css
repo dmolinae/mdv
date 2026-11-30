@@ -2347,7 +2347,7 @@ html, body {
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
-  overflow: hidden;
+  overflow: visible;
   flex-shrink: 0;
 }
 
@@ -2360,8 +2360,17 @@ html, body {
   background: transparent;
 }
 
-.mdv-btn-pill-group .mdv-tool-btn:last-child {
+.mdv-btn-pill-group > .mdv-tool-btn:first-child,
+.mdv-btn-pill-group > div:first-child > .mdv-tool-btn {
+  border-top-left-radius: 7px;
+  border-bottom-left-radius: 7px;
+}
+
+.mdv-btn-pill-group > .mdv-tool-btn:last-child,
+.mdv-btn-pill-group > div:last-child > .mdv-tool-btn {
   border-right: none;
+  border-top-right-radius: 7px;
+  border-bottom-right-radius: 7px;
 }
 
 .mdv-font-btn {
@@ -4009,7 +4018,11 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
 }
 
 .mdv-wsl-popover {
-  width: 288px;
+  position: fixed;
+  top: 48px;
+  left: 16px;
+  z-index: 9650;
+  width: 292px;
 }
 
 .mdv-ibx-popover {

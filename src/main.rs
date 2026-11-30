@@ -117,6 +117,9 @@ struct Cli {
     /// Conectar ventana nativa directamente a un servidor mdv existente (usado desde WSL2)
     #[arg(long = "app-url", hide = true)]
     app_url: Option<String>,
+
+    #[arg(long = "apply-staged-update", hide = true)]
+    apply_staged_update: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -820,7 +823,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.25.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.26.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1180,7 +1183,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.25.0"></script>
+  <script src="/assets/app.js?v=2.26.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -2201,28 +2204,57 @@ fn read_system_clipboard() -> Option<String> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        use std::os::windows::ffi::OsStringExt;
+        const CF_UNICODETEXT: u32 = 13;
 
-        if let Ok(out) = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Sta",
-                "-Command",
-                "$c = Get-Clipboard -Raw; if ($null -ne $c) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write($c) }",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenClipboard(hwnd_new_owner: isize) -> i32;
+            fn CloseClipboard() -> i32;
+            fn GetClipboardData(u_format: u32) -> isize;
         }
-        None
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalLock(h_mem: isize) -> *mut u16;
+            fn GlobalUnlock(h_mem: isize) -> i32;
+            fn GlobalSize(h_mem: isize) -> usize;
+        }
+
+        unsafe {
+            let mut opened = false;
+            for _ in 0..4 {
+                if OpenClipboard(0) != 0 {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            if !opened {
+                return None;
+            }
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if h == 0 {
+                let _ = CloseClipboard();
+                return None;
+            }
+            let ptr = GlobalLock(h);
+            if ptr.is_null() {
+                let _ = CloseClipboard();
+                return None;
+            }
+            let max_units = GlobalSize(h) / 2;
+            let mut len = 0usize;
+            while len < max_units && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let out = std::ffi::OsString::from_wide(slice)
+                .to_string_lossy()
+                .into_owned();
+            let _ = GlobalUnlock(h);
+            let _ = CloseClipboard();
+            Some(out)
+        }
     }
 }
 
@@ -2301,33 +2333,63 @@ fn write_system_clipboard(text: &str) -> bool {
 
     #[cfg(windows)]
     {
-        use std::io::Write;
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        use std::os::windows::ffi::OsStrExt;
+        const CF_UNICODETEXT: u32 = 13;
+        const GMEM_MOVEABLE: u32 = 0x0002;
 
-        if let Ok(mut child) = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Sta",
-                "-Command",
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut sin) = child.stdin.take() {
-                let _ = sin.write_all(text.as_bytes());
-            }
-            if child.wait().map(|s| s.success()).unwrap_or(false) {
-                return true;
-            }
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenClipboard(hwnd_new_owner: isize) -> i32;
+            fn CloseClipboard() -> i32;
+            fn EmptyClipboard() -> i32;
+            fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
         }
-        false
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
+            fn GlobalLock(h_mem: isize) -> *mut u16;
+            fn GlobalUnlock(h_mem: isize) -> i32;
+            fn GlobalFree(h_mem: isize) -> isize;
+        }
+
+        let wide: Vec<u16> = std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut opened = false;
+            for _ in 0..4 {
+                if OpenClipboard(0) != 0 {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            if !opened {
+                return false;
+            }
+            let h_mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+            if h_mem == 0 {
+                let _ = CloseClipboard();
+                return false;
+            }
+            let dst = GlobalLock(h_mem);
+            if dst.is_null() {
+                let _ = GlobalFree(h_mem);
+                let _ = CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            let _ = GlobalUnlock(h_mem);
+            let _ = EmptyClipboard();
+            let ok = SetClipboardData(CF_UNICODETEXT, h_mem) != 0;
+            if !ok {
+                let _ = GlobalFree(h_mem);
+            }
+            let _ = CloseClipboard();
+            ok
+        }
     }
 }
 
@@ -2988,44 +3050,8 @@ fn resolve_initial_target(
     )
 }
 
-fn run_self_update() {
-    #[cfg(unix)]
-    {
-        println!("Actualizando mdv desde GitHub Releases...");
-        let status = Command::new("bash")
-            .args([
-                "-c",
-                "curl -fsSL https://raw.githubusercontent.com/dmolinae/mdv/main/install.sh | bash",
-            ])
-            .status();
-        match status {
-            Ok(s) if s.success() => std::process::exit(0),
-            _ => {
-                eprintln!("Error al actualizar mdv.");
-                std::process::exit(1);
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        println!("Actualizando mdv en Windows desde GitHub Releases...");
-        let status = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "irm https://raw.githubusercontent.com/dmolinae/mdv/main/install.ps1 | iex",
-            ])
-            .status();
-        match status {
-            Ok(s) if s.success() => std::process::exit(0),
-            _ => {
-                eprintln!("Error al actualizar mdv.");
-                std::process::exit(1);
-            }
-        }
-    }
+fn run_self_update() -> ! {
+    updater::run_cli_self_update()
 }
 
 fn main() {
@@ -3049,6 +3075,14 @@ fn main() {
     }
 
     let mut cli = Cli::parse();
+
+    #[cfg(windows)]
+    if let Some(ref target_exe) = cli.apply_staged_update {
+        updater::apply_staged_windows_update(target_exe, cli.target.as_deref());
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = &cli.apply_staged_update;
 
     if cli.update {
         run_self_update();

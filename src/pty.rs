@@ -1635,10 +1635,12 @@ impl PtyManager {
             .and_then(|mut map| map.remove(session_id));
         if let Some(sess) = removed {
             sess.exited.store(true, Ordering::SeqCst);
-            if let Ok(mut ch) = sess.child.lock() {
-                let _ = ch.kill();
-                let _ = ch.wait();
-            }
+            let _ = std::thread::spawn(move || {
+                if let Ok(mut ch) = sess.child.lock() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+            });
             return true;
         }
         false

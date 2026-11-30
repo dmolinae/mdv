@@ -1079,6 +1079,10 @@
   const cachedBoxShortcuts = new Map();
   let expandedShortcutBox = initCfg.homeBoxName || '';
 
+  if (termWslPopoverEl && termWslPopoverEl.parentElement !== document.body) {
+    document.body.appendChild(termWslPopoverEl);
+  }
+
   const wslState = {
     available: Boolean(
       initCfg.wsl?.available && Array.isArray(initCfg.wsl?.distros) && initCfg.wsl.distros.length > 0
@@ -1086,8 +1090,21 @@
     distros: Array.isArray(initCfg.wsl?.distros) ? initCfg.wsl.distros : [],
     selectedDistro: localStorage.getItem('mdv-wsl-distro') || initCfg.wsl?.selectedDistro || '',
     effectiveDistro: initCfg.wsl?.effectiveDistro || '',
-    targetPaneId: null
+    targetPaneId: null,
+    anchorEl: null
   };
+
+  function positionWslPopover(anchorOverride = null) {
+    if (!termWslPopoverEl || termWslPopoverEl.hidden) return;
+    const anchor = anchorOverride || wslState.anchorEl || btnTermWsl;
+    if (!anchor || typeof anchor.getBoundingClientRect !== 'function') return;
+    const rect = anchor.getBoundingClientRect();
+    const popWidth = 292;
+    const clampedLeft = Math.max(8, Math.min(window.innerWidth - popWidth - 8, Math.round(rect.left)));
+    const topPx = Math.max(8, Math.round(rect.bottom + 6));
+    termWslPopoverEl.style.left = `${clampedLeft}px`;
+    termWslPopoverEl.style.top = `${topPx}px`;
+  }
 
   function findInstalledWslDistro(name) {
     const q = String(name || '').trim().toLowerCase();
@@ -1202,6 +1219,7 @@
     termWslWrapEl?.classList.remove('is-open');
     btnTermWsl?.setAttribute('aria-expanded', 'false');
     wslState.targetPaneId = null;
+    wslState.anchorEl = null;
     if (restoreTerminalFocus && focusZone === 'terminal') {
       activeTermPane()?.term?.focus?.();
     }
@@ -1306,9 +1324,14 @@
       <div class="mdv-pop-list">${rowsHtml}</div>`;
   }
 
-  function toggleWslMenu(targetPaneId = null) {
+  function toggleWslMenu(targetPaneId = null, anchorEl = null) {
     if (!termWslPopoverEl) return;
-    if (!termWslPopoverEl.hidden && (!targetPaneId || wslState.targetPaneId === targetPaneId)) {
+    const nextAnchor = anchorEl || btnTermWsl;
+    if (
+      !termWslPopoverEl.hidden &&
+      (!targetPaneId || wslState.targetPaneId === targetPaneId) &&
+      (!anchorEl || wslState.anchorEl === anchorEl)
+    ) {
       closeWslMenu({ restoreTerminalFocus: true });
       return;
     }
@@ -1318,9 +1341,13 @@
     closeIbxMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
     wslState.targetPaneId = targetPaneId || focusedTermPaneId || null;
+    wslState.anchorEl = nextAnchor;
     termWslPopoverEl.hidden = false;
-    termWslWrapEl?.classList.add('is-open');
-    btnTermWsl?.setAttribute('aria-expanded', 'true');
+    positionWslPopover(nextAnchor);
+    if (!anchorEl || anchorEl === btnTermWsl) {
+      termWslWrapEl?.classList.add('is-open');
+      btnTermWsl?.setAttribute('aria-expanded', 'true');
+    }
     renderWslTermPopover({ forceRefresh: false });
   }
 
@@ -1630,6 +1657,7 @@
     }
     if (
       isWslMenuOpen() &&
+      !termWslPopoverEl?.contains(e.target) &&
       !termWslWrapEl?.contains(e.target) &&
       !e.target.closest('[data-pane-wsl-badge]')
     ) {
@@ -2203,6 +2231,7 @@
 
   window.addEventListener('resize', () => {
     activeOpenCombobox?.positionPopover?.();
+    if (isWslMenuOpen()) positionWslPopover();
   });
 
   let wslCombobox = null;
@@ -5877,7 +5906,7 @@
   btnTermWsl?.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    toggleWslMenu(focusedTermPaneId);
+    toggleWslMenu(focusedTermPaneId, btnTermWsl);
   });
 
   btnTermInstabox?.addEventListener('click', (e) => {
@@ -5969,7 +5998,7 @@
         if (focusZone !== 'terminal' || focusedTermPaneId !== pid) {
           setFocusZone('terminal', pid, false);
         }
-        toggleWslMenu(pid);
+        toggleWslMenu(pid, wslBadgeBtn);
       }
       return;
     }
