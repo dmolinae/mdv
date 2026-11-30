@@ -395,9 +395,14 @@ fn probe_existing_daemon(workspace_dir: &Path) -> Option<u16> {
                 == Some(workspace_dir.to_string_lossy().as_ref())
         {
             let remote_sig = val.get("buildSig").and_then(|v| v.as_str()).unwrap_or("");
+            let remote_ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
             let active_ptys = val.get("activePtys").and_then(|v| v.as_u64()).unwrap_or(0);
+            let active_clients = val.get("activeClients").and_then(|v| v.as_u64()).unwrap_or(0);
             let local_sig = current_build_signature();
-            if remote_sig != local_sig && active_ptys == 0 && !remote_sig.is_empty() {
+            let version_changed = remote_ver != env!("CARGO_PKG_VERSION");
+            if remote_sig != local_sig
+                && (version_changed || active_ptys == 0 || active_clients == 0)
+            {
                 if let Ok(mut stop_s) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
                     let stop_req = format!(
                         "POST /api/daemon-stop HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -405,7 +410,7 @@ fn probe_existing_daemon(workspace_dir: &Path) -> Option<u16> {
                     );
                     let _ = stop_s.write_all(stop_req.as_bytes());
                 }
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(80));
                 let _ = fs::remove_file(&p);
                 return None;
             }
@@ -773,7 +778,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.21.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.22.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1120,7 +1125,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.21.0"></script>
+  <script src="/assets/app.js?v=2.22.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -1988,6 +1993,7 @@ async fn api_health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
         "workspace": state.local_launch_dir.to_string_lossy(),
         "buildSig": current_build_signature(),
         "activePtys": state.pty_mgr.active_count(),
+        "activeClients": state.active_clients.load(Ordering::Relaxed),
     }))
 }
 
@@ -2528,7 +2534,7 @@ fn find_wsl_cmd_exe() -> Option<&'static Path> {
 }
 
 #[cfg(unix)]
-fn get_windows_localappdata() -> Option<String> {
+pub(crate) fn get_windows_localappdata() -> Option<String> {
     if let Some(cmd_exe) = find_wsl_cmd_exe() {
         let mut cmd = Command::new(cmd_exe);
         cmd.args(["/d", "/c", "echo %LOCALAPPDATA%"]);
@@ -2590,7 +2596,7 @@ fn get_app_profile_dir(for_windows_browser: bool) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn win_path_to_wsl(win_path: &str) -> Option<PathBuf> {
+pub(crate) fn win_path_to_wsl(win_path: &str) -> Option<PathBuf> {
     let trimmed = win_path.trim().replace('\\', "/");
     let bytes = trimmed.as_bytes();
     if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'/' {

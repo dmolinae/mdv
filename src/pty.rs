@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -48,6 +48,7 @@ struct ClaudeTracker {
     dedicated_instabox: bool,
     active_instabox: Option<String>,
     remote_home_hint: String,
+    local_hostname: String,
     local_host_ident: Option<String>,
     remote_ident_seen: Option<String>,
     local_osc7_host: Option<String>,
@@ -169,6 +170,80 @@ pub fn parse_instabox_ssh_command(raw_line: &str) -> Option<String> {
     None
 }
 
+fn detect_local_hostname() -> &'static str {
+    static LOCAL_HOST: OnceLock<String> = OnceLock::new();
+    LOCAL_HOST.get_or_init(|| {
+        for var in ["HOSTNAME", "COMPUTERNAME"] {
+            if let Ok(v) = std::env::var(var) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return t.to_ascii_lowercase();
+                }
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+            let t = raw.trim();
+            if !t.is_empty() {
+                return t.to_ascii_lowercase();
+            }
+        }
+        String::new()
+    })
+}
+
+/// Every Instabox sandbox sets `/etc/hostname` to `instabox-<box_name>` (e.g. `instabox-debian`).
+/// Extracting `<box_name>` from the remote prompt's hostname lets `mdv` detect `instabox ssh <box>`
+/// automatically even when launched via Up-arrow history, Tab-completion, Zsh autosuggestions, aliases, or reattach.
+fn extract_instabox_from_hostname(host: &str, local_hostname: &str) -> Option<String> {
+    let h = host.trim();
+    if h.is_empty() || (!local_hostname.is_empty() && h.eq_ignore_ascii_case(local_hostname)) {
+        return None;
+    }
+    if h.len() > 9 && h[..9].eq_ignore_ascii_case("instabox-") {
+        let box_part = &h[9..];
+        if is_valid_box_name(box_part) {
+            return Some(box_part.to_string());
+        }
+    }
+    None
+}
+
+/// Parses both Bash (`user@host: ~/dir`, `(chroot)user@host: /dir`) and Oh-My-Zsh (`user@host:~/dir`,
+/// no space after `:`) OSC 0 / OSC 2 prompt titles into `(user, host, dir)`.
+fn parse_osc_prompt_title(title: &str) -> Option<(&str, &str, &str)> {
+    let mut s = title.trim();
+    if s.starts_with('(') {
+        if let Some((inside, rest)) = s[1..].split_once(')') {
+            if !inside.contains('@') && !inside.contains('/') {
+                s = rest.trim_start();
+            }
+        }
+    }
+    let (left, right) = s.split_once(':')?;
+    let (user, host) = left.trim().split_once('@')?;
+    if user.is_empty() || host.is_empty() {
+        return None;
+    }
+    let valid_ident_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    if !user.chars().all(valid_ident_char) || !host.chars().all(valid_ident_char) {
+        return None;
+    }
+    let dir_part = right.trim();
+    if dir_part.is_empty() {
+        return None;
+    }
+    let looks_like_dir = dir_part == "~"
+        || dir_part.starts_with("~/")
+        || dir_part.starts_with('/')
+        || (dir_part.len() >= 3
+            && dir_part.as_bytes()[0].is_ascii_alphabetic()
+            && dir_part.as_bytes()[1] == b':');
+    if !looks_like_dir {
+        return None;
+    }
+    Some((user, host, dir_part))
+}
+
 fn expand_remote_osc_dir(dir_part: &str, remote_user: &str, default_box_home: &str) -> Option<String> {
     let d = dir_part.trim();
     if d.is_empty() {
@@ -276,6 +351,7 @@ impl ClaudeTracker {
             } else {
                 remote_home_hint
             },
+            local_hostname: detect_local_hostname().to_string(),
             local_host_ident: None,
             remote_ident_seen: None,
             local_osc7_host: None,
@@ -321,13 +397,31 @@ impl ClaudeTracker {
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| encoded_path.to_string());
 
+                    if !self.dedicated_instabox && self.active_instabox.is_none() {
+                        if let Some(auto_box) =
+                            extract_instabox_from_hostname(host_part, &self.local_hostname)
+                        {
+                            self.enter_instabox(auto_box.clone(), "/data/home".to_string());
+                            self.saw_remote_prompt = true;
+                            self.pending_osc_cwd = Some(format_instabox_uri(&auto_box, &decoded));
+                            return;
+                        }
+                    }
+
                     if let Some(ref box_name) = self.active_instabox.clone() {
+                        let is_remote_ibx_host =
+                            extract_instabox_from_hostname(host_part, &self.local_hostname)
+                                .is_some();
                         let returned_local = !self.dedicated_instabox
+                            && !is_remote_ibx_host
                             && !host_part.is_empty()
-                            && self.local_osc7_host.as_deref() == Some(host_part);
+                            && (self.local_osc7_host.as_deref() == Some(host_part)
+                                || (!self.local_hostname.is_empty()
+                                    && host_part.eq_ignore_ascii_case(&self.local_hostname)));
                         if returned_local {
                             self.active_instabox = None;
                             self.remote_ident_seen = None;
+                            self.saw_remote_prompt = false;
                         } else {
                             self.saw_remote_prompt = true;
                             self.pending_osc_cwd = Some(format_instabox_uri(box_name, &decoded));
@@ -353,7 +447,7 @@ impl ClaudeTracker {
         let Some(raw_title) = payload else {
             return;
         };
-        let title = String::from_utf8_lossy(raw_title);
+        let title = String::from_utf8_lossy(raw_title).into_owned();
         match title.trim_start().chars().next() {
             Some(c) if ('\u{2800}'..='\u{28FF}').contains(&c) => {
                 // Claude Code animated braille spinner title while actively working
@@ -364,27 +458,65 @@ impl ClaudeTracker {
                 self.osc_hint = Some(ClaudeState::Waiting);
             }
             Some(_) => {
-                // Non-Claude title (e.g. bash/zsh prompt title after exiting Claude)
+                // Non-Claude title (e.g. bash/zsh prompt or preexec command title)
                 self.osc_hint = None;
-                if let Some((host_part, dir_part)) = title.rsplit_once(": ") {
-                    let ident = host_part
-                        .trim()
-                        .rsplit_once(')')
-                        .map(|(_, rest)| rest.trim())
-                        .unwrap_or_else(|| host_part.trim());
-                    let shell_user = ident.split('@').next().unwrap_or("").trim();
+
+                // 1. Detect Oh-My-Zsh / Bash `preexec` command title (e.g. `\e]2;instabox ssh debian\a`),
+                // catching Up-arrow history, Tab completion, Ctrl+R, and Zsh autosuggestions immediately!
+                if !self.dedicated_instabox && self.active_instabox.is_none() {
+                    if let Some(cmd_box) = parse_instabox_ssh_command(title.trim()) {
+                        let home = self.remote_home_hint.clone();
+                        self.pending_osc_cwd = Some(format_instabox_uri(&cmd_box, &home));
+                        self.enter_instabox(cmd_box, home);
+                        return;
+                    }
+                }
+
+                // 2. Parse both `user@host: ~/dir` (Bash) and `user@host:~/dir` (Oh-My-Zsh, no space after `:`)
+                if let Some((shell_user, host, dir_part)) = parse_osc_prompt_title(&title) {
+                    let ident = format!("{}@{}", shell_user, host);
+                    let host_ibx = extract_instabox_from_hostname(host, &self.local_hostname);
+
+                    // Auto-enter Instabox whenever the remote prompt hostname is `instabox-<box>`!
+                    if let Some(detected_box) = host_ibx {
+                        if !self.dedicated_instabox && self.active_instabox.is_none() {
+                            self.enter_instabox(detected_box.clone(), "/data/home".to_string());
+                        }
+                        let effective_box = self
+                            .active_instabox
+                            .clone()
+                            .unwrap_or(detected_box);
+                        self.remote_ident_seen = Some(ident);
+                        if let Some(remote_dir) =
+                            expand_remote_osc_dir(dir_part, shell_user, &self.remote_home_hint)
+                        {
+                            self.saw_remote_prompt = true;
+                            self.pending_osc_cwd =
+                                Some(format_instabox_uri(&effective_box, &remote_dir));
+                        }
+                        return;
+                    }
 
                     if let Some(ref box_name) = self.active_instabox.clone() {
                         let returned_to_local = !self.dedicated_instabox
-                            && !ident.is_empty()
-                            && self.local_host_ident.as_deref() == Some(ident)
-                            && self.remote_ident_seen.as_deref() != Some(ident);
+                            && ((self.local_host_ident.as_deref() == Some(ident.as_str())
+                                && self.remote_ident_seen.as_deref() != Some(ident.as_str()))
+                                || (!self.local_hostname.is_empty()
+                                    && host.eq_ignore_ascii_case(&self.local_hostname))
+                                || (self.saw_remote_prompt
+                                    && self
+                                        .remote_ident_seen
+                                        .as_deref()
+                                        .and_then(|ri| ri.split_once('@').map(|(_, rh)| rh))
+                                        .map(|rh| !rh.eq_ignore_ascii_case(host))
+                                        .unwrap_or(false)));
                         if returned_to_local {
                             self.active_instabox = None;
                             self.remote_ident_seen = None;
+                            self.saw_remote_prompt = false;
                         } else {
-                            if !ident.is_empty() && self.local_host_ident.as_deref() != Some(ident) {
-                                self.remote_ident_seen = Some(ident.to_string());
+                            if self.local_host_ident.as_deref() != Some(ident.as_str()) {
+                                self.remote_ident_seen = Some(ident);
                             }
                             if let Some(remote_dir) =
                                 expand_remote_osc_dir(dir_part, shell_user, &self.remote_home_hint)
@@ -397,14 +529,12 @@ impl ClaudeTracker {
                         }
                     }
 
-                    if !ident.is_empty() {
-                        self.local_host_ident = Some(ident.to_string());
-                    }
+                    self.local_host_ident = Some(ident);
 
-                    #[cfg(windows)]
-                    {
-                        let d = dir_part.trim();
-                        if d == "~" || d.starts_with("~/") {
+                    let d = dir_part.trim();
+                    if d == "~" || d.starts_with("~/") {
+                        #[cfg(windows)]
+                        {
                             if !shell_user.is_empty() {
                                 let base_home = if shell_user == "root" {
                                     "/root".to_string()
@@ -420,10 +550,24 @@ impl ClaudeTracker {
                                     self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                                 }
                             }
-                        } else if d.starts_with('/') || (d.len() >= 3 && d.as_bytes()[1] == b':') {
-                            if let Some(p) = normalize_cwd_path(d) {
-                                self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            if let Some(home_p) = dirs::home_dir() {
+                                let expanded = if d == "~" {
+                                    home_p
+                                } else {
+                                    home_p.join(&d[2..])
+                                };
+                                if expanded.is_dir() {
+                                    self.pending_osc_cwd =
+                                        Some(expanded.to_string_lossy().to_string());
+                                }
                             }
+                        }
+                    } else if d.starts_with('/') || (d.len() >= 3 && d.as_bytes()[1] == b':') {
+                        if let Some(p) = normalize_cwd_path(d) {
+                            self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                         }
                     }
                 }
@@ -586,25 +730,54 @@ fn is_claude_process_match(pid: u32, comm: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn detect_instabox_ssh_proc(pid: u32) -> Option<String> {
-    let cmdline_bytes = std::fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
+fn detect_instabox_ssh_proc(pid: u32) -> (Option<String>, bool) {
+    let Ok(cmdline_bytes) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
+        return (None, false);
+    };
     let args: Vec<String> = cmdline_bytes
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).to_string())
         .collect();
-    if args.len() < 3 {
-        return None;
+    if args.is_empty() {
+        return (None, false);
     }
-    parse_instabox_ssh_command(&args.join(" "))
+
+    let joined = args.join(" ");
+    if let Some(b) = parse_instabox_ssh_command(&joined) {
+        return (Some(b), true);
+    }
+
+    let base0 = args[0].rsplit('/').next().unwrap_or(&args[0]).to_ascii_lowercase();
+    let is_ssh_like = base0 == "ssh"
+        || base0.starts_with("instabox")
+        || args.iter().any(|a| {
+            let low = a.to_ascii_lowercase();
+            low.contains("instabox")
+        });
+
+    // Also recognize `ssh ... [user@]instabox-<box>` (e.g. from `instabox ssh-config` or `exec ssh`)
+    if base0 == "ssh" && !args.iter().any(|a| a == "--") {
+        for arg in args.iter().skip(1) {
+            if arg.starts_with('-') {
+                continue;
+            }
+            let host_part = arg.rsplit('@').next().unwrap_or(arg);
+            if let Some(b) = extract_instabox_from_hostname(host_part, detect_local_hostname()) {
+                return (Some(b), true);
+            }
+        }
+    }
+
+    (None, is_ssh_like)
 }
 
 #[cfg(target_os = "linux")]
-type ProcChildInfo = (u32, bool, Option<String>);
+type ProcChildInfo = (u32, bool, Option<String>, bool);
 
 #[cfg(target_os = "linux")]
 fn build_proc_children_map(
-    pid_cache: &mut HashMap<u32, (String, bool, Option<String>)>,
+    pid_cache: &mut HashMap<u32, (String, bool, Option<String>, bool)>,
 ) -> HashMap<u32, Vec<ProcChildInfo>> {
     let mut children_map: HashMap<u32, Vec<ProcChildInfo>> = HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -646,22 +819,23 @@ fn build_proc_children_map(
         };
 
         live_pids.insert(pid);
-        let (is_claude, ibx_box) = match pid_cache.get(&pid) {
-            Some((cached_comm, cached_match, cached_ibx)) if cached_comm == comm_slice => {
-                (*cached_match, cached_ibx.clone())
+        let (is_claude, ibx_box, is_remote_client) = match pid_cache.get(&pid) {
+            Some((cached_comm, cached_match, cached_ibx, cached_rem)) if cached_comm == comm_slice => {
+                (*cached_match, cached_ibx.clone(), *cached_rem)
             }
             _ => {
                 let matched = is_claude_process_match(pid, comm_slice);
-                let ibx = detect_instabox_ssh_proc(pid);
-                pid_cache.insert(pid, (comm_slice.to_string(), matched, ibx.clone()));
-                (matched, ibx)
+                let (ibx, rem_cmd) = detect_instabox_ssh_proc(pid);
+                let rem = rem_cmd || comm_slice.eq_ignore_ascii_case("ssh") || comm_slice.to_ascii_lowercase().starts_with("instabox");
+                pid_cache.insert(pid, (comm_slice.to_string(), matched, ibx.clone(), rem));
+                (matched, ibx, rem)
             }
         };
 
         children_map
             .entry(ppid)
             .or_default()
-            .push((pid, is_claude, ibx_box));
+            .push((pid, is_claude, ibx_box, is_remote_client));
     }
 
     pid_cache.retain(|pid, _| live_pids.contains(pid));
@@ -672,14 +846,18 @@ fn build_proc_children_map(
 fn scan_children_tree(
     root_pid: u32,
     children_map: &HashMap<u32, Vec<ProcChildInfo>>,
-) -> (bool, Option<String>) {
+) -> (bool, Option<String>, bool) {
     let mut has_claude = false;
     let mut found_ibx = None;
+    let mut has_any_child = false;
     let mut queue = VecDeque::new();
     queue.push_back(root_pid);
     while let Some(cur) = queue.pop_front() {
         if let Some(kids) = children_map.get(&cur) {
-            for (kpid, is_claude, ibx_opt) in kids {
+            if !kids.is_empty() {
+                has_any_child = true;
+            }
+            for (kpid, is_claude, ibx_opt, _is_rem) in kids {
                 if *is_claude {
                     has_claude = true;
                 }
@@ -692,9 +870,13 @@ fn scan_children_tree(
     }
     // Check root_pid itself too (when spawned directly as `instabox ssh <box>`)
     if found_ibx.is_none() {
-        found_ibx = detect_instabox_ssh_proc(root_pid);
+        let (root_ibx, root_rem) = detect_instabox_ssh_proc(root_pid);
+        if root_rem {
+            has_any_child = true;
+        }
+        found_ibx = root_ibx;
     }
-    (has_claude, found_ibx)
+    (has_claude, found_ibx, has_any_child)
 }
 
 #[derive(Deserialize)]
@@ -807,14 +989,20 @@ impl PtySession {
         }
         let mut changed = None;
         let mut osc_cwd = None;
+        let mut exited_ibx_via_osc = false;
         let mut ready_for_remote_cd = false;
         if let Ok(mut tr) = self.claude_tracker.lock() {
+            let was_ibx = tr.active_instabox.is_some();
             let now = Instant::now();
             tr.ingest_output(chunk, now);
+            let now_ibx = tr.active_instabox.is_some();
+            if was_ibx && !now_ibx {
+                exited_ibx_via_osc = true;
+            }
             self.osc_in_progress
                 .store(tr.osc_scan != OscScanState::Normal, Ordering::Relaxed);
             self.in_instabox_fast
-                .store(tr.active_instabox.is_some(), Ordering::Relaxed);
+                .store(now_ibx, Ordering::Relaxed);
             osc_cwd = tr.pending_osc_cwd.take();
             if tr.saw_remote_prompt {
                 ready_for_remote_cd = true;
@@ -853,6 +1041,9 @@ impl PtySession {
         }
         if let Some(cwd_val) = osc_cwd {
             self.update_cwd_str(cwd_val);
+        } else if exited_ibx_via_osc {
+            #[cfg(target_os = "linux")]
+            self.refresh_cwd_from_proc();
         }
         if let Some(next) = changed {
             let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
@@ -937,7 +1128,7 @@ impl PtySession {
         let scan_res = proc_map.map(|m| {
             self.shell_pid
                 .map(|pid| scan_children_tree(pid, m))
-                .unwrap_or((false, None))
+                .unwrap_or((false, None, false))
         });
         if scan_res.is_none()
             && !self.claude_alive_fast.load(Ordering::Relaxed)
@@ -949,7 +1140,7 @@ impl PtySession {
         let mut entered_cwd = None;
         let mut exited_ibx = false;
         if let Ok(mut tr) = self.claude_tracker.lock() {
-            if let Some((local_claude, proc_ibx)) = scan_res {
+            if let Some((local_claude, proc_ibx, has_remote_client)) = scan_res {
                 if !tr.dedicated_instabox {
                     match (&tr.active_instabox, proc_ibx) {
                         (None, Some(b)) => {
@@ -957,9 +1148,12 @@ impl PtySession {
                             entered_cwd = Some(format_instabox_uri(&b, &home));
                             tr.enter_instabox(b, home);
                         }
-                        (Some(_), None) => {
+                        // Only treat Instabox SSH as exited via /proc when NO `ssh` or `instabox`
+                        // child process remains alive under `shell_pid` (because `instabox ssh` often `exec`s `ssh`!).
+                        (Some(_), None) if !has_remote_client => {
                             tr.active_instabox = None;
                             tr.remote_ident_seen = None;
+                            tr.saw_remote_prompt = false;
                             exited_ibx = true;
                         }
                         _ => {}
@@ -1217,7 +1411,7 @@ impl PtyManager {
                 .spawn(move || {
                     let mut tick: u32 = 0;
                     #[cfg(target_os = "linux")]
-                    let mut pid_cache: HashMap<u32, (String, bool, Option<String>)> =
+                    let mut pid_cache: HashMap<u32, (String, bool, Option<String>, bool)> =
                         HashMap::with_capacity(256);
                     loop {
                         std::thread::sleep(Duration::from_millis(450));
@@ -1902,25 +2096,48 @@ mod tests {
     fn tracks_remote_instabox_osc_cwd_and_exit_back_to_local() {
         let now = Instant::now();
         let mut tr = ClaudeTracker::new(None, "/data/home".to_string());
+        tr.local_hostname = "daniel-laptop".to_string();
 
-        // 1. Local WSL prompt records local_host_ident ("daniel@laptop")
-        tr.ingest_output(b"\x1b]0;daniel@laptop: ~/projects\x07", now);
-        assert_eq!(tr.local_host_ident.as_deref(), Some("daniel@laptop"));
+        // 1. Local WSL prompt records local_host_ident ("daniel@daniel-laptop")
+        tr.ingest_output(b"\x1b]0;daniel@daniel-laptop: ~/projects\x07", now);
+        assert_eq!(tr.local_host_ident.as_deref(), Some("daniel@daniel-laptop"));
         let _ = tr.pending_osc_cwd.take();
 
-        // 2. User runs `instabox ssh debian`
-        tr.enter_instabox("debian".to_string(), "/data/home".to_string());
-
-        // 3. Remote Instabox bash prompt emits OSC 0: `user@debian: ~/code/corvex`
-        tr.ingest_output(b"\x1b]0;user@debian: ~/code/corvex\x07", now);
+        // 2. User runs `instabox ssh debian` via Up-arrow history / Tab completion (NO enter_instabox call!)
+        //    and remote Oh-My-Zsh inside `debian` emits `\e]2;user@instabox-debian:~/code/corvex\a` (NO space after `:`)!
+        tr.ingest_output(b"\x1b]2;user@instabox-debian:~/code/corvex\x07", now);
+        assert_eq!(tr.active_instabox.as_deref(), Some("debian"));
         assert_eq!(
             tr.pending_osc_cwd.take().as_deref(),
             Some("instabox://debian/data/home/code/corvex")
         );
         assert!(tr.saw_remote_prompt);
 
-        // 4. User exits SSH back to local prompt `daniel@laptop: ~/projects`
-        tr.ingest_output(b"\x1b]0;daniel@laptop: ~/projects\x07", now);
+        // 3. `sudo -i` inside `debian` (`root@instabox-debian:~`) stays inside `debian`
+        tr.ingest_output(b"\x1b]0;root@instabox-debian: ~\x07", now);
+        assert_eq!(tr.active_instabox.as_deref(), Some("debian"));
+        assert_eq!(
+            tr.pending_osc_cwd.take().as_deref(),
+            Some("instabox://debian/root")
+        );
+
+        // 4. User exits SSH back to local prompt `daniel@daniel-laptop:~/projects`
+        tr.ingest_output(b"\x1b]2;daniel@daniel-laptop:~/projects\x07", now);
         assert_eq!(tr.active_instabox, None);
+    }
+
+    #[test]
+    fn detects_preexec_osc_title_for_custom_hostname_box() {
+        let now = Instant::now();
+        let mut tr = ClaudeTracker::new(None, "/data/home".to_string());
+        tr.local_hostname = "my-pc".to_string();
+
+        // Local Oh-My-Zsh `preexec` emits `\e]2;instabox ssh workbox\a`
+        tr.ingest_output(b"\x1b]2;instabox ssh workbox\x07", now);
+        assert_eq!(tr.active_instabox.as_deref(), Some("workbox"));
+        assert_eq!(
+            tr.pending_osc_cwd.take().as_deref(),
+            Some("instabox://workbox/data/home")
+        );
     }
 }

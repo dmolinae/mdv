@@ -1615,7 +1615,7 @@
           <div class="mdv-bp-item${active ? ' is-selected' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-bp-idx="${idx}" data-kind="${escapeHtmlAttr(b.kind || 'default')}">
             <span class="mdv-bp-brand">${renderBrowserBrandSvg(b.kind)}</span>
             <span class="mdv-bp-name-wrap">
-              <span class="mdv-bp-name">${escapeHtml(b.name)}</span>
+              <span class="mdv-bp-name">${escapeHtmlText(b.name)}</span>
               ${prefBadge}
             </span>
             <span class="mdv-bp-right">
@@ -2385,11 +2385,11 @@
       const btn = tp.setHomeBtnEl;
       if (!btn) continue;
       const isTaskTerm = Boolean(tp.taskMeta || tp.worktreeMeta);
-      const isActiveTerm = id === focusedTermPaneId && !tp.isHidden;
+      const isActiveOrIbx = (id === focusedTermPaneId || Boolean(tp.instabox)) && !tp.isHidden;
       const termDir = tp.liveCwd || tp.cwd || '';
       const termNorm = normalizeComparablePath(termDir);
       const shouldShow =
-        isActiveTerm &&
+        isActiveOrIbx &&
         !isTaskTerm &&
         Boolean(termNorm) &&
         Boolean(homeNorm) &&
@@ -2406,6 +2406,7 @@
     if (!cleaned || !pane) return;
     const prevNorm = normalizeComparablePath(pane.liveCwd || pane.cwd);
     const nextNorm = normalizeComparablePath(cleaned);
+    const prevBox = pane.instabox || null;
     pane.liveCwd = cleaned;
     if (!pane.dedicatedInstabox) {
       pane.cwd = cleaned;
@@ -2417,9 +2418,17 @@
     pane.instabox = nextBox || null;
     pane.remoteCwd = nextRemote || '';
 
+    if (prevBox !== pane.instabox) {
+      pane.hasCustomOscTitle = false;
+      if (pane.instabox && !pane.dedicatedInstabox && !workspaceRestoring) {
+        showToast(`Conectado a Instabox: ☁ ${pane.instabox}`);
+      }
+    }
+
     if (pane.ibxBadgeEl) {
       if (pane.instabox) {
         pane.ibxBadgeEl.textContent = `☁ ${pane.instabox}`;
+        pane.ibxBadgeEl.title = `Sesión remota en Instabox "${pane.instabox}" (${pane.remoteCwd || '~'})`;
         pane.ibxBadgeEl.hidden = false;
       } else {
         pane.ibxBadgeEl.hidden = true;

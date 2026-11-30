@@ -869,6 +869,7 @@ enum CliBackend {
     #[cfg(windows)]
     Wsl {
         wsl_exe: PathBuf,
+        instabox_bin: String,
     },
     Unavailable,
 }
@@ -926,6 +927,51 @@ fn configure_bg_command(cmd: &mut Command) {
     }
 }
 
+#[cfg(not(windows))]
+fn prepend_bin_parent_to_std_cmd(cmd: &mut Command, bin: &Path) {
+    if let Some(parent) = bin.parent() {
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs = vec![parent.to_path_buf()];
+        dirs.extend(std::env::split_paths(&cur_path));
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn prepend_bin_parent_to_pty_cmd(cmd: &mut CommandBuilder, bin: &Path) {
+    if let Some(parent) = bin.parent() {
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs = vec![parent.to_path_buf()];
+        dirs.extend(std::env::split_paths(&cur_path));
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn build_wsl_instabox_exec_line(instabox_bin: &str, args_shell: &str) -> String {
+    let parent_dir = instabox_bin
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .filter(|d| !d.is_empty());
+    match parent_dir {
+        Some(dir) => format!(
+            "PATH={}:$HOME/.local/bin:/usr/local/bin:\"$PATH\" exec {} {}",
+            shell_single_quote(dir),
+            shell_single_quote(instabox_bin),
+            args_shell
+        ),
+        None => format!(
+            "PATH=$HOME/.local/bin:/usr/local/bin:\"$PATH\" exec {} {}",
+            shell_single_quote(instabox_bin),
+            args_shell
+        ),
+    }
+}
+
 fn detect_instabox_backend() -> CliBackend {
     #[cfg(unix)]
     {
@@ -936,10 +982,31 @@ fn detect_instabox_backend() -> CliBackend {
             }
         }
         if let Some(home) = dirs::home_dir() {
-            candidates.push(home.join(".local/bin/instabox"));
-            candidates.push(home.join(".npm-global/bin/instabox"));
-            candidates.push(home.join(".bun/bin/instabox"));
-            candidates.push(home.join(".local/share/pnpm/instabox"));
+            for rel in [
+                ".local/bin/instabox",
+                ".npm-global/bin/instabox",
+                ".bun/bin/instabox",
+                ".local/share/pnpm/instabox",
+                ".volta/bin/instabox",
+                ".asdf/shims/instabox",
+                ".local/share/mise/shims/instabox",
+                ".fnm/current/bin/instabox",
+                ".local/share/fnm/aliases/default/bin/instabox",
+            ] {
+                candidates.push(home.join(rel));
+            }
+            let nvm_nodes = home.join(".nvm/versions/node");
+            if let Ok(entries) = std::fs::read_dir(&nvm_nodes) {
+                let mut nvm_bins: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path().join("bin/instabox"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                nvm_bins.sort();
+                if let Some(newest) = nvm_bins.pop() {
+                    candidates.push(newest);
+                }
+            }
         }
         candidates.push(PathBuf::from("/usr/local/bin/instabox"));
         candidates.push(PathBuf::from("/usr/bin/instabox"));
@@ -950,20 +1017,23 @@ fn detect_instabox_backend() -> CliBackend {
             }
         }
 
-        // Check login shell PATH (e.g. nvm / fnm / mise initialized in ~/.bashrc or ~/.zshrc)
-        let mut probe = Command::new("bash");
-        probe.args(["-lc", "command -v instabox"]);
-        configure_bg_command(&mut probe);
-        if let Ok(out) = probe.output() {
-            if out.status.success() {
-                let found = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .last()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !found.is_empty() && Path::new(&found).is_file() {
-                    return CliBackend::Native(PathBuf::from(found));
+        // Check interactive login shell PATH (covers ~/.zshrc / ~/.bashrc nvm/fnm/mise setups)
+        let user_shell = std::env::var("SHELL").unwrap_or_else(|_| "bash".to_string());
+        for (sh_bin, sh_flag) in [(user_shell.as_str(), "-lic"), ("bash", "-lic"), ("bash", "-lc")] {
+            let mut probe = Command::new(sh_bin);
+            probe.args([sh_flag, "command -v instabox"]);
+            configure_bg_command(&mut probe);
+            if let Ok(out) = probe.output() {
+                if out.status.success() {
+                    let found = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .rev()
+                        .map(str::trim)
+                        .find(|l| l.starts_with('/') && Path::new(l).is_file())
+                        .map(PathBuf::from);
+                    if let Some(bin_p) = found {
+                        return CliBackend::Native(bin_p);
+                    }
                 }
             }
         }
@@ -984,10 +1054,13 @@ fn detect_instabox_backend() -> CliBackend {
         }
         if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
             candidates.push(PathBuf::from(&localappdata).join(r"pnpm\instabox.cmd"));
+            candidates.push(PathBuf::from(&localappdata).join(r"Volta\bin\instabox.exe"));
         }
         if let Some(home) = dirs::home_dir() {
             candidates.push(home.join(r".bun\bin\instabox.exe"));
             candidates.push(home.join(r".local\bin\instabox.exe"));
+            candidates.push(home.join(r"scoop\shims\instabox.cmd"));
+            candidates.push(home.join(r"scoop\shims\instabox.exe"));
         }
         for c in candidates {
             if c.is_file() {
@@ -997,12 +1070,36 @@ fn detect_instabox_backend() -> CliBackend {
 
         let wsl_exe = PathBuf::from(r"C:\Windows\System32\wsl.exe");
         if wsl_exe.is_file() {
+            // Fast POSIX scan across common WSL2 Node/Bun/user bin dirs + nvm + interactive $SHELL fallback
+            // (`bash -lc` alone skips `~/.bashrc` after `case $- in *i*)` and never reads `~/.zshrc`!).
+            let probe_script = concat!(
+                "for d in \"$HOME/.local/bin\" \"$HOME/.npm-global/bin\" \"$HOME/.bun/bin\" ",
+                "\"$HOME/.local/share/pnpm\" \"$HOME/.volta/bin\" \"$HOME/.asdf/shims\" ",
+                "\"$HOME/.local/share/mise/shims\" \"$HOME/.fnm/current/bin\" ",
+                "\"$HOME/.local/share/fnm/aliases/default/bin\" /usr/local/bin /usr/bin; do ",
+                "if [ -x \"$d/instabox\" ]; then printf '%s\\n' \"$d/instabox\"; exit 0; fi; done; ",
+                "LAST_NVM=''; for p in \"$HOME\"/.nvm/versions/node/*/bin/instabox; do ",
+                "if [ -x \"$p\" ]; then LAST_NVM=\"$p\"; fi; done; ",
+                "if [ -n \"$LAST_NVM\" ]; then printf '%s\\n' \"$LAST_NVM\"; exit 0; fi; ",
+                "command -v instabox 2>/dev/null && exit 0; ",
+                "\"${SHELL:-bash}\" -lic 'command -v instabox' 2>/dev/null"
+            );
             let mut probe = Command::new(&wsl_exe);
-            probe.args(["--", "bash", "-lc", "command -v instabox >/dev/null 2>&1"]);
+            probe.args(["--", "sh", "-c", probe_script]);
             configure_bg_command(&mut probe);
-            if let Ok(status) = probe.status() {
-                if status.success() {
-                    return CliBackend::Wsl { wsl_exe };
+            if let Ok(out) = probe.output() {
+                if out.status.success() {
+                    if let Some(found) = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .rev()
+                        .map(|l| l.trim().trim_end_matches('\r'))
+                        .find(|l| l.starts_with('/'))
+                    {
+                        return CliBackend::Wsl {
+                            wsl_exe,
+                            instabox_bin: found.to_string(),
+                        };
+                    }
                 }
             }
         }
@@ -1241,19 +1338,24 @@ impl InstaboxBridge {
                 #[cfg(not(windows))]
                 {
                     let mut c = Command::new(bin);
+                    prepend_bin_parent_to_std_cmd(&mut c, bin);
                     c.args(["ssh", box_name, "--", "python3", "-u", "-c", &py_boot]);
                     c
                 }
             }
             #[cfg(windows)]
-            CliBackend::Wsl { wsl_exe } => {
+            CliBackend::Wsl {
+                wsl_exe,
+                instabox_bin,
+            } => {
                 let mut c = Command::new(wsl_exe);
-                let shell_cmd = format!(
-                    "exec instabox ssh {} -- python3 -u -c {}",
+                let args_shell = format!(
+                    "ssh {} -- python3 -u -c {}",
                     shell_single_quote(box_name),
                     shell_single_quote(&py_boot)
                 );
-                c.args(["--", "bash", "-lc", &shell_cmd]);
+                let shell_cmd = build_wsl_instabox_exec_line(instabox_bin, &args_shell);
+                c.args(["--", "sh", "-c", &shell_cmd]);
                 c
             }
             CliBackend::Unavailable => {
@@ -1507,11 +1609,17 @@ impl InstaboxManager {
         if let Ok(mut guard) = self.backend.lock() {
             if !force_recheck {
                 if let Some(ref cached) = *guard {
-                    return cached.clone();
+                    if !matches!(cached, CliBackend::Unavailable) {
+                        return cached.clone();
+                    }
                 }
             }
             let detected = detect_instabox_backend();
-            *guard = Some(detected.clone());
+            if !matches!(detected, CliBackend::Unavailable) {
+                *guard = Some(detected.clone());
+            } else {
+                *guard = None;
+            }
             detected
         } else {
             detect_instabox_backend()
@@ -1556,14 +1664,19 @@ impl InstaboxManager {
                 #[cfg(not(windows))]
                 {
                     let mut c = Command::new(bin);
+                    prepend_bin_parent_to_std_cmd(&mut c, bin);
                     c.args(["ls", "--json"]);
                     c
                 }
             }
             #[cfg(windows)]
-            CliBackend::Wsl { ref wsl_exe } => {
+            CliBackend::Wsl {
+                ref wsl_exe,
+                ref instabox_bin,
+            } => {
                 let mut c = Command::new(wsl_exe);
-                c.args(["--", "bash", "-lc", "instabox ls --json"]);
+                let shell_cmd = build_wsl_instabox_exec_line(instabox_bin, "ls --json");
+                c.args(["--", "sh", "-c", &shell_cmd]);
                 c
             }
             CliBackend::Unavailable => {
@@ -1658,7 +1771,8 @@ impl InstaboxManager {
                 }
                 #[cfg(not(windows))]
                 {
-                    let mut cmd = CommandBuilder::new(bin);
+                    let mut cmd = CommandBuilder::new(&bin);
+                    prepend_bin_parent_to_pty_cmd(&mut cmd, &bin);
                     cmd.args(["ssh", box_name]);
                     if let Some(home) = dirs::home_dir().filter(|p| p.is_dir()) {
                         cmd.cwd(home);
@@ -1669,20 +1783,20 @@ impl InstaboxManager {
                 }
             }
             #[cfg(windows)]
-            CliBackend::Wsl { wsl_exe } => {
+            CliBackend::Wsl {
+                wsl_exe,
+                instabox_bin,
+            } => {
                 let safe_cwd = dirs::home_dir()
                     .filter(|p| p.is_dir())
                     .unwrap_or_else(|| PathBuf::from(r"C:\"));
                 let mut cmd = CommandBuilder::new(wsl_exe);
                 cmd.cwd(safe_cwd);
-                cmd.args([
-                    "--cd",
-                    "~",
-                    "--",
-                    "bash",
-                    "-lc",
-                    &format!("exec instabox ssh {}", shell_single_quote(box_name)),
-                ]);
+                let shell_cmd = build_wsl_instabox_exec_line(
+                    &instabox_bin,
+                    &format!("ssh {}", shell_single_quote(box_name)),
+                );
+                cmd.args(["--cd", "~", "--", "sh", "-c", &shell_cmd]);
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("COLORTERM", "truecolor");
                 Some(cmd)

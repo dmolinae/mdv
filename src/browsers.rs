@@ -115,6 +115,20 @@ fn canonical_dedup_key(path: &Path) -> String {
     }
 }
 
+fn is_valid_browser_executable(exe_path: &Path) -> bool {
+    if exe_path.is_file() {
+        return true;
+    }
+    // Windows Store / MSIX App Execution Aliases in `%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe`
+    // are `IO_REPARSE_TAG_APPEXECLINK` reparse points where `is_file()` fails traversal even though
+    // `Command::new` launches them natively and `symlink_metadata` succeeds!
+    let path_low = exe_path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if path_low.contains("/microsoft/windowsapps/") && path_low.ends_with(".exe") {
+        return fs::symlink_metadata(exe_path).is_ok();
+    }
+    false
+}
+
 fn push_browser_candidate(
     list: &mut Vec<DetectedBrowser>,
     seen_paths: &mut HashSet<String>,
@@ -125,7 +139,7 @@ fn push_browser_candidate(
     private_flag: Option<&'static str>,
     exe_path: PathBuf,
 ) {
-    if !exe_path.is_file() {
+    if !is_valid_browser_executable(&exe_path) {
         return;
     }
     let key = canonical_dedup_key(&exe_path);
@@ -159,9 +173,46 @@ fn push_browser_candidate(
     });
 }
 
-#[cfg(windows)]
-fn extract_exe_from_command_line(cmd_raw: &str) -> Option<PathBuf> {
-    let trimmed = cmd_raw.trim();
+fn expand_percent_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut rest = raw;
+    while let Some(open_idx) = rest.find('%') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        if let Some(close_idx) = after_open.find('%') {
+            let var_name = &after_open[..close_idx];
+            if !var_name.is_empty() && !var_name.contains(['\\', '/', ' ']) {
+                let resolved = std::env::var(var_name).ok().or_else(|| {
+                    std::env::vars()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(var_name))
+                        .map(|(_, v)| v)
+                });
+                if let Some(val) = resolved {
+                    out.push_str(&val);
+                    rest = &after_open[close_idx + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after_open[close_idx + 1..];
+        } else {
+            out.push('%');
+            out.push_str(after_open);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_win_command_exe_str(cmd_raw: &str) -> Option<String> {
+    let expanded = expand_percent_env_vars(cmd_raw.trim());
+    let trimmed = expanded.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -175,15 +226,21 @@ fn extract_exe_from_command_line(cmd_raw: &str) -> Option<PathBuf> {
             trimmed.split_whitespace().next()?
         }
     };
-    let p = PathBuf::from(exe_str.trim());
-    let fname = p
+    let clean = exe_str.trim().to_string();
+    let fname = Path::new(&clean)
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if fname.is_empty() || fname == "iexplore.exe" {
+    if fname.is_empty() || fname == "iexplore.exe" || fname == "mdv.exe" {
         return None;
     }
-    p.is_file().then_some(p)
+    Some(clean)
+}
+
+#[cfg(windows)]
+fn extract_exe_from_command_line(cmd_raw: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(parse_win_command_exe_str(cmd_raw)?);
+    is_valid_browser_executable(&p).then_some(p)
 }
 
 #[cfg(windows)]
@@ -277,66 +334,103 @@ fn discover_windows_registry_browsers(
     }
 
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        let base_path = r"SOFTWARE\Clients\StartMenuInternet";
-        let wbase = to_wide(base_path);
-        unsafe {
-            let mut hk_base: isize = 0;
-            if RegOpenKeyExW(root, wbase.as_ptr(), 0, KEY_READ, &mut hk_base) != 0 {
-                continue;
-            }
-            let mut idx: u32 = 0;
-            loop {
-                let mut name_buf = [0u16; 260];
-                let mut name_len: u32 = name_buf.len() as u32;
-                let res = RegEnumKeyExW(
-                    hk_base,
-                    idx,
-                    name_buf.as_mut_ptr(),
-                    &mut name_len,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
-                if res != 0 {
-                    break;
+        for base_path in [
+            r"SOFTWARE\Clients\StartMenuInternet",
+            r"SOFTWARE\WOW6432Node\Clients\StartMenuInternet",
+        ] {
+            let wbase = to_wide(base_path);
+            unsafe {
+                let mut hk_base: isize = 0;
+                if RegOpenKeyExW(root, wbase.as_ptr(), 0, KEY_READ, &mut hk_base) != 0 {
+                    continue;
                 }
-                idx += 1;
-                let sub_name = std::ffi::OsString::from_wide(&name_buf[..name_len as usize])
-                    .to_string_lossy()
-                    .to_string();
-                let cmd_subkey = format!(r"{}\{}\shell\open\command", base_path, sub_name);
-                let Some(cmd_raw) = read_default_reg_str(root, &cmd_subkey) else {
-                    continue;
-                };
-                let Some(exe_path) = extract_exe_from_command_line(&cmd_raw) else {
-                    continue;
-                };
-                let title_subkey = format!(r"{}\{}", base_path, sub_name);
-                let reg_label = read_default_reg_str(root, &title_subkey);
-                let hint = format!(
-                    "{} {} {}",
-                    reg_label.as_deref().unwrap_or(""),
-                    sub_name,
-                    exe_path.to_string_lossy()
-                );
-                let (kind, priv_flag, classified_name) = classify_browser_exe(&hint);
-                let display_name = reg_label
-                    .as_deref()
-                    .filter(|s| !s.is_empty() && !s.ends_with(".exe"))
-                    .unwrap_or(classified_name);
-                push_browser_candidate(
-                    list,
-                    seen_paths,
-                    used_ids,
-                    kind,
-                    Some(display_name),
-                    kind,
-                    priv_flag,
-                    exe_path,
-                );
+                let mut idx: u32 = 0;
+                loop {
+                    let mut name_buf = [0u16; 260];
+                    let mut name_len: u32 = name_buf.len() as u32;
+                    let res = RegEnumKeyExW(
+                        hk_base,
+                        idx,
+                        name_buf.as_mut_ptr(),
+                        &mut name_len,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                    if res != 0 {
+                        break;
+                    }
+                    idx += 1;
+                    let sub_name = std::ffi::OsString::from_wide(&name_buf[..name_len as usize])
+                        .to_string_lossy()
+                        .to_string();
+                    let cmd_subkey = format!(r"{}\{}\shell\open\command", base_path, sub_name);
+                    let Some(cmd_raw) = read_default_reg_str(root, &cmd_subkey) else {
+                        continue;
+                    };
+                    let Some(exe_path) = extract_exe_from_command_line(&cmd_raw) else {
+                        continue;
+                    };
+                    let title_subkey = format!(r"{}\{}", base_path, sub_name);
+                    let reg_label = read_default_reg_str(root, &title_subkey);
+                    let hint = format!(
+                        "{} {} {}",
+                        reg_label.as_deref().unwrap_or(""),
+                        sub_name,
+                        exe_path.to_string_lossy()
+                    );
+                    let (kind, priv_flag, classified_name) = classify_browser_exe(&hint);
+                    let display_name = reg_label
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && !s.ends_with(".exe"))
+                        .unwrap_or(classified_name);
+                    push_browser_candidate(
+                        list,
+                        seen_paths,
+                        used_ids,
+                        kind,
+                        Some(display_name),
+                        kind,
+                        priv_flag,
+                        exe_path,
+                    );
+                }
+                let _ = RegCloseKey(hk_base);
             }
-            let _ = RegCloseKey(hk_base);
+        }
+
+        // Also check Windows `App Paths` for browsers that don't populate StartMenuInternet
+        for (exe_key, pref_id, disp_name, kind, priv_flag) in [
+            ("chrome.exe", "chrome", "Google Chrome", "chrome", Some("--incognito")),
+            ("brave.exe", "brave", "Brave", "brave", Some("--incognito")),
+            ("firefox.exe", "firefox", "Mozilla Firefox", "firefox", Some("-private-window")),
+            ("zen.exe", "zen", "Zen Browser", "zen", Some("-private-window")),
+            ("msedge.exe", "edge", "Microsoft Edge", "edge", Some("--inprivate")),
+            ("vivaldi.exe", "vivaldi", "Vivaldi", "vivaldi", Some("--incognito")),
+            ("opera.exe", "opera", "Opera", "opera", Some("--private")),
+            ("librewolf.exe", "librewolf", "LibreWolf", "firefox", Some("-private-window")),
+            ("floorp.exe", "floorp", "Floorp", "firefox", Some("-private-window")),
+            ("waterfox.exe", "waterfox", "Waterfox", "firefox", Some("-private-window")),
+        ] {
+            let subkey = format!(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}",
+                exe_key
+            );
+            if let Some(raw_val) = unsafe { read_default_reg_str(root, &subkey) } {
+                if let Some(exe_path) = extract_exe_from_command_line(&raw_val) {
+                    push_browser_candidate(
+                        list,
+                        seen_paths,
+                        used_ids,
+                        pref_id,
+                        Some(disp_name),
+                        kind,
+                        priv_flag,
+                        exe_path,
+                    );
+                }
+            }
         }
     }
 }
@@ -346,22 +440,100 @@ fn known_windows_rel_specs() -> &'static [(&'static str, &'static str, &'static 
     &[
         ("chrome", "Google Chrome", "chrome", Some("--incognito"), r"Google\Chrome\Application\chrome.exe"),
         ("brave", "Brave", "brave", Some("--incognito"), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ("brave", "Brave", "brave", Some("--incognito"), r"Programs\BraveSoftware\Brave-Browser\Application\brave.exe"),
         ("firefox", "Mozilla Firefox", "firefox", Some("-private-window"), r"Mozilla Firefox\firefox.exe"),
+        ("firefox", "Mozilla Firefox", "firefox", Some("-private-window"), r"Programs\Mozilla Firefox\firefox.exe"),
         ("firefox-dev", "Firefox Developer Edition", "firefox", Some("-private-window"), r"Firefox Developer Edition\firefox.exe"),
+        ("firefox-dev", "Firefox Developer Edition", "firefox", Some("-private-window"), r"Programs\Firefox Developer Edition\firefox.exe"),
         ("zen", "Zen Browser", "zen", Some("-private-window"), r"Zen Browser\zen.exe"),
+        ("zen", "Zen Browser", "zen", Some("-private-window"), r"Programs\Zen Browser\zen.exe"),
         ("edge", "Microsoft Edge", "edge", Some("--inprivate"), r"Microsoft\Edge\Application\msedge.exe"),
         ("arc", "Arc", "arc", Some("--incognito"), r"Arc\Arc.exe"),
         ("vivaldi", "Vivaldi", "vivaldi", Some("--incognito"), r"Vivaldi\Application\vivaldi.exe"),
+        ("vivaldi", "Vivaldi", "vivaldi", Some("--incognito"), r"Programs\Vivaldi\Application\vivaldi.exe"),
         ("opera-gx", "Opera GX", "opera-gx", Some("--private"), r"Programs\Opera GX\opera.exe"),
+        ("opera-gx", "Opera GX", "opera-gx", Some("--private"), r"Programs\Opera GX\launcher.exe"),
         ("opera-gx", "Opera GX", "opera-gx", Some("--private"), r"Opera GX\launcher.exe"),
         ("opera", "Opera", "opera", Some("--private"), r"Programs\Opera\opera.exe"),
+        ("opera", "Opera", "opera", Some("--private"), r"Programs\Opera\launcher.exe"),
         ("opera", "Opera", "opera", Some("--private"), r"Opera\launcher.exe"),
         ("librewolf", "LibreWolf", "firefox", Some("-private-window"), r"LibreWolf\librewolf.exe"),
+        ("librewolf", "LibreWolf", "firefox", Some("-private-window"), r"Programs\LibreWolf\librewolf.exe"),
         ("floorp", "Floorp", "firefox", Some("-private-window"), r"Ablaze Floorp\floorp.exe"),
+        ("floorp", "Floorp", "firefox", Some("-private-window"), r"Programs\Floorp\floorp.exe"),
         ("waterfox", "Waterfox", "firefox", Some("-private-window"), r"Waterfox\waterfox.exe"),
+        ("waterfox", "Waterfox", "firefox", Some("-private-window"), r"Programs\Waterfox\waterfox.exe"),
         ("chrome-canary", "Google Chrome Canary", "chrome", Some("--incognito"), r"Google\Chrome SxS\Application\chrome.exe"),
         ("chromium", "Chromium", "chromium", Some("--incognito"), r"Chromium\Application\chrome.exe"),
     ]
+}
+
+#[cfg(unix)]
+fn discover_wsl_registry_browsers(
+    list: &mut Vec<DetectedBrowser>,
+    seen_paths: &mut HashSet<String>,
+    used_ids: &mut HashSet<String>,
+) {
+    let reg_exe = [
+        "/mnt/c/Windows/System32/reg.exe",
+        "/mnt/c/WINDOWS/system32/reg.exe",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|p| p.is_file());
+    let Some(reg_bin) = reg_exe else {
+        return;
+    };
+
+    for reg_root in [
+        r"HKCU\SOFTWARE\Clients\StartMenuInternet",
+        r"HKLM\SOFTWARE\Clients\StartMenuInternet",
+        r"HKLM\SOFTWARE\WOW6432Node\Clients\StartMenuInternet",
+    ] {
+        let mut cmd = Command::new(reg_bin);
+        cmd.args(["query", reg_root, "/s"]);
+        if Path::new("/mnt/c").is_dir() {
+            cmd.current_dir("/mnt/c");
+        }
+        cmd.stdin(Stdio::null()).stderr(Stdio::null());
+        let Ok(out) = cmd.output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut in_open_cmd = false;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("HKEY_") {
+                in_open_cmd = line.to_ascii_lowercase().ends_with(r"\shell\open\command");
+                continue;
+            }
+            if in_open_cmd && line.contains("REG_") {
+                if let Some((_, val_part)) = line.split_once("REG_SZ").or_else(|| line.split_once("REG_EXPAND_SZ")) {
+                    if let Some(win_exe_str) = parse_win_command_exe_str(val_part) {
+                        if let Some(wsl_p) = crate::win_path_to_wsl(&win_exe_str) {
+                            let (kind, priv_flag, classified_name) = classify_browser_exe(&win_exe_str);
+                            push_browser_candidate(
+                                list,
+                                seen_paths,
+                                used_ids,
+                                kind,
+                                Some(classified_name),
+                                kind,
+                                priv_flag,
+                                wsl_p,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn discover_installed_browsers() -> Vec<DetectedBrowser> {
@@ -395,17 +567,24 @@ fn discover_installed_browsers() -> Vec<DetectedBrowser> {
             }
         }
         if let Some(home) = dirs::home_dir() {
-            let win_apps_arc = home.join(r"AppData\Local\Microsoft\WindowsApps\Arc.exe");
-            push_browser_candidate(
-                &mut list,
-                &mut seen_paths,
-                &mut used_ids,
-                "arc",
-                Some("Arc"),
-                "arc",
-                Some("--incognito"),
-                win_apps_arc,
-            );
+            for (alias_exe, id, name, kind, priv_flag) in [
+                ("Arc.exe", "arc", "Arc", "arc", Some("--incognito")),
+                ("firefox.exe", "firefox", "Mozilla Firefox", "firefox", Some("-private-window")),
+                ("brave.exe", "brave", "Brave", "brave", Some("--incognito")),
+                ("opera.exe", "opera", "Opera", "opera", Some("--private")),
+            ] {
+                let alias_p = home.join(r"AppData\Local\Microsoft\WindowsApps").join(alias_exe);
+                push_browser_candidate(
+                    &mut list,
+                    &mut seen_paths,
+                    &mut used_ids,
+                    id,
+                    Some(name),
+                    kind,
+                    priv_flag,
+                    alias_p,
+                );
+            }
             for (id, name, kind, priv_flag, scoop_rel) in [
                 ("firefox", "Mozilla Firefox (Scoop)", "firefox", Some("-private-window"), r"scoop\apps\firefox\current\firefox.exe"),
                 ("zen", "Zen Browser (Scoop)", "zen", Some("-private-window"), r"scoop\apps\zen-browser\current\zen.exe"),
@@ -435,10 +614,23 @@ fn discover_installed_browsers() -> Vec<DetectedBrowser> {
         // 1. When running inside WSL2, detect Windows host browsers first!
         if Path::new("/mnt/c").is_dir() {
             let mut wsl_win_bases: Vec<PathBuf> = Vec::new();
+            let mut wsl_user_homes: Vec<PathBuf> = Vec::new();
             for fixed in ["/mnt/c/Program Files", "/mnt/c/Program Files (x86)"] {
                 let p = PathBuf::from(fixed);
                 if p.is_dir() {
                     wsl_win_bases.push(p);
+                }
+            }
+            if let Some(win_local) = crate::get_windows_localappdata() {
+                if let Some(local_wsl) = crate::win_path_to_wsl(&win_local) {
+                    if local_wsl.is_dir() && !wsl_win_bases.contains(&local_wsl) {
+                        wsl_win_bases.push(local_wsl.clone());
+                    }
+                    if let Some(u_home) = local_wsl.parent().and_then(|p| p.parent()) {
+                        if u_home.is_dir() {
+                            wsl_user_homes.push(u_home.to_path_buf());
+                        }
+                    }
                 }
             }
             if let Ok(users) = fs::read_dir("/mnt/c/Users") {
@@ -450,19 +642,35 @@ fn discover_installed_browsers() -> Vec<DetectedBrowser> {
                     ) {
                         continue;
                     }
-                    let local_app = entry.path().join("AppData/Local");
-                    if local_app.is_dir() {
-                        wsl_win_bases.push(local_app.clone());
-                        let arc_app = local_app.join("Microsoft/WindowsApps/Arc.exe");
+                    let u_path = entry.path();
+                    if !wsl_user_homes.contains(&u_path) {
+                        wsl_user_homes.push(u_path.clone());
+                    }
+                    let local_app = u_path.join("AppData/Local");
+                    if local_app.is_dir() && !wsl_win_bases.contains(&local_app) {
+                        wsl_win_bases.push(local_app);
+                    }
+                }
+            }
+
+            for base in &wsl_win_bases {
+                let win_apps = base.join("Microsoft/WindowsApps");
+                if win_apps.is_dir() {
+                    for (alias_exe, id, name, kind, priv_flag) in [
+                        ("Arc.exe", "arc", "Arc", "arc", Some("--incognito")),
+                        ("firefox.exe", "firefox", "Mozilla Firefox", "firefox", Some("-private-window")),
+                        ("brave.exe", "brave", "Brave", "brave", Some("--incognito")),
+                        ("opera.exe", "opera", "Opera", "opera", Some("--private")),
+                    ] {
                         push_browser_candidate(
                             &mut list,
                             &mut seen_paths,
                             &mut used_ids,
-                            "arc",
-                            Some("Arc"),
-                            "arc",
-                            Some("--incognito"),
-                            arc_app,
+                            id,
+                            Some(name),
+                            kind,
+                            priv_flag,
+                            win_apps.join(alias_exe),
                         );
                     }
                 }
@@ -483,6 +691,29 @@ fn discover_installed_browsers() -> Vec<DetectedBrowser> {
                     );
                 }
             }
+
+            for u_home in &wsl_user_homes {
+                for (id, name, kind, priv_flag, scoop_rel) in [
+                    ("firefox", "Mozilla Firefox (Scoop)", "firefox", Some("-private-window"), "scoop/apps/firefox/current/firefox.exe"),
+                    ("zen", "Zen Browser (Scoop)", "zen", Some("-private-window"), "scoop/apps/zen-browser/current/zen.exe"),
+                    ("brave", "Brave (Scoop)", "brave", Some("--incognito"), "scoop/apps/brave/current/brave.exe"),
+                    ("googlechrome", "Google Chrome (Scoop)", "chrome", Some("--incognito"), "scoop/apps/googlechrome/current/chrome.exe"),
+                    ("vivaldi", "Vivaldi (Scoop)", "vivaldi", Some("--incognito"), "scoop/apps/vivaldi/current/Application/vivaldi.exe"),
+                ] {
+                    push_browser_candidate(
+                        &mut list,
+                        &mut seen_paths,
+                        &mut used_ids,
+                        id,
+                        Some(name),
+                        kind,
+                        priv_flag,
+                        u_home.join(scoop_rel),
+                    );
+                }
+            }
+
+            discover_wsl_registry_browsers(&mut list, &mut seen_paths, &mut used_ids);
         }
 
         // 2. macOS `/Applications/*.app`
@@ -530,6 +761,7 @@ fn discover_installed_browsers() -> Vec<DetectedBrowser> {
             "/usr/local/bin",
             "/snap/bin",
             "/var/lib/flatpak/exports/bin",
+            "/run/current-system/sw/bin",
         ] {
             let p = PathBuf::from(extra);
             if p.is_dir() && !search_dirs.contains(&p) {
@@ -537,9 +769,15 @@ fn discover_installed_browsers() -> Vec<DetectedBrowser> {
             }
         }
         if let Some(home) = dirs::home_dir() {
-            let local_bin = home.join(".local/bin");
-            if local_bin.is_dir() && !search_dirs.contains(&local_bin) {
-                search_dirs.push(local_bin);
+            for rel in [
+                ".local/bin",
+                ".local/share/flatpak/exports/bin",
+                ".nix-profile/bin",
+            ] {
+                let p = home.join(rel);
+                if p.is_dir() && !search_dirs.contains(&p) {
+                    search_dirs.push(p);
+                }
             }
         }
 
@@ -549,21 +787,21 @@ fn discover_installed_browsers() -> Vec<DetectedBrowser> {
                 "Google Chrome",
                 "chrome",
                 Some("--incognito"),
-                &["google-chrome-stable", "google-chrome"],
+                &["google-chrome-stable", "google-chrome", "com.google.Chrome"],
             ),
             (
                 "brave",
                 "Brave",
                 "brave",
                 Some("--incognito"),
-                &["brave-browser-stable", "brave-browser", "brave"],
+                &["brave-browser-stable", "brave-browser", "brave", "com.brave.Browser"],
             ),
             (
                 "firefox",
                 "Mozilla Firefox",
                 "firefox",
                 Some("-private-window"),
-                &["firefox", "firefox-esr"],
+                &["firefox", "firefox-esr", "org.mozilla.firefox"],
             ),
             (
                 "zen",
@@ -577,29 +815,42 @@ fn discover_installed_browsers() -> Vec<DetectedBrowser> {
                 "Microsoft Edge",
                 "edge",
                 Some("--inprivate"),
-                &["microsoft-edge-stable", "microsoft-edge"],
+                &["microsoft-edge-stable", "microsoft-edge", "com.microsoft.Edge"],
             ),
             (
                 "vivaldi",
                 "Vivaldi",
                 "vivaldi",
                 Some("--incognito"),
-                &["vivaldi-stable", "vivaldi"],
+                &["vivaldi-stable", "vivaldi", "com.vivaldi.Vivaldi"],
             ),
-            ("opera", "Opera", "opera", Some("--private"), &["opera"]),
+            (
+                "opera",
+                "Opera",
+                "opera",
+                Some("--private"),
+                &["opera", "com.opera.Opera"],
+            ),
             (
                 "librewolf",
                 "LibreWolf",
                 "firefox",
                 Some("-private-window"),
-                &["librewolf"],
+                &["librewolf", "io.gitlab.librewolf-community"],
+            ),
+            (
+                "floorp",
+                "Floorp",
+                "firefox",
+                Some("-private-window"),
+                &["floorp", "one.ablaze.floorp"],
             ),
             (
                 "chromium",
                 "Chromium",
                 "chromium",
                 Some("--incognito"),
-                &["chromium", "chromium-browser"],
+                &["chromium", "chromium-browser", "org.chromium.Chromium"],
             ),
         ];
 
@@ -800,5 +1051,14 @@ mod tests {
         assert_eq!(kind, "brave");
         assert_eq!(priv_flag, Some("--incognito"));
         assert_eq!(name, "Brave");
+
+        std::env::set_var("MDV_TEST_BROWSER_DIR", r"C:\Users\Test\AppData\Local");
+        let parsed = parse_win_command_exe_str(
+            r#""%MDV_TEST_BROWSER_DIR%\Programs\Zen Browser\zen.exe" -osint -url "%1""#,
+        );
+        assert_eq!(
+            parsed.as_deref(),
+            Some(r"C:\Users\Test\AppData\Local\Programs\Zen Browser\zen.exe")
+        );
     }
 }

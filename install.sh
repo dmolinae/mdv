@@ -17,6 +17,9 @@ err()   { printf "${RED}✗${NC} %s\n" "$*" >&2; exit 1; }
 
 mkdir -p "$BIN_DIR"
 
+# Detener demonios previos de mdv en segundo plano para que al abrir tras actualizar se cargue el nuevo binario
+pkill -f 'mdv .*--server-child' 2>/dev/null || true
+
 if [[ "${1:-}" == "--local" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   command -v cargo >/dev/null 2>&1 || err "Modo --local requiere Rust/Cargo instalado."
