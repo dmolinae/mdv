@@ -4218,12 +4218,18 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   background: rgba(56, 189, 248, 0.14);
   border: 1px solid rgba(56, 189, 248, 0.36);
   color: #38bdf8;
+  font-family: inherit;
   font-size: 0.67rem;
   font-weight: 650;
   display: inline-flex;
   align-items: center;
   gap: 3px;
   flex-shrink: 0;
+  cursor: pointer;
+}
+
+.mdv-term-ibx-badge:hover {
+  background: rgba(56, 189, 248, 0.24);
 }
 
 [data-theme="light"] .mdv-term-ibx-badge {

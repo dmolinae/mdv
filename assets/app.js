@@ -1343,6 +1343,7 @@
                       <strong>${escapeHtmlAttr(b.name)}</strong>
                       <small>${escapeHtmlAttr(b.status)}</small>
                     </button>
+                    <button type="button" class="mdv-mini-btn" data-select-home="instabox://${escapeHtmlAttr(b.name)}/~" title="Usar Home (~) de ${escapeHtmlAttr(b.name)}">🏠 Home</button>
                     <button type="button" class="mdv-mini-btn" data-open-ibx-term="${escapeHtmlAttr(b.name)}" title="Abrir terminal SSH en ${escapeHtmlAttr(b.name)}">&gt;_</button>
                   </div>
                   ${subHtml}
@@ -2257,7 +2258,7 @@
         const tip = taskMeta.status ? `Estado en ClickUp: ${taskMeta.status}` : taskMeta.code;
         leftBadge = `<span class="mdv-term-task-badge" data-pane-task-badge${colorStyleAttr} title="${escapeHtmlAttr(tip)}">${escapeHtmlAttr(taskMeta.code)}</span>`;
       }
-      const ibxBadge = `<span class="mdv-term-ibx-badge" data-pane-ibx-badge${instaboxName ? '' : ' hidden'}>☁ ${escapeHtmlAttr(instaboxName || '')}</span>`;
+      const ibxBadge = `<button type="button" class="mdv-term-ibx-badge" data-pane-ibx-badge="${id}"${instaboxName ? '' : ' hidden'}>☁ ${escapeHtmlAttr(instaboxName || '')}</button>`;
       const setHomeBtn =
         !taskMeta && !worktreeMeta
           ? `<button type="button" class="mdv-pane-btn mdv-set-home-btn" data-pane-set-home="${id}" hidden title="Establecer este directorio como nuevo Home de Markdown"><svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 7.5 8 2.6l5.8 4.9"/><path d="M4.2 6.7v6.3h7.6V6.7"/></svg><span>Nuevo Home</span></button>`
@@ -2450,6 +2451,76 @@
     refreshSetHomeButtons();
     if (prevNorm !== nextNorm) {
       scheduleSaveWorkspaceState();
+    }
+  }
+
+  function expandRemotePromptPathJs(rawDir, shellUser) {
+    const d = String(rawDir || '').trim();
+    const baseHome = shellUser === 'root' ? '/root' : '/data/home';
+    if (!d || d === '~') return baseHome;
+    if (d.startsWith('~/')) return `${baseHome}/${d.slice(2)}`;
+    if (d.startsWith('/')) return d;
+    return baseHome;
+  }
+
+  function scanXtermBufferForInstabox(pane, ws) {
+    if (!pane || pane.dedicatedInstabox || !pane.term?.buffer?.active) return;
+    const buf = pane.term.buffer.active;
+    const maxRow = Math.min(buf.length - 1, (buf.baseY || 0) + (buf.cursorY || 0));
+    const minRow = Math.max(0, maxRow - 40);
+    const localHostLow = String(initCfg.localHostname || '').trim().toLowerCase();
+
+    for (let r = maxRow; r >= minRow; r--) {
+      const lineObj = buf.getLine(r);
+      if (!lineObj) continue;
+      const line = lineObj.translateToString(true).trim();
+      if (!line) continue;
+
+      if (/^Connection to .+ closed\.$/i.test(line) || /^PS [A-Za-z]:\\/.test(line)) {
+        return;
+      }
+
+      // 1. Oh-My-Zsh Powerline / agnoster (`user@instabox-debian  ~/code/mdv `)
+      if (line.includes('\ue0b0')) {
+        const segs = line.split('\ue0b0').map((s) => s.trim());
+        const m = segs[0]?.replace(/^[➜❯•\s]+/, '').match(/^([A-Za-z0-9_.-]+)@([A-Za-z0-9_.-]+)$/);
+        if (m) {
+          const [, user, host] = m;
+          const hostLow = host.toLowerCase();
+          if (hostLow.startsWith('instabox-') && hostLow.length > 9 && hostLow !== localHostLow) {
+            const boxName = host.slice(9);
+            const rawDir = segs[1] && (segs[1] === '~' || segs[1].startsWith('~/') || segs[1].startsWith('/')) ? segs[1] : '~';
+            const remoteDir = expandRemotePromptPathJs(rawDir, user);
+            const uri = `instabox://${boxName}${remoteDir}`;
+            if (normalizeComparablePath(pane.liveCwd) !== normalizeComparablePath(uri)) {
+              updateTerminalLiveCwd(pane, uri, { instabox: boxName, remotePath: remoteDir });
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'sync_cwd', cwd: uri }));
+              }
+            }
+          }
+          return;
+        }
+      }
+
+      // 2. Classic `user@instabox-debian:~/code/mdv$` / `#` / `%`
+      const classicMatch = line.match(/^(?:\([^)]+\))?([A-Za-z0-9_.-]+)@([A-Za-z0-9_.-]+):\s*(~(?:\/[^\s$#%❯]*)?|\/[^\s$#%❯]*)\s*[$#%❯]\s*$/);
+      if (classicMatch) {
+        const [, user, host, rawDir] = classicMatch;
+        const hostLow = host.toLowerCase();
+        if (hostLow.startsWith('instabox-') && hostLow.length > 9 && hostLow !== localHostLow) {
+          const boxName = host.slice(9);
+          const remoteDir = expandRemotePromptPathJs(rawDir, user);
+          const uri = `instabox://${boxName}${remoteDir}`;
+          if (normalizeComparablePath(pane.liveCwd) !== normalizeComparablePath(uri)) {
+            updateTerminalLiveCwd(pane, uri, { instabox: boxName, remotePath: remoteDir });
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'sync_cwd', cwd: uri }));
+            }
+          }
+        }
+        return;
+      }
     }
   }
 
@@ -3698,9 +3769,19 @@
             }, 900);
           };
 
+          let ibxScanTimer = null;
+          const scheduleIbxBufferScan = (delayMs = 240) => {
+            if (pane.dedicatedInstabox) return;
+            clearTimeout(ibxScanTimer);
+            ibxScanTimer = setTimeout(() => {
+              if (!disposed) scanXtermBufferForInstabox(pane, ws);
+            }, delayMs);
+          };
+
           ws.onmessage = (ev) => {
             if (ev.data instanceof ArrayBuffer) {
               enqueuePtyOutput(ev.data);
+              scheduleIbxBufferScan(240);
               if (!shellReady) {
                 clearTimeout(readyTimer);
                 readyTimer = setTimeout(() => {
@@ -5498,6 +5579,23 @@
       e.stopPropagation();
       const file = splitOpenBtn.getAttribute('data-open-in-split');
       if (file) await splitMarkdownPane(focusedMdPaneId, 'vertical', file);
+      return;
+    }
+
+    const ibxBadgeBtn = e.target.closest('[data-pane-ibx-badge]');
+    if (ibxBadgeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const pid = ibxBadgeBtn.getAttribute('data-pane-ibx-badge');
+      const tp = pid ? termPanes.get(pid) : null;
+      if (tp?.instabox) {
+        expandedShortcutBox = tp.instabox;
+        if (!isHomeMenuOpen()) {
+          toggleHomeMenu();
+        } else {
+          renderHomePopover({ forceRefresh: false });
+        }
+      }
       return;
     }
 

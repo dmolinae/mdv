@@ -40,6 +40,16 @@ enum OscScanState {
     InOscSawEsc,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisScanState {
+    Normal,
+    SawEsc,
+    InCsi,
+    InOsc,
+    InOscSawEsc,
+    SkipOne,
+}
+
 struct ClaudeTracker {
     state: ClaudeState,
     claude_alive: bool,
@@ -59,6 +69,10 @@ struct ClaudeTracker {
     first_seen_at: Option<Instant>,
     osc_scan: OscScanState,
     osc_buf: Vec<u8>,
+    vis_scan: VisScanState,
+    vis_csi_buf: Vec<u8>,
+    vis_line_buf: Vec<u8>,
+    vis_line_dirty: bool,
 }
 
 /// Parses an interactive `instabox ssh <box>` invocation from a submitted shell line.
@@ -170,7 +184,7 @@ pub fn parse_instabox_ssh_command(raw_line: &str) -> Option<String> {
     None
 }
 
-fn detect_local_hostname() -> &'static str {
+pub fn detect_local_hostname() -> &'static str {
     static LOCAL_HOST: OnceLock<String> = OnceLock::new();
     LOCAL_HOST.get_or_init(|| {
         for var in ["HOSTNAME", "COMPUTERNAME"] {
@@ -242,6 +256,49 @@ fn parse_osc_prompt_title(title: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     Some((user, host, dir_part))
+}
+
+/// Parses visible terminal prompt lines stripped of ANSI sequences — essential on Windows ConPTY
+/// where `conhost.exe` overwrites Oh-My-Zsh's `OSC 2;user@instabox-debian:~/dir` with `OSC 1;~/dir`!
+/// Handles both Oh-My-Zsh Powerline/agnoster (` user@instabox-debian  ~/code  `) and standard
+/// Bash/Zsh prompts (`user@instabox-debian:~/code$ `).
+fn parse_visible_prompt_line(raw_line: &str) -> Option<(&str, &str, Option<&str>)> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let valid_ident_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+
+    // 1. Powerline / Oh-My-Zsh `agnoster` (` user@instabox-debian \u{e0b0} ~/code \u{e0b0} `)
+    if trimmed.contains('\u{e0b0}') {
+        let mut segs = trimmed.split('\u{e0b0}');
+        let first = segs.next()?.trim().trim_start_matches(['➜', '❯', '•', ' ']);
+        if let Some((user, host)) = first.split_once('@') {
+            if !user.is_empty()
+                && !host.is_empty()
+                && user.chars().all(valid_ident_char)
+                && host.chars().all(valid_ident_char)
+            {
+                let dir_opt = segs
+                    .next()
+                    .map(str::trim)
+                    .filter(|d| *d == "~" || d.starts_with("~/") || d.starts_with('/'));
+                return Some((user, host, dir_opt));
+            }
+        }
+    }
+
+    // 2. Classic `user@host:~/dir$ ` / `root@host:/dir# ` / `user@host:~/dir% `
+    let without_sigil = trimmed
+        .strip_suffix('$')
+        .or_else(|| trimmed.strip_suffix('#'))
+        .or_else(|| trimmed.strip_suffix('%'))
+        .or_else(|| trimmed.strip_suffix('❯'))?;
+    if let Some((u, h, d)) = parse_osc_prompt_title(without_sigil.trim_end()) {
+        return Some((u, h, Some(d)));
+    }
+    None
 }
 
 fn expand_remote_osc_dir(dir_part: &str, remote_user: &str, default_box_home: &str) -> Option<String> {
@@ -362,6 +419,10 @@ impl ClaudeTracker {
             first_seen_at: None,
             osc_scan: OscScanState::Normal,
             osc_buf: Vec::new(),
+            vis_scan: VisScanState::Normal,
+            vis_csi_buf: Vec::with_capacity(24),
+            vis_line_buf: Vec::with_capacity(256),
+            vis_line_dirty: false,
         }
     }
 
@@ -443,7 +504,8 @@ impl ClaudeTracker {
         let payload = self
             .osc_buf
             .strip_prefix(b"0;")
-            .or_else(|| self.osc_buf.strip_prefix(b"2;"));
+            .or_else(|| self.osc_buf.strip_prefix(b"2;"))
+            .or_else(|| self.osc_buf.strip_prefix(b"1;"));
         let Some(raw_title) = payload else {
             return;
         };
@@ -570,9 +632,250 @@ impl ClaudeTracker {
                             self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                         }
                     }
+                    return;
+                }
+
+                // 3. ConPTY tab-title fallback while already inside `active_instabox`:
+                // Windows ConPTY turns Oh-My-Zsh's `\e]1;~/code/mdv\a` into `\e]0;~/code/mdv\a`.
+                // When non-truncated (no `..`), use it to keep remote directory updated on every `cd`!
+                if let Some(ref box_name) = self.active_instabox.clone() {
+                    let t = title.trim();
+                    if !t.contains('@')
+                        && !t.contains(':')
+                        && !t.contains("..")
+                        && !t.contains(' ')
+                        && (t == "~" || t.starts_with("~/") || t.starts_with('/'))
+                    {
+                        let r_user = self
+                            .remote_ident_seen
+                            .as_deref()
+                            .and_then(|i| i.split('@').next())
+                            .unwrap_or("user");
+                        if let Some(remote_dir) =
+                            expand_remote_osc_dir(t, r_user, &self.remote_home_hint)
+                        {
+                            self.saw_remote_prompt = true;
+                            self.pending_osc_cwd =
+                                Some(format_instabox_uri(box_name, &remote_dir));
+                        }
+                    }
                 }
             }
             None => {}
+        }
+    }
+
+    fn apply_detected_prompt_host_dir(
+        &mut self,
+        shell_user: &str,
+        host: &str,
+        dir_opt: Option<&str>,
+    ) {
+        let ident = format!("{}@{}", shell_user, host);
+        if let Some(detected_box) = extract_instabox_from_hostname(host, &self.local_hostname) {
+            if !self.dedicated_instabox && self.active_instabox.is_none() {
+                self.enter_instabox(detected_box.clone(), "/data/home".to_string());
+            }
+            let effective_box = self.active_instabox.clone().unwrap_or(detected_box);
+            self.remote_ident_seen = Some(ident);
+            self.saw_remote_prompt = true;
+            if let Some(d) = dir_opt {
+                if let Some(remote_dir) =
+                    expand_remote_osc_dir(d, shell_user, &self.remote_home_hint)
+                {
+                    self.pending_osc_cwd = Some(format_instabox_uri(&effective_box, &remote_dir));
+                }
+            } else if self.pending_osc_cwd.is_none() {
+                self.pending_osc_cwd =
+                    Some(format_instabox_uri(&effective_box, &self.remote_home_hint));
+            }
+            return;
+        }
+
+        if let Some(ref box_name) = self.active_instabox.clone() {
+            let returned_to_local = !self.dedicated_instabox
+                && ((self.local_host_ident.as_deref() == Some(ident.as_str())
+                    && self.remote_ident_seen.as_deref() != Some(ident.as_str()))
+                    || (!self.local_hostname.is_empty()
+                        && host.eq_ignore_ascii_case(&self.local_hostname))
+                    || (self.saw_remote_prompt
+                        && self
+                            .remote_ident_seen
+                            .as_deref()
+                            .and_then(|ri| ri.split_once('@').map(|(_, rh)| rh))
+                            .map(|rh| !rh.eq_ignore_ascii_case(host))
+                            .unwrap_or(false)));
+            if returned_to_local {
+                self.active_instabox = None;
+                self.remote_ident_seen = None;
+                self.saw_remote_prompt = false;
+                if let Some(d) = dir_opt {
+                    if d.starts_with('/') {
+                        if let Some(p) = normalize_cwd_path(d) {
+                            self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            } else if let Some(d) = dir_opt {
+                if let Some(remote_dir) =
+                    expand_remote_osc_dir(d, shell_user, &self.remote_home_hint)
+                {
+                    self.saw_remote_prompt = true;
+                    self.pending_osc_cwd = Some(format_instabox_uri(box_name, &remote_dir));
+                }
+                return;
+            }
+        }
+
+        self.local_host_ident = Some(ident);
+    }
+
+    fn inspect_visible_line(&mut self, is_newline: bool, now: Instant) {
+        self.vis_line_dirty = false;
+        if self.vis_line_buf.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(&self.vis_line_buf);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        // 1. Detect SSH disconnect message (`Connection to ... closed.`) or PowerShell prompt (`PS C:\...>`)
+        if !self.dedicated_instabox && self.active_instabox.is_some() && self.saw_remote_prompt {
+            if is_newline && trimmed.starts_with("Connection to ") && trimmed.ends_with(" closed.") {
+                self.active_instabox = None;
+                self.remote_ident_seen = None;
+                self.saw_remote_prompt = false;
+                return;
+            }
+            if let Some(after_ps) = trimmed.strip_prefix("PS ") {
+                if let Some(win_dir) = after_ps.strip_suffix('>') {
+                    let wd = win_dir.trim();
+                    if wd.len() >= 3 && wd.as_bytes()[0].is_ascii_alphabetic() && wd.as_bytes()[1] == b':' {
+                        self.active_instabox = None;
+                        self.remote_ident_seen = None;
+                        self.saw_remote_prompt = false;
+                        if let Some(p) = normalize_cwd_path(wd) {
+                            self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Detect echoed `instabox ssh <box>` command line right after pressing Enter
+        //    (catches Up-arrow history, Tab completion, Ctrl+R, and Zsh autosuggestions even on Windows ConPTY!)
+        if is_newline
+            && !self.dedicated_instabox
+            && self.active_instabox.is_none()
+            && now.duration_since(self.last_enter_at) < Duration::from_millis(750)
+            && trimmed.contains("instabox")
+        {
+            let candidate = ["\u{e0b0} ", "❯ ", "$ ", "% ", "# ", "> "]
+                .iter()
+                .filter_map(|sep| trimmed.rsplit_once(sep).map(|(_, rhs)| rhs.trim()))
+                .next()
+                .unwrap_or(trimmed);
+            if let Some(cmd_box) = parse_instabox_ssh_command(candidate) {
+                let home = self.remote_home_hint.clone();
+                self.pending_osc_cwd = Some(format_instabox_uri(&cmd_box, &home));
+                self.enter_instabox(cmd_box, home);
+                return;
+            }
+        }
+
+        // 3. Detect visible shell prompt (` user@instabox-debian  ~/code  ` or `user@instabox-debian:~/code$ `)
+        if trimmed.contains('@') {
+            let owned = trimmed.to_string();
+            if let Some((u, h, d_opt)) = parse_visible_prompt_line(&owned) {
+                self.apply_detected_prompt_host_dir(u, h, d_opt);
+            }
+        }
+    }
+
+    fn feed_visible_byte(&mut self, b: u8, now: Instant) {
+        match self.vis_scan {
+            VisScanState::Normal => match b {
+                0x1b => {
+                    self.vis_scan = VisScanState::SawEsc;
+                }
+                b'\r' | b'\n' => {
+                    self.inspect_visible_line(true, now);
+                    self.vis_line_buf.clear();
+                }
+                0x08 | 0x7f => {
+                    self.vis_line_buf.pop();
+                    self.vis_line_dirty = !self.vis_line_buf.is_empty();
+                }
+                c if c >= 0x20 => {
+                    if self.vis_line_buf.len() < 320 {
+                        self.vis_line_buf.push(c);
+                        self.vis_line_dirty = true;
+                    }
+                }
+                _ => {}
+            },
+            VisScanState::SawEsc => match b {
+                b'[' => {
+                    self.vis_scan = VisScanState::InCsi;
+                    self.vis_csi_buf.clear();
+                }
+                b']' | b'P' | b'X' | b'^' | b'_' => {
+                    self.vis_scan = VisScanState::InOsc;
+                }
+                b'(' | b')' | b'*' | b'+' | b'#' => {
+                    self.vis_scan = VisScanState::SkipOne;
+                }
+                _ => {
+                    self.vis_scan = VisScanState::Normal;
+                }
+            },
+            VisScanState::SkipOne => {
+                self.vis_scan = VisScanState::Normal;
+            }
+            VisScanState::InCsi => {
+                if (0x40..=0x7e).contains(&b) {
+                    // ConPTY uses CSI `<row>;1H` / `H` for line starts and CSI `<n>C` for spaces!
+                    match b {
+                        b'H' | b'f' => {
+                            let params = String::from_utf8_lossy(&self.vis_csi_buf);
+                            let col_part = params.split(';').nth(1).unwrap_or("1").trim();
+                            if col_part.is_empty() || col_part == "1" {
+                                self.inspect_visible_line(true, now);
+                                self.vis_line_buf.clear();
+                            } else if !self.vis_line_buf.ends_with(b" ") && self.vis_line_buf.len() < 320 {
+                                self.vis_line_buf.push(b' ');
+                            }
+                        }
+                        b'E' | b'B' => {
+                            self.inspect_visible_line(true, now);
+                            self.vis_line_buf.clear();
+                        }
+                        b'C' => {
+                            if !self.vis_line_buf.ends_with(b" ") && self.vis_line_buf.len() < 320 {
+                                self.vis_line_buf.push(b' ');
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.vis_csi_buf.clear();
+                    self.vis_scan = VisScanState::Normal;
+                } else if self.vis_csi_buf.len() < 24 {
+                    self.vis_csi_buf.push(b);
+                }
+            }
+            VisScanState::InOsc => {
+                if b == 0x07 {
+                    self.vis_scan = VisScanState::Normal;
+                } else if b == 0x1b {
+                    self.vis_scan = VisScanState::InOscSawEsc;
+                }
+            }
+            VisScanState::InOscSawEsc => {
+                self.vis_scan = VisScanState::Normal;
+            }
         }
     }
 
@@ -622,6 +925,11 @@ impl ClaudeTracker {
                     self.osc_scan = OscScanState::Normal;
                 }
             }
+            self.feed_visible_byte(b, now);
+        }
+        // Shell prompts sit at the end of a chunk WITHOUT a trailing newline: inspect only when visible chars changed!
+        if self.vis_scan == VisScanState::Normal && self.vis_line_dirty && !self.vis_line_buf.is_empty() {
+            self.inspect_visible_line(false, now);
         }
     }
 
@@ -888,6 +1196,8 @@ enum PtyClientMsg {
     Resize { cols: u16, rows: u16 },
     #[serde(rename = "pause")]
     Pause { paused: bool },
+    #[serde(rename = "sync_cwd")]
+    SyncCwd { cwd: String },
 }
 
 #[derive(Clone, Default)]
@@ -979,11 +1289,13 @@ impl PtySession {
     }
 
     fn on_output_chunk(&self, chunk: &[u8]) {
-        // Fast path: when Claude is not running, no OSC scan is mid-stream, and chunk contains no ESC (0x1b),
-        // skip locking claude_tracker completely on normal shell/vim output!
-        if !self.claude_alive_fast.load(Ordering::Relaxed)
+        // Only skip giant plain-ASCII dumps (>4 KiB with no ESC, `@`, or newlines) when neither Claude nor Instabox is active
+        if chunk.len() > 4096
+            && !self.claude_alive_fast.load(Ordering::Relaxed)
             && !self.osc_in_progress.load(Ordering::Relaxed)
+            && !self.in_instabox_fast.load(Ordering::Relaxed)
             && !chunk.contains(&0x1b)
+            && !chunk.contains(&b'@')
         {
             return;
         }
@@ -2051,6 +2363,21 @@ pub async fn handle_pty_ws(
                         PtyClientMsg::Pause { paused } => {
                             let _ = pause_tx.send(paused);
                         }
+                        PtyClientMsg::SyncCwd { cwd: synced_cwd } => {
+                            if let Some((box_name, rpath)) = parse_instabox_spec(&synced_cwd) {
+                                if let Ok(mut tr) = session.claude_tracker.lock() {
+                                    if !tr.dedicated_instabox && tr.active_instabox.is_none() {
+                                        let home = instabox_mgr.known_home_for_box(&box_name);
+                                        tr.enter_instabox(box_name.clone(), home);
+                                    }
+                                    tr.saw_remote_prompt = true;
+                                    session
+                                        .in_instabox_fast
+                                        .store(tr.active_instabox.is_some(), Ordering::Relaxed);
+                                }
+                                session.update_cwd_str(format_instabox_uri(&box_name, &rpath));
+                            }
+                        }
                     }
                 }
             }
@@ -2139,5 +2466,35 @@ mod tests {
             tr.pending_osc_cwd.take().as_deref(),
             Some("instabox://workbox/data/home")
         );
+    }
+
+    #[test]
+    fn detects_windows_conpty_clobbered_agnoster_prompt_and_short_osc_cd() {
+        let now = Instant::now();
+        let mut tr = ClaudeTracker::new(None, "/data/home".to_string());
+        tr.local_hostname = "DESKTOP-WIN11".to_string();
+
+        // Simulate exact Windows ConPTY output when Oh-My-Zsh `agnoster` runs inside `instabox ssh debian`:
+        // ConPTY overwrote `\e]2;user@instabox-debian:~/code\a` with `\e]1;~/code\a` -> `\e]0;~/code\a`,
+        // followed by visible prompt `\e[10;1H\e[39m user@instabox-debian \e[44m ~/code  `!
+        let conpty_chunk =
+            "\x1b]0;~/code\x07\x1b[10;1H\x1b[39m\x1b[40m user@instabox-debian \x1b[44m\x1b[30m\u{e0b0}\x1b[30m ~/code \x1b[49m\x1b[34m\u{e0b0}\x1b[39m ";
+        tr.ingest_output(conpty_chunk.as_bytes(), now);
+        assert_eq!(tr.active_instabox.as_deref(), Some("debian"));
+        assert_eq!(
+            tr.pending_osc_cwd.take().as_deref(),
+            Some("instabox://debian/data/home/code")
+        );
+
+        // User runs `cd mdv`: ConPTY emits `\e]0;~/code/mdv\a`
+        tr.ingest_output(b"\x1b]0;~/code/mdv\x07", now);
+        assert_eq!(
+            tr.pending_osc_cwd.take().as_deref(),
+            Some("instabox://debian/data/home/code/mdv")
+        );
+
+        // User exits SSH back to PowerShell `PS C:\Users\daniel\code>`
+        tr.ingest_output(b"\r\nConnection to ssh.instabox.sh closed.\r\n", now);
+        assert_eq!(tr.active_instabox, None);
     }
 }

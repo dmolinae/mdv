@@ -423,7 +423,10 @@ t = threading.Thread(target=watcher_loop, daemon=True)
 t.start()
 emit({"ready": True, "home": HOME_DIR})
 
-for raw_line in sys.stdin:
+while True:
+    raw_line = sys.stdin.readline()
+    if not raw_line:
+        break
     line = raw_line.strip()
     if not line:
         continue
@@ -1297,6 +1300,38 @@ struct InstaboxBridge {
     remote_home: String,
 }
 
+/// Remote shell command passed as a SINGLE argument after `instabox ssh <box> --`.
+/// Critical: OpenSSH concatenates remote argv with spaces and passes the result to `$SHELL -c`
+/// (e.g. `/usr/bin/zsh -c` on Instabox sandboxes), so the Python one-liner MUST be single-quoted
+/// inside the remote shell string, and the 27 KB bridge source is streamed as line 1 of `stdin`
+/// (avoiding both remote Zsh `;`/`()` parsing errors and Windows `cmd.exe`'s 8191-char limit!).
+const BRIDGE_REMOTE_SH_CMD: &str =
+    "exec python3 -u -c 'import base64,sys;exec(base64.b64decode(sys.stdin.readline()).decode())'";
+
+#[cfg(windows)]
+fn build_win_cmd_script_command(bin: &Path, args: &[&str]) -> Command {
+    use std::os::windows::process::CommandExt;
+    let quoted_args: Vec<String> = args
+        .iter()
+        .map(|a| {
+            if a.is_empty() || a.contains([' ', '\t', '"', '&', '|', '<', '>', '^', '(', ')']) {
+                format!("\"{}\"", a.replace('"', "\"\""))
+            } else {
+                (*a).to_string()
+            }
+        })
+        .collect();
+    // `cmd.exe /d /s /c ""C:\path\instabox.cmd" arg1 "arg2""` — `/s` strips outer quotes cleanly without MSVCRT `\"`!
+    let inner = if quoted_args.is_empty() {
+        format!("\"\"{}\"", bin.display()) + "\""
+    } else {
+        format!("\"\"{}\" {}\"", bin.display(), quoted_args.join(" "))
+    };
+    let mut c = Command::new("cmd.exe");
+    c.raw_arg("/d").raw_arg("/s").raw_arg("/c").raw_arg(&inner);
+    c
+}
+
 impl InstaboxBridge {
     fn spawn(
         backend: &CliBackend,
@@ -1308,7 +1343,6 @@ impl InstaboxBridge {
         }
 
         let py_b64 = B64.encode(INLINE_BRIDGE_PY.as_bytes());
-        let py_boot = format!("import base64;exec(base64.b64decode('{}').decode('utf-8'))", py_b64);
 
         let mut cmd = match backend {
             CliBackend::Native(bin) => {
@@ -1316,22 +1350,13 @@ impl InstaboxBridge {
                 {
                     let lower = bin.to_string_lossy().to_ascii_lowercase();
                     if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                        let mut c = Command::new("cmd.exe");
-                        c.args([
-                            "/d",
-                            "/s",
-                            "/c",
-                            &format!(
-                                "\"{}\" ssh {} -- python3 -u -c \"{}\"",
-                                bin.display(),
-                                box_name,
-                                py_boot
-                            ),
-                        ]);
-                        c
+                        build_win_cmd_script_command(
+                            bin,
+                            &["ssh", box_name, "--", BRIDGE_REMOTE_SH_CMD],
+                        )
                     } else {
                         let mut c = Command::new(bin);
-                        c.args(["ssh", box_name, "--", "python3", "-u", "-c", &py_boot]);
+                        c.args(["ssh", box_name, "--", BRIDGE_REMOTE_SH_CMD]);
                         c
                     }
                 }
@@ -1339,7 +1364,7 @@ impl InstaboxBridge {
                 {
                     let mut c = Command::new(bin);
                     prepend_bin_parent_to_std_cmd(&mut c, bin);
-                    c.args(["ssh", box_name, "--", "python3", "-u", "-c", &py_boot]);
+                    c.args(["ssh", box_name, "--", BRIDGE_REMOTE_SH_CMD]);
                     c
                 }
             }
@@ -1350,9 +1375,9 @@ impl InstaboxBridge {
             } => {
                 let mut c = Command::new(wsl_exe);
                 let args_shell = format!(
-                    "ssh {} -- python3 -u -c {}",
+                    "ssh {} -- {}",
                     shell_single_quote(box_name),
-                    shell_single_quote(&py_boot)
+                    shell_single_quote(BRIDGE_REMOTE_SH_CMD)
                 );
                 let shell_cmd = build_wsl_instabox_exec_line(instabox_bin, &args_shell);
                 c.args(["--", "sh", "-c", &shell_cmd]);
@@ -1378,7 +1403,7 @@ impl InstaboxBridge {
             .spawn()
             .map_err(|e| format!("No se pudo iniciar instabox ssh {}: {}", box_name, e))?;
 
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "Sin stdin hacia puente instabox".to_string())?;
@@ -1387,6 +1412,19 @@ impl InstaboxBridge {
             .take()
             .ok_or_else(|| "Sin stdout desde puente instabox".to_string())?;
         let stderr = child.stderr.take();
+
+        // Feed the base64-encoded Python bridge as the first line on stdin!
+        if let Err(e) = stdin
+            .write_all(format!("{}\n", py_b64).as_bytes())
+            .and_then(|_| stdin.flush())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "No se pudo enviar puente inicial a '{}': {}",
+                box_name, e
+            ));
+        }
 
         let err_tail = Arc::new(Mutex::new(String::new()));
         if let Some(se) = stderr {
@@ -1652,9 +1690,7 @@ impl InstaboxManager {
                 {
                     let lower = bin.to_string_lossy().to_ascii_lowercase();
                     if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                        let mut c = Command::new("cmd.exe");
-                        c.args(["/d", "/s", "/c", &format!("\"{}\" ls --json", bin.display())]);
-                        c
+                        build_win_cmd_script_command(bin, &["ls", "--json"])
                     } else {
                         let mut c = Command::new(bin);
                         c.args(["ls", "--json"]);
@@ -1751,12 +1787,16 @@ impl InstaboxManager {
                         .unwrap_or_else(|| PathBuf::from(r"C:\"));
                     let lower = bin.to_string_lossy().to_ascii_lowercase();
                     let mut cmd = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                        let mut c = CommandBuilder::new("cmd.exe");
+                        let mut c = CommandBuilder::new("powershell.exe");
+                        let esc_bin = bin.to_string_lossy().replace('\'', "''");
+                        let esc_box = box_name.replace('\'', "''");
                         c.args([
-                            "/d",
-                            "/s",
-                            "/c",
-                            &format!("\"{}\" ssh {}", bin.display(), box_name),
+                            "-NoLogo",
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-Command",
+                            &format!("& '{}' ssh '{}'", esc_bin, esc_box),
                         ]);
                         c
                     } else {
@@ -2289,14 +2329,24 @@ mod tests {
         std::fs::write(tmp_root.join("docs/guia.md"), "## Guía\n").unwrap();
         std::fs::write(tmp_root.join("node_modules/pkg/README.md"), "ignored").unwrap();
 
-        let mut child = Command::new("python3")
-            .args(["-u", "-c", INLINE_BRIDGE_PY])
+        // Test the exact remote shell bootstrap (`sh/zsh -c BRIDGE_REMOTE_SH_CMD` + base64 stdin line 1)
+        // that `instabox ssh <box> -- ...` runs on the remote sandbox!
+        let remote_shell = if Path::new("/usr/bin/zsh").is_file() {
+            "/usr/bin/zsh"
+        } else {
+            "sh"
+        };
+        let mut child = Command::new(remote_shell)
+            .args(["-c", BRIDGE_REMOTE_SH_CMD])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
 
         let mut sin = child.stdin.take().unwrap();
+        let py_b64 = B64.encode(INLINE_BRIDGE_PY.as_bytes());
+        writeln!(sin, "{}", py_b64).unwrap();
+        sin.flush().unwrap();
         let mut reader = BufReader::new(child.stdout.take().unwrap());
 
         let mut line = String::new();

@@ -723,6 +723,7 @@ fn build_html_shell(
         "workspaceName": workspace_name,
         "isRemoteHome": is_remote_home,
         "homeBoxName": ws_loc.box_name(),
+        "localHostname": pty::detect_local_hostname(),
         "localLaunchDir": state.local_launch_dir.to_string_lossy(),
         "recentHomes": user_cfg.recent_homes,
         "dirMode": effective_dir_mode,
@@ -778,7 +779,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.22.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.23.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1125,7 +1126,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.22.0"></script>
+  <script src="/assets/app.js?v=2.23.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
