@@ -8055,36 +8055,63 @@
         return;
       }
 
-      // Poll /api/health until the restarted server responds with the new PID / new version
+      // Poll /api/health until the restarted server responds with the new PID / new version.
+      // Never blindly call `window.location.reload()` while the port is unreachable (avoids WebView2 ERR_CONNECTION_REFUSED!).
       const targetVer = data.newVersion || info.latestVersion;
       const deadline = Date.now() + 25000;
       let sawServerDownOrChanged = false;
 
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 320));
+      const probeNewServerHealthy = async () => {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const tId = ctrl ? setTimeout(() => ctrl.abort(), 1200) : 0;
         try {
-          const check = await fetch(`/api/health?_t=${Date.now()}`, { cache: 'no-store' });
-          if (check.ok) {
-            const h = await check.json();
-            const pidChanged = previousPid !== null && h.pid && h.pid !== previousPid;
-            const verMatched = h.version === targetVer;
-            if (pidChanged || verMatched || sawServerDownOrChanged) {
-              if (statusTextEl) {
-                statusTextEl.textContent = `¡Listo! Recargando mdv v${h.version || targetVer}...`;
-              }
-              window.location.reload();
-              return;
-            }
-          } else {
+          const check = await fetch(`/api/health?_t=${Date.now()}`, {
+            cache: 'no-store',
+            signal: ctrl ? ctrl.signal : undefined
+          });
+          if (!check.ok) {
             sawServerDownOrChanged = true;
+            return null;
           }
+          const h = await check.json();
+          const pidChanged = previousPid !== null && h.pid && h.pid !== previousPid;
+          const verMatched = h.version === targetVer;
+          if (pidChanged || verMatched || sawServerDownOrChanged) {
+            return h;
+          }
+          return null;
         } catch {
           sawServerDownOrChanged = true;
+          return null;
+        } finally {
+          if (tId) clearTimeout(tId);
+        }
+      };
+
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250));
+        const h = await probeNewServerHealthy();
+        if (h) {
+          if (statusTextEl) {
+            statusTextEl.textContent = `¡Listo! Recargando mdv v${h.version || targetVer}...`;
+          }
+          window.location.reload();
+          return;
         }
       }
 
-      // Fallback reload if deadline elapsed
-      window.location.reload();
+      // Keep polling softly in background in case antivirus scan delayed process startup, without crashing WebView!
+      const latePoll = setInterval(async () => {
+        const h = await probeNewServerHealthy();
+        if (h) {
+          clearInterval(latePoll);
+          window.location.reload();
+        }
+      }, 1200);
+
+      throw new Error(
+        `mdv v${targetVer} ya quedó instalado. Si no recarga automáticamente en unos segundos, cierra y vuelve a abrir mdv.`
+      );
     } catch (err) {
       isInstallingUpdate = false;
       if (laterBtn) laterBtn.disabled = false;

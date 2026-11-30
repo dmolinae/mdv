@@ -455,8 +455,10 @@ if (Test-Path -LiteralPath $TargetExe) {{
     }} else {{
         'C:\'
     }}
-    $TargetArg = if ($WsDir) {{ $WsDir }} else {{ $SafeCwd }}
-    Start-Process -FilePath $TargetExe -ArgumentList @('--', $TargetArg) -WorkingDirectory $SafeCwd
+    $RawTarget = if ($WsDir) {{ $WsDir }} else {{ $SafeCwd }}
+    $CleanTarget = if ($RawTarget.Length -gt 3) {{ $RawTarget.TrimEnd('\') }} else {{ $RawTarget }}
+    $QuotedTarget = if ($CleanTarget -match '\s') {{ '"' + $CleanTarget + '"' }} else {{ $CleanTarget }}
+    Start-Process -FilePath $TargetExe -ArgumentList @('--', $QuotedTarget) -WorkingDirectory $SafeCwd
 }}
 
 Start-Sleep -Milliseconds 600
@@ -719,56 +721,55 @@ fn install_release_binary_blocking(tag: &str, _ws_dir: &Path) -> Result<InstallO
     Ok(InstallOutcome::InPlace(self_exe))
 }
 
-fn spawn_hot_restart_server(new_exe: &Path, ws_dir: &Path, port: u16, reopen_window: bool) {
+pub(crate) fn spawn_hot_restart_server(
+    new_exe: &Path,
+    launch_ws_dir: &Path,
+    target_uri_or_path: &str,
+    port: u16,
+    reopen_window: bool,
+) {
+    // Spawn `new_exe` directly without `cmd.exe` or `sh` wrappers (eliminates Windows MSVCRT `\"`
+    // quote corruption on `cmd.exe /c`, while `main.rs` retries `TcpListener::bind` until the old
+    // process releases `port`).
+    #[cfg(windows)]
+    crate::win_app::allow_foreground_activation(None);
+
+    let safe_cwd = if launch_ws_dir.is_dir() && !launch_ws_dir.to_string_lossy().starts_with(r"\\") {
+        launch_ws_dir.to_path_buf()
+    } else {
+        dirs::home_dir()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    };
+
+    let mut cmd = Command::new(new_exe);
+    cmd.current_dir(safe_cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if reopen_window || port == 0 {
+        cmd.arg("--").arg(target_uri_or_path);
+    } else {
+        cmd.arg("--workspace")
+            .arg(launch_ws_dir)
+            .arg("--server-child")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--no-open")
+            .arg("--")
+            .arg(target_uri_or_path);
+    }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        crate::win_app::allow_foreground_activation(None);
-        let exe_s = new_exe.to_string_lossy();
-        let ws_s = ws_dir.to_string_lossy();
-        let cmd_line = if reopen_window || port == 0 {
-            format!(
-                "ping 127.0.0.1 -n 2 > nul & \"{}\" -- \"{}\"",
-                exe_s, ws_s
-            )
-        } else {
-            format!(
-                "ping 127.0.0.1 -n 2 > nul & \"{}\" --workspace \"{}\" --server-child --port {} --no-open -- \"{}\"",
-                exe_s, ws_s, port, ws_s
-            )
-        };
-        let _ = Command::new("cmd.exe")
-            .current_dir(std::env::temp_dir())
-            .args(["/d", "/c", &cmd_line])
-            .creation_flags(0x08000000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
 
-    #[cfg(not(windows))]
-    {
-        let mut cmd = Command::new("sh");
-        if reopen_window || port == 0 {
-            cmd.args(["-c", "sleep 0.45; exec \"$1\" -- \"$2\"", "sh"])
-                .arg(new_exe)
-                .arg(ws_dir);
-        } else {
-            cmd.args([
-                "-c",
-                "sleep 0.45; exec \"$1\" --workspace \"$2\" --server-child --port \"$3\" --no-open -- \"$2\"",
-                "sh",
-            ])
-            .arg(new_exe)
-            .arg(ws_dir)
-            .arg(port.to_string());
-        }
-        let _ = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+    if let Ok(_child) = cmd.spawn() {
+        #[cfg(windows)]
+        crate::win_app::allow_foreground_activation(Some(_child.id()));
     }
 }
 
@@ -859,9 +860,10 @@ pub async fn api_update_install_handler(
             .into_response();
     }
 
-    let ws_dir = state.workspace_dir();
+    let launch_ws_dir = state.local_launch_dir.clone();
+    let target_uri_or_path = state.workspace_loc().to_uri_or_path();
     let tag_for_task = target_tag.clone();
-    let ws_for_task = ws_dir.clone();
+    let ws_for_task = launch_ws_dir.clone();
     let install_res =
         tokio::task::spawn_blocking(move || install_release_binary_blocking(&tag_for_task, &ws_for_task)).await;
 
@@ -898,17 +900,34 @@ pub async fn api_update_install_handler(
 
     let st = Arc::clone(&state);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(220)).await;
+        // Give Axum ~180ms to flush the JSON HTTP response to WebView2 before exiting
+        tokio::time::sleep(Duration::from_millis(180)).await;
         match outcome {
             InstallOutcome::InPlace(new_exe) => {
-                spawn_hot_restart_server(&new_exe, &ws_dir, bound_port, reopen_win);
+                spawn_hot_restart_server(
+                    &new_exe,
+                    &launch_ws_dir,
+                    &target_uri_or_path,
+                    bound_port,
+                    reopen_win,
+                );
             }
             #[cfg(windows)]
             InstallOutcome::DeferredHelper(script_path) => {
                 spawn_deferred_windows_helper(&script_path);
             }
         }
-        st.pty_mgr.kill_all();
+        // Kill child bridges & PTYs on a detached thread with a strict 250ms cap so a slow child
+        // process (`ch.wait()`) can NEVER block `exit(0)` from releasing the TCP port!
+        let st_cleanup = Arc::clone(&st);
+        let cleanup_handle = std::thread::spawn(move || {
+            st_cleanup.instabox_mgr.shutdown_all();
+            st_cleanup.pty_mgr.kill_all();
+        });
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !cleanup_handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
         std::process::exit(0);
     });
 

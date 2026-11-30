@@ -779,7 +779,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.23.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.24.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1126,7 +1126,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.23.0"></script>
+  <script src="/assets/app.js?v=2.24.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -3397,9 +3397,26 @@ fn main() {
             )
             .with_state(state);
 
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", cli.port))
-            .await
-            .expect("Failed to bind local port");
+        // When hot-restarting on a fixed `--port` after an in-app update, retry briefly while the
+        // outgoing server process finishes closing its TCP listener socket.
+        let listener = {
+            let max_attempts = if cli.port != 0 { 50usize } else { 1usize };
+            let mut bound = None;
+            for attempt in 0..max_attempts {
+                match tokio::net::TcpListener::bind(("127.0.0.1", cli.port)).await {
+                    Ok(l) => {
+                        bound = Some(l);
+                        break;
+                    }
+                    Err(e) if attempt + 1 < max_attempts => {
+                        let _ = e;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    Err(e) => panic!("Failed to bind local port {}: {}", cli.port, e),
+                }
+            }
+            bound.expect("Failed to bind local port")
+        };
         let local_addr = listener.local_addr().unwrap();
         state_for_port
             .bound_port
