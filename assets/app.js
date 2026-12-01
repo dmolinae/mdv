@@ -3000,8 +3000,8 @@
     const ctx = canvas.getContext('2d', { alpha: false, desynchronized: false });
     if (!ctx) return null;
 
-    // Opaque 2048x2048 Glyph Sprite Atlas (preserves subpixel DirectWrite/Skia AA & blits via GPU BitBlt)
-    const ATLAS_SIZE = 2048;
+    // Opaque 1024x1024 Glyph Sprite Atlas (preserves subpixel DirectWrite/Skia AA & allocates 4x faster on split)
+    const ATLAS_SIZE = 1024;
     const atlasCanvas = document.createElement('canvas');
     atlasCanvas.width = ATLAS_SIZE;
     atlasCanvas.height = ATLAS_SIZE;
@@ -4266,12 +4266,12 @@
                       remotePath: msg.remotePath
                     });
                   }
-                  if (msg.reattached) {
+                  if (msg.reattached || msg.prewarmed) {
                     clearTimeout(readyTimer);
                     shellReady = true;
                     if (!pane.isHidden) {
                       requestAnimationFrame(() => {
-                        pane.fitTerminal(true);
+                        pane.fitTerminal(Boolean(msg.reattached));
                         flushPendingCommands();
                       });
                     }
@@ -4366,6 +4366,7 @@
       dispose() {
         disposed = true;
         clearTimeout(readyTimer);
+        if (pane.stateStabilizeTimer) clearTimeout(pane.stateStabilizeTimer);
         if (resizeRaf) cancelAnimationFrame(resizeRaf);
         clearPendingWriteQueue();
         try { resizeObserver?.disconnect(); } catch {}
@@ -4881,7 +4882,6 @@
     updateZoneCounts();
     newPane.boot();
     setFocusZone('terminal', newPane.id, false);
-    requestAnimationFrame(() => fitAllTerminals());
     scheduleSaveWorkspaceState();
     showToast(
       inheritBox
@@ -7861,9 +7861,7 @@
     }
   });
 
-  function setPaneClaudeState(pane, rawState) {
-    if (!pane) return;
-    const next = rawState === 'working' || rawState === 'waiting' ? rawState : 'none';
+  function applyPaneClaudeStateImmediate(pane, next) {
     const prev = pane.claudeState;
     if (prev === next) return;
 
@@ -7872,6 +7870,7 @@
       if (prev !== 'working') {
         pane.workingSince = now;
       }
+      pane.lastWorkingAt = now;
       pane.bgDone = false;
     } else if (next === 'waiting') {
       pane.bgDone = false;
@@ -7890,6 +7889,37 @@
       syncSingleTaskCardTermBadge(pane.taskMeta.id);
       refreshTaskTerminalWorktrees();
     }
+  }
+
+  function setPaneClaudeState(pane, rawState) {
+    if (!pane) return;
+    const next = rawState === 'working' || rawState === 'waiting' ? rawState : 'none';
+    if (pane.stateStabilizeTimer) {
+      clearTimeout(pane.stateStabilizeTimer);
+      pane.stateStabilizeTimer = 0;
+    }
+    if (next === 'working') {
+      pane.lastWorkingAt = Date.now();
+      applyPaneClaudeStateImmediate(pane, 'working');
+      return;
+    }
+    if (next === 'none') {
+      applyPaneClaudeStateImmediate(pane, 'none');
+      return;
+    }
+    // Transition to 'waiting': if the pane was very recently 'working', debounce briefly (700ms)
+    // so rapid subagent / secondary-task handoffs never flash 'Esperando' <-> 'En ejecución' in the UI!
+    if (pane.claudeState === 'working') {
+      const sinceWorking = Date.now() - (pane.lastWorkingAt || 0);
+      if (sinceWorking < 950) {
+        pane.stateStabilizeTimer = setTimeout(() => {
+          pane.stateStabilizeTimer = 0;
+          applyPaneClaudeStateImmediate(pane, 'waiting');
+        }, 700);
+        return;
+      }
+    }
+    applyPaneClaudeStateImmediate(pane, 'waiting');
   }
 
   function renderTaskPrsHtml(taskId) {

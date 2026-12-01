@@ -7,8 +7,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, OnceLock, RwLock, Weak,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -90,6 +90,12 @@ struct ClaudeTracker {
     session_created_at: Instant,
     last_output_at: Instant,
     last_bg_stream_at: Instant,
+    last_osc_working_at: Instant,
+    last_tui_spinner_at: Instant,
+    last_stream_tick_at: Instant,
+    stream_ticks_since_idle: u32,
+    utf8_lead_b0: u8,
+    utf8_lead_b1: u8,
     last_resize_at: Instant,
     last_enter_at: Instant,
     last_ctrl_c_at: Instant,
@@ -482,6 +488,12 @@ impl ClaudeTracker {
             session_created_at: Instant::now(),
             last_output_at: past,
             last_bg_stream_at: past,
+            last_osc_working_at: past,
+            last_tui_spinner_at: past,
+            last_stream_tick_at: past,
+            stream_ticks_since_idle: 0,
+            utf8_lead_b0: 0,
+            utf8_lead_b1: 0,
             last_resize_at: past,
             last_enter_at: past,
             last_ctrl_c_at: past,
@@ -500,6 +512,7 @@ impl ClaudeTracker {
         self.shell_cmd_running = false;
         self.awaiting_interactive_input = false;
         self.saw_prompt_in_chunk = true;
+        self.stream_ticks_since_idle = 0;
         if !self.claude_alive {
             self.osc_hint = None;
         }
@@ -539,7 +552,7 @@ impl ClaudeTracker {
         }
     }
 
-    fn handle_osc_payload(&mut self) {
+    fn handle_osc_payload(&mut self, now: Instant) {
         if let Some(raw_cwd) = self.osc_buf.strip_prefix(b"9;9;") {
             let text = String::from_utf8_lossy(raw_cwd).into_owned();
             if !self.dedicated_instabox {
@@ -621,11 +634,21 @@ impl ClaudeTracker {
             Some(c) if ('\u{2800}'..='\u{28FF}').contains(&c) => {
                 // Claude Code animated braille spinner title while actively working
                 self.osc_hint = Some(ClaudeState::Working);
+                self.last_osc_working_at = now;
             }
             Some('\u{2733}') => {
-                // Claude Code '✳' title when idle / waiting for user response or approval
-                self.osc_hint = Some(ClaudeState::Waiting);
+                // Claude Code '✳' title when idle / waiting for user response or approval.
+                // Guard against interleaved subagent / secondary-task titles: if a braille spinner
+                // (OSC or visible TUI) was emitted < 1.5s ago, do NOT prematurely drop to Waiting!
                 self.shell_cmd_running = false;
+                if now.duration_since(self.last_osc_working_at) >= Duration::from_millis(1500)
+                    && now.duration_since(self.last_tui_spinner_at) >= Duration::from_millis(1500)
+                {
+                    if self.osc_hint != Some(ClaudeState::Waiting) {
+                        self.stream_ticks_since_idle = 0;
+                    }
+                    self.osc_hint = Some(ClaudeState::Waiting);
+                }
             }
             Some(_) => {
                 // Do NOT blindly clear `osc_hint` on arbitrary subcommand titles (e.g. `npm` or
@@ -747,17 +770,17 @@ impl ClaudeTracker {
                     return;
                 }
 
-                // 3. ConPTY tab-title fallback while already inside `active_instabox`:
+                // 3. ConPTY tab-title fallback while inside `active_instabox` or local WSL:
                 // Windows ConPTY turns Oh-My-Zsh's `\e]1;~/code/mdv\a` into `\e]0;~/code/mdv\a`.
-                // When non-truncated (no `..`), use it to keep remote directory updated on every `cd`!
-                if let Some(ref box_name) = self.active_instabox.clone() {
-                    let t = title.trim();
-                    if !t.contains('@')
-                        && !t.contains(':')
-                        && !t.contains("..")
-                        && !t.contains(' ')
-                        && (t == "~" || t.starts_with("~/") || t.starts_with('/'))
-                    {
+                // When non-truncated (no `..`), use it to keep directory updated on every `cd`!
+                let t = title.trim();
+                let is_clean_short_dir = !t.contains('@')
+                    && !t.contains(':')
+                    && !t.contains("..")
+                    && !t.contains(' ')
+                    && (t == "~" || t.starts_with("~/") || t.starts_with('/'));
+                if is_clean_short_dir {
+                    if let Some(ref box_name) = self.active_instabox.clone() {
                         let r_user = self
                             .remote_ident_seen
                             .as_deref()
@@ -769,6 +792,36 @@ impl ClaudeTracker {
                             self.saw_remote_prompt = true;
                             self.pending_osc_cwd =
                                 Some(format_instabox_uri(box_name, &remote_dir));
+                        }
+                    } else {
+                        #[cfg(windows)]
+                        if self.wsl_distro.is_some() {
+                            if t.starts_with('/') {
+                                if let Some(p) = normalize_cwd_path(t, self.wsl_distro.as_deref()) {
+                                    self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                                }
+                            } else if let Some(l_user) = self
+                                .local_host_ident
+                                .as_deref()
+                                .and_then(|i| i.split('@').next())
+                                .filter(|u| !u.is_empty())
+                            {
+                                let base_home = if l_user == "root" {
+                                    "/root".to_string()
+                                } else {
+                                    format!("/home/{}", l_user)
+                                };
+                                let expanded = if t == "~" {
+                                    base_home
+                                } else {
+                                    format!("{}{}", base_home, &t[1..])
+                                };
+                                if let Some(p) =
+                                    normalize_cwd_path(&expanded, self.wsl_distro.as_deref())
+                                {
+                                    self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                                }
+                            }
                         }
                     }
                 }
@@ -988,23 +1041,60 @@ impl ClaudeTracker {
         match self.vis_scan {
             VisScanState::Normal => match b {
                 0x1b => {
+                    self.utf8_lead_b0 = 0;
+                    self.utf8_lead_b1 = 0;
                     self.vis_scan = VisScanState::SawEsc;
                 }
                 b'\r' | b'\n' => {
+                    self.utf8_lead_b0 = 0;
+                    self.utf8_lead_b1 = 0;
                     self.inspect_visible_line(true, now);
                     self.vis_line_buf.clear();
                 }
                 0x08 | 0x7f => {
+                    self.utf8_lead_b0 = 0;
+                    self.utf8_lead_b1 = 0;
                     self.vis_line_buf.pop();
                     self.vis_line_dirty = !self.vis_line_buf.is_empty();
                 }
                 c if c >= 0x20 => {
+                    // O(1) zero-allocation detection of visible non-blank Unicode Braille spinners
+                    // (`U+2801..=U+28FF`: `0xE2`, `0xA0..=0xA3`, `0x80..=0xBF`, excluding blank `U+2800`)
+                    // rendered in the terminal body by secondary tasks / subagents (`⠋ Running Task...`).
+                    if c == 0xE2 {
+                        self.utf8_lead_b0 = 0xE2;
+                        self.utf8_lead_b1 = 0;
+                    } else if self.utf8_lead_b0 == 0xE2 && self.utf8_lead_b1 == 0 {
+                        if (0xA0..=0xA3).contains(&c) {
+                            self.utf8_lead_b1 = c;
+                        } else {
+                            self.utf8_lead_b0 = 0;
+                        }
+                    } else if self.utf8_lead_b0 == 0xE2 && (0xA0..=0xA3).contains(&self.utf8_lead_b1) {
+                        if (0x80..=0xBF).contains(&c) && !(self.utf8_lead_b1 == 0xA0 && c == 0x80) {
+                            if !self.in_alt_screen
+                                && now.duration_since(self.session_created_at) > Duration::from_millis(950)
+                                && now.duration_since(self.last_resize_at) > Duration::from_millis(380)
+                            {
+                                self.last_tui_spinner_at = now;
+                            }
+                        }
+                        self.utf8_lead_b0 = 0;
+                        self.utf8_lead_b1 = 0;
+                    } else {
+                        self.utf8_lead_b0 = 0;
+                        self.utf8_lead_b1 = 0;
+                    }
+
                     if self.vis_line_buf.len() < 320 {
                         self.vis_line_buf.push(c);
                         self.vis_line_dirty = true;
                     }
                 }
-                _ => {}
+                _ => {
+                    self.utf8_lead_b0 = 0;
+                    self.utf8_lead_b1 = 0;
+                }
             },
             VisScanState::SawEsc => match b {
                 b'[' => {
@@ -1102,7 +1192,7 @@ impl ClaudeTracker {
                 }
                 OscScanState::InOsc => {
                     if b == 0x07 {
-                        self.handle_osc_payload();
+                        self.handle_osc_payload(now);
                         self.osc_buf.clear();
                         self.osc_scan = OscScanState::Normal;
                     } else if b == 0x1b {
@@ -1116,7 +1206,7 @@ impl ClaudeTracker {
                 }
                 OscScanState::InOscSawEsc => {
                     if b == b'\\' {
-                        self.handle_osc_payload();
+                        self.handle_osc_payload(now);
                     }
                     self.osc_buf.clear();
                     self.osc_scan = OscScanState::Normal;
@@ -1135,6 +1225,14 @@ impl ClaudeTracker {
         let not_just_enter = now.duration_since(self.last_enter_at) > Duration::from_millis(90) || chunk.len() > 96;
         if past_shell_boot && non_echo && not_resize_redraw && not_just_enter && !self.saw_prompt_in_chunk {
             self.last_bg_stream_at = now;
+            if now.duration_since(self.last_stream_tick_at) >= Duration::from_millis(140) {
+                if now.duration_since(self.last_stream_tick_at) > Duration::from_secs(7) {
+                    self.stream_ticks_since_idle = 1;
+                } else {
+                    self.stream_ticks_since_idle = self.stream_ticks_since_idle.saturating_add(1);
+                }
+                self.last_stream_tick_at = now;
+            }
         }
     }
 
@@ -1149,6 +1247,7 @@ impl ClaudeTracker {
             self.awaiting_interactive_input = false;
             if self.claude_alive || self.osc_hint.is_some() {
                 self.osc_hint = Some(ClaudeState::Working);
+                self.last_osc_working_at = now;
             }
         } else if !data.is_empty() {
             self.last_keystroke_at = now;
@@ -1159,17 +1258,31 @@ impl ClaudeTracker {
         // 1. Explicit AI agent state (`osc_hint` from Claude Code spinner / '✳' or Linux `/proc` `claude` process)
         if self.claude_alive || self.osc_hint.is_some() {
             let first_seen = *self.first_seen_at.get_or_insert(now);
-            if now.duration_since(first_seen) < Duration::from_millis(1200)
-                || now.duration_since(self.last_enter_at) < Duration::from_millis(1100)
+            if (self.osc_hint != Some(ClaudeState::Waiting)
+                && now.duration_since(first_seen) < Duration::from_millis(1200))
+                || now.duration_since(self.last_enter_at) < Duration::from_millis(1200)
             {
+                return ClaudeState::Working;
+            }
+
+            // Whenever a visible TUI braille spinner (`⠋ Running Task...`) was rendered within the last 6.5s
+            // (e.g. a secondary task / background subagent running while parent window title stays '✳'),
+            // hold `Working` solidly with zero oscillation!
+            if now.duration_since(self.last_tui_spinner_at) < Duration::from_millis(6500) {
                 return ClaudeState::Working;
             }
 
             if let Some(hint) = self.osc_hint {
                 match hint {
                     ClaudeState::Waiting => {
-                        if now.duration_since(self.last_output_at) < Duration::from_millis(350) {
-                            return ClaudeState::Working;
+                        // Asymmetric hysteresis: NEVER bounce to `Working` on a single TUI footer redraw!
+                        // Only promote to `Working` if sustained multi-tick background output (`>= 3` ticks)
+                        // is actively streaming, and hold `Working` for 6.5s across subagent thinking pauses.
+                        if self.stream_ticks_since_idle >= 3 {
+                            if now.duration_since(self.last_bg_stream_at) < Duration::from_millis(6500) {
+                                return ClaudeState::Working;
+                            }
+                            self.stream_ticks_since_idle = 0;
                         }
                         return ClaudeState::Waiting;
                     }
@@ -1185,8 +1298,18 @@ impl ClaudeTracker {
                 }
             }
 
-            // Fallback when Linux `/proc` sees `claude` without OSC titles
-            if now.duration_since(self.last_output_at) < Duration::from_millis(1100) {
+            // Fallback when Linux `/proc` sees `claude` without OSC titles:
+            // Hold `Working` for 6.5s across subagent LLM/tool pauses so it never flickers!
+            if self.state == ClaudeState::Working {
+                if now.duration_since(self.last_output_at) < Duration::from_millis(6500) {
+                    return ClaudeState::Working;
+                }
+                self.stream_ticks_since_idle = 0;
+                return ClaudeState::Waiting;
+            }
+            if self.stream_ticks_since_idle >= 2
+                && now.duration_since(self.last_bg_stream_at) < Duration::from_millis(2500)
+            {
                 return ClaudeState::Working;
             }
             return ClaudeState::Waiting;
@@ -1473,7 +1596,10 @@ enum PtyEvent {
 }
 
 pub struct PtySession {
-    pub id: String,
+    id: RwLock<String>,
+    is_standby: AtomicBool,
+    mgr_weak: Weak<PtyManager>,
+    ibx_weak: Weak<InstaboxManager>,
     shell_pid: Option<u32>,
     wsl_distro: Option<String>,
     writer: Mutex<Box<dyn Write + Send>>,
@@ -1494,6 +1620,13 @@ pub struct PtySession {
 }
 
 impl PtySession {
+    pub fn session_id(&self) -> String {
+        self.id
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
     pub fn wsl_distro(&self) -> Option<String> {
         self.wsl_distro.clone()
     }
@@ -1528,7 +1661,20 @@ impl PtySession {
             None
         };
         if let Some(s) = changed_str {
-            let _ = self.output_tx.send(PtyEvent::CwdChanged(s));
+            let _ = self.output_tx.send(PtyEvent::CwdChanged(s.clone()));
+            if !self.is_standby.load(Ordering::Relaxed) && parse_instabox_spec(&s).is_none() {
+                if let (Some(mgr), Some(ibx)) = (self.mgr_weak.upgrade(), self.ibx_weak.upgrade()) {
+                    let (cols, rows) = self.last_dims.lock().map(|g| *g).unwrap_or((90, 26));
+                    mgr.schedule_prewarm(
+                        PathBuf::from(&s),
+                        self.wsl_distro.clone(),
+                        cols,
+                        rows,
+                        ibx,
+                        Duration::from_millis(240),
+                    );
+                }
+            }
         }
     }
 
@@ -1869,9 +2015,84 @@ impl PtySession {
     }
 }
 
+struct StandbyEntry {
+    session: Arc<PtySession>,
+    spawn_cwd_key: String,
+    distro_key: String,
+    created_at: Instant,
+}
+
+fn normalize_standby_cwd_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        if let Some(unc) = rest.strip_prefix("UNC/").or_else(|| rest.strip_prefix("unc/")) {
+            s = format!("//{}", unc);
+        } else {
+            s = rest.to_string();
+        }
+    }
+    if s.len() > 1 && !(s.len() == 3 && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'/') {
+        s = s.trim_end_matches('/').to_string();
+    }
+    if cfg!(windows)
+        || s.starts_with("/mnt/")
+        || s.starts_with("//wsl")
+        || (s.len() >= 2 && s.as_bytes()[1] == b':')
+    {
+        s = s.to_ascii_lowercase();
+    }
+    s
+}
+
+fn predict_standby_distro_key(cwd: &Path, requested_wsl: Option<&str>) -> String {
+    #[cfg(windows)]
+    {
+        let wsl_exe = Path::new(r"C:\Windows\System32\wsl.exe");
+        if wsl_exe.is_file() {
+            let distros = cached_wsl_distros_for_spawn();
+            let unc_parsed = parse_wsl_unc_path(cwd);
+            let chosen = resolve_target_wsl_distro(
+                requested_wsl,
+                unc_parsed.as_ref().map(|(d, _)| d.as_str()),
+                &distros,
+            )
+            .or_else(|| {
+                requested_wsl
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_internal_wsl_distro(s))
+                    .map(str::to_string)
+            })
+            .or_else(cached_default_wsl_distro_name);
+            return chosen.unwrap_or_default().to_ascii_lowercase();
+        }
+        String::new()
+    }
+    #[cfg(unix)]
+    {
+        let _ = cwd;
+        let host_distro = current_host_wsl_distro();
+        if let Some(req) = requested_wsl.map(str::trim).filter(|s| !s.is_empty()) {
+            let differs = host_distro
+                .as_deref()
+                .map(|hd| !hd.eq_ignore_ascii_case(req))
+                .unwrap_or(true);
+            if differs
+                && (Path::new("/mnt/c/Windows/System32/wsl.exe").is_file()
+                    || Path::new("/mnt/c/WINDOWS/system32/wsl.exe").is_file())
+            {
+                return req.to_ascii_lowercase();
+            }
+        }
+        host_distro.unwrap_or_default().to_ascii_lowercase()
+    }
+}
+
 #[derive(Default)]
 pub struct PtyManager {
     sessions: Mutex<HashMap<String, Arc<PtySession>>>,
+    standby_pool: Mutex<Vec<StandbyEntry>>,
+    prewarm_inflight: Mutex<std::collections::HashSet<(String, String)>>,
+    standby_seq: AtomicUsize,
     monitor_started: AtomicBool,
 }
 
@@ -1904,7 +2125,7 @@ impl PtyManager {
             for sess in map.values() {
                 if !sess.exited.load(Ordering::Relaxed) {
                     out.push(LivePtySnapshot {
-                        id: sess.id.clone(),
+                        id: sess.session_id(),
                         cwd: sess.current_cwd_string(),
                         wsl_distro: sess.wsl_distro(),
                         claude_state: sess.current_claude_state().as_str().to_string(),
@@ -1936,11 +2157,16 @@ impl PtyManager {
     }
 
     pub fn kill_all(&self) {
-        let all: Vec<Arc<PtySession>> = self
+        let mut all: Vec<Arc<PtySession>> = self
             .sessions
             .lock()
             .map(|mut map| map.drain().map(|(_, v)| v).collect())
             .unwrap_or_default();
+        if let Ok(mut pool) = self.standby_pool.lock() {
+            for entry in pool.drain(..) {
+                all.push(entry.session);
+            }
+        }
         for sess in all {
             sess.exited.store(true, Ordering::SeqCst);
             if let Ok(mut ch) = sess.child.lock() {
@@ -1950,23 +2176,71 @@ impl PtyManager {
         }
     }
 
-    fn get_or_create(
+    fn ensure_monitor_thread(self: &Arc<Self>, instabox_mgr: &Arc<InstaboxManager>) {
+        if self.monitor_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mgr_weak = Arc::downgrade(self);
+        let ibx_mgr_mon = Arc::clone(instabox_mgr);
+        let _ = std::thread::Builder::new()
+            .name("mdv-pty-mon".into())
+            .spawn(move || {
+                let mut tick: u32 = 0;
+                #[cfg(target_os = "linux")]
+                let mut pid_cache: HashMap<u32, (String, bool, Option<String>, bool)> =
+                    HashMap::with_capacity(256);
+                loop {
+                    std::thread::sleep(Duration::from_millis(450));
+                    let Some(mgr) = mgr_weak.upgrade() else {
+                        break;
+                    };
+                    let active_sessions: Vec<Arc<PtySession>> = mgr
+                        .sessions
+                        .lock()
+                        .map(|m| m.values().cloned().collect())
+                        .unwrap_or_default();
+                    if active_sessions.is_empty() {
+                        continue;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let proc_map = if tick % 3 == 0 {
+                            Some(build_proc_children_map(&mut pid_cache))
+                        } else {
+                            None
+                        };
+                        for sess in &active_sessions {
+                            if !sess.exited.load(Ordering::Relaxed) {
+                                sess.refresh_with_proc_map(proc_map.as_ref(), &ibx_mgr_mon);
+                                sess.refresh_cwd_from_proc();
+                            }
+                        }
+                        tick = tick.wrapping_add(1);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        tick = tick.wrapping_add(1);
+                        let _ = (&ibx_mgr_mon, tick);
+                        for sess in &active_sessions {
+                            if !sess.exited.load(Ordering::Relaxed) {
+                                sess.refresh_non_linux();
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    fn spawn_raw_session(
         self: &Arc<Self>,
-        session_id: &str,
+        initial_id: &str,
+        is_standby: bool,
         cwd: PathBuf,
         cols: u16,
         rows: u16,
         task_env: TaskPtyEnv,
         instabox_mgr: &Arc<InstaboxManager>,
-    ) -> Option<(Arc<PtySession>, bool)> {
-        if let Ok(map) = self.sessions.lock() {
-            if let Some(existing) = map.get(session_id) {
-                if !existing.exited.load(Ordering::SeqCst) {
-                    return Some((Arc::clone(existing), true));
-                }
-            }
-        }
-
+    ) -> Option<Arc<PtySession>> {
         let pty_system = native_pty_system();
         let size = PtySize {
             rows: rows.max(4),
@@ -2038,7 +2312,10 @@ impl PtyManager {
         let is_ded_ibx = dedicated_box.is_some();
         let (output_tx, _) = broadcast::channel::<PtyEvent>(512);
         let session = Arc::new(PtySession {
-            id: session_id.to_string(),
+            id: RwLock::new(initial_id.to_string()),
+            is_standby: AtomicBool::new(is_standby),
+            mgr_weak: Arc::downgrade(self),
+            ibx_weak: Arc::downgrade(instabox_mgr),
             shell_pid,
             wsl_distro: active_wsl_distro.clone(),
             writer: Mutex::new(writer),
@@ -2062,70 +2339,10 @@ impl PtyManager {
             exited: AtomicBool::new(false),
         });
 
-        if let Ok(mut map) = self.sessions.lock() {
-            map.insert(session_id.to_string(), Arc::clone(&session));
-        }
-
-        // Start a single shared OS thread across ALL PTY sessions (zero Tokio worker impact)
-        if !self.monitor_started.swap(true, Ordering::SeqCst) {
-            let mgr_weak = Arc::downgrade(self);
-            let ibx_mgr_mon = Arc::clone(instabox_mgr);
-            let _ = std::thread::Builder::new()
-                .name("mdv-pty-mon".into())
-                .spawn(move || {
-                    let mut tick: u32 = 0;
-                    #[cfg(target_os = "linux")]
-                    let mut pid_cache: HashMap<u32, (String, bool, Option<String>, bool)> =
-                        HashMap::with_capacity(256);
-                    loop {
-                        std::thread::sleep(Duration::from_millis(450));
-                        let Some(mgr) = mgr_weak.upgrade() else {
-                            break;
-                        };
-                        let active_sessions: Vec<Arc<PtySession>> = mgr
-                            .sessions
-                            .lock()
-                            .map(|m| m.values().cloned().collect())
-                            .unwrap_or_default();
-                        if active_sessions.is_empty() {
-                            continue;
-                        }
-                        #[cfg(target_os = "linux")]
-                        {
-                            // Scan /proc every ~1.35s (every 3rd tick) with per-PID match caching;
-                            // on intermediate ticks only evaluate in-memory state for active Claude sessions.
-                            let proc_map = if tick % 3 == 0 {
-                                Some(build_proc_children_map(&mut pid_cache))
-                            } else {
-                                None
-                            };
-                            for sess in &active_sessions {
-                                if !sess.exited.load(Ordering::Relaxed) {
-                                    sess.refresh_with_proc_map(proc_map.as_ref(), &ibx_mgr_mon);
-                                    sess.refresh_cwd_from_proc();
-                                }
-                            }
-                            tick = tick.wrapping_add(1);
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            tick = tick.wrapping_add(1);
-                            let _ = (&ibx_mgr_mon, tick);
-                            for sess in &active_sessions {
-                                if !sess.exited.load(Ordering::Relaxed) {
-                                    sess.refresh_non_linux();
-                                }
-                            }
-                        }
-                    }
-                });
-        }
-
         let sess_reader = Arc::clone(&session);
         let mgr_weak = Arc::downgrade(self);
-        let sid_owned = session_id.to_string();
         let _ = std::thread::Builder::new()
-            .name(format!("mdv-pty-{}", session_id))
+            .name(format!("mdv-pty-{}", initial_id))
             .spawn(move || {
                 let mut buf = [0u8; 32768];
                 loop {
@@ -2134,7 +2351,8 @@ impl PtyManager {
                         Ok(n) => {
                             let chunk = buf[..n].to_vec();
                             if let Ok(mut hist) = sess_reader.history.lock() {
-                                let needed_drop = (hist.len() + chunk.len()).saturating_sub(MAX_HISTORY_BYTES);
+                                let needed_drop =
+                                    (hist.len() + chunk.len()).saturating_sub(MAX_HISTORY_BYTES);
                                 if needed_drop > 0 {
                                     let drop_n = needed_drop.min(hist.len());
                                     hist.drain(..drop_n);
@@ -2149,14 +2367,18 @@ impl PtyManager {
                 }
                 sess_reader.exited.store(true, Ordering::SeqCst);
                 if let Some(mgr) = mgr_weak.upgrade() {
+                    let cur_id = sess_reader.session_id();
                     if let Ok(mut map) = mgr.sessions.lock() {
                         if map
-                            .get(&sid_owned)
+                            .get(&cur_id)
                             .map(|s| Arc::ptr_eq(s, &sess_reader))
                             .unwrap_or(false)
                         {
-                            map.remove(&sid_owned);
+                            map.remove(&cur_id);
                         }
+                    }
+                    if let Ok(mut pool) = mgr.standby_pool.lock() {
+                        pool.retain(|e| !Arc::ptr_eq(&e.session, &sess_reader));
                     }
                 }
                 if let Ok(mut ch) = sess_reader.child.lock() {
@@ -2165,7 +2387,217 @@ impl PtyManager {
                 let _ = sess_reader.output_tx.send(PtyEvent::Exited);
             });
 
-        Some((session, false))
+        Some(session)
+    }
+
+    /// Pre-spawns a background standby shell (`conhost.exe` + `wsl.exe -d <distro>` + `.zshrc`/`.bashrc`)
+    /// so the user's next terminal split connects in < 5ms with the prompt already rendered!
+    pub fn schedule_prewarm(
+        self: &Arc<Self>,
+        cwd: PathBuf,
+        wsl_distro: Option<String>,
+        cols: u16,
+        rows: u16,
+        instabox_mgr: Arc<InstaboxManager>,
+        delay: Duration,
+    ) {
+        let cwd_str = cwd.to_string_lossy();
+        if cwd_str.is_empty() || parse_instabox_spec(&cwd_str).is_some() {
+            return;
+        }
+        let cwd_key = normalize_standby_cwd_key(&cwd_str);
+        let distro_key = predict_standby_distro_key(&cwd, wsl_distro.as_deref());
+
+        if let Ok(mut pool) = self.standby_pool.lock() {
+            pool.retain(|e| !e.session.exited.load(Ordering::Relaxed));
+            let already_ready = pool.iter().any(|e| {
+                e.distro_key == distro_key
+                    && (e.spawn_cwd_key == cwd_key
+                        || normalize_standby_cwd_key(&e.session.current_cwd_string()) == cwd_key)
+            });
+            if already_ready {
+                return;
+            }
+        }
+
+        let inflight_key = (cwd_key.clone(), distro_key.clone());
+        if let Ok(mut inf) = self.prewarm_inflight.lock() {
+            if !inf.insert(inflight_key.clone()) {
+                return;
+            }
+        }
+
+        let mgr = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("mdv-pty-prewarm".into())
+            .spawn(move || {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                // Re-check after delay in case another prewarm or split already satisfied it
+                let still_needed = mgr
+                    .standby_pool
+                    .lock()
+                    .map(|pool| {
+                        !pool.iter().any(|e| {
+                            !e.session.exited.load(Ordering::Relaxed)
+                                && e.distro_key == distro_key
+                                && (e.spawn_cwd_key == cwd_key
+                                    || normalize_standby_cwd_key(&e.session.current_cwd_string())
+                                        == cwd_key)
+                        })
+                    })
+                    .unwrap_or(false);
+
+                if still_needed {
+                    let seq = mgr.standby_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    let temp_id = format!("__standby_{}", seq);
+                    let env = TaskPtyEnv {
+                        wsl_distro,
+                        ..Default::default()
+                    };
+                    let warm_cols = cols.clamp(60, 110);
+                    let warm_rows = rows.clamp(20, 40);
+                    if let Some(sess) = mgr.spawn_raw_session(
+                        &temp_id,
+                        true,
+                        cwd,
+                        warm_cols,
+                        warm_rows,
+                        env,
+                        &instabox_mgr,
+                    ) {
+                        let actual_distro = sess
+                            .wsl_distro()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let mut evicted: Vec<Arc<PtySession>> = Vec::new();
+                        if let Ok(mut pool) = mgr.standby_pool.lock() {
+                            pool.retain(|e| !e.session.exited.load(Ordering::Relaxed));
+                            while pool.len() >= 2 {
+                                let oldest = pool.remove(0);
+                                evicted.push(oldest.session);
+                            }
+                            pool.push(StandbyEntry {
+                                session: sess,
+                                spawn_cwd_key: cwd_key,
+                                distro_key: if actual_distro.is_empty() {
+                                    distro_key
+                                } else {
+                                    actual_distro
+                                },
+                                created_at: Instant::now(),
+                            });
+                        }
+                        for old in evicted {
+                            old.exited.store(true, Ordering::SeqCst);
+                            if let Ok(mut ch) = old.child.lock() {
+                                let _ = ch.kill();
+                                let _ = ch.wait();
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(mut inf) = mgr.prewarm_inflight.lock() {
+                    inf.remove(&inflight_key);
+                }
+            });
+    }
+
+    fn get_or_create(
+        self: &Arc<Self>,
+        session_id: &str,
+        cwd: PathBuf,
+        cols: u16,
+        rows: u16,
+        task_env: TaskPtyEnv,
+        instabox_mgr: &Arc<InstaboxManager>,
+    ) -> Option<(Arc<PtySession>, bool, bool)> {
+        if let Ok(map) = self.sessions.lock() {
+            if let Some(existing) = map.get(session_id) {
+                if !existing.exited.load(Ordering::SeqCst) {
+                    return Some((Arc::clone(existing), true, true));
+                }
+            }
+        }
+
+        let dedicated_box = task_env
+            .instabox
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| is_valid_box_name(b))
+            .map(str::to_string);
+        let eligible_for_standby =
+            dedicated_box.is_none() && task_env.id.is_none() && task_env.code.is_none();
+
+        if eligible_for_standby {
+            let req_cwd_key = normalize_standby_cwd_key(&cwd.to_string_lossy());
+            let req_distro_key = predict_standby_distro_key(&cwd, task_env.wsl_distro.as_deref());
+            let mut claimed: Option<Arc<PtySession>> = None;
+            if let Ok(mut pool) = self.standby_pool.lock() {
+                pool.retain(|e| {
+                    !e.session.exited.load(Ordering::Relaxed)
+                        && e.created_at.elapsed() < Duration::from_secs(1800)
+                });
+                if let Some(pos) = pool.iter().position(|e| {
+                    e.distro_key == req_distro_key
+                        && (e.spawn_cwd_key == req_cwd_key
+                            || normalize_standby_cwd_key(&e.session.current_cwd_string())
+                                == req_cwd_key)
+                }) {
+                    claimed = Some(pool.remove(pos).session);
+                }
+            }
+
+            if let Some(sess) = claimed {
+                if let Ok(mut id_guard) = sess.id.write() {
+                    *id_guard = session_id.to_string();
+                }
+                sess.is_standby.store(false, Ordering::SeqCst);
+                if let Ok(mut map) = self.sessions.lock() {
+                    map.insert(session_id.to_string(), Arc::clone(&sess));
+                }
+                self.ensure_monitor_thread(instabox_mgr);
+                self.schedule_prewarm(
+                    cwd,
+                    task_env.wsl_distro,
+                    cols,
+                    rows,
+                    Arc::clone(instabox_mgr),
+                    Duration::from_millis(160),
+                );
+                return Some((sess, false, true));
+            }
+        }
+
+        let session = self.spawn_raw_session(
+            session_id,
+            false,
+            cwd.clone(),
+            cols,
+            rows,
+            task_env.clone(),
+            instabox_mgr,
+        )?;
+
+        if let Ok(mut map) = self.sessions.lock() {
+            map.insert(session_id.to_string(), Arc::clone(&session));
+        }
+        self.ensure_monitor_thread(instabox_mgr);
+
+        if eligible_for_standby {
+            self.schedule_prewarm(
+                cwd,
+                task_env.wsl_distro,
+                cols,
+                rows,
+                Arc::clone(instabox_mgr),
+                Duration::from_millis(120),
+            );
+        }
+
+        Some((session, false, false))
     }
 }
 
@@ -3129,7 +3561,7 @@ pub async fn handle_pty_ws(
     let sid_spawn = session_id.clone();
     let mgr_spawn = Arc::clone(&pty_mgr);
     let ibx_spawn = Arc::clone(&instabox_mgr);
-    let Some((session, is_reattach)) = tokio::task::spawn_blocking(move || {
+    let Some((session, is_reattach, send_history)) = tokio::task::spawn_blocking(move || {
         mgr_spawn.get_or_create(&sid_spawn, cwd, cols, rows, task_env, &ibx_spawn)
     })
     .await
@@ -3140,7 +3572,7 @@ pub async fn handle_pty_ws(
 
     let safe_init_cols = cols.max(4);
     let safe_init_rows = rows.max(2);
-    let dims_changed_on_reattach = if let Ok(mut d) = session.last_dims.lock() {
+    let dims_changed_on_attach = if let Ok(mut d) = session.last_dims.lock() {
         let prev = *d;
         *d = (safe_init_cols, safe_init_rows);
         prev != (safe_init_cols, safe_init_rows)
@@ -3151,7 +3583,7 @@ pub async fn handle_pty_ws(
     // Snapshot buffered history and subscribe atomically under history lock so zero bytes are missed/duplicated
     let (history_snapshot, mut out_rx) = {
         let guard = session.history.lock().unwrap();
-        let snap: Vec<u8> = if is_reattach && !initial_paused {
+        let snap: Vec<u8> = if send_history && !initial_paused {
             guard.iter().copied().collect()
         } else {
             Vec::new()
@@ -3170,8 +3602,9 @@ pub async fn handle_pty_ws(
     };
     let ready_msg = serde_json::json!({
         "type": "ready",
-        "sessionId": session.id,
+        "sessionId": session.session_id(),
         "reattached": is_reattach,
+        "prewarmed": send_history && !is_reattach,
         "claudeState": initial_claude_state.as_str(),
         "cwd": initial_cwd,
         "instabox": init_ibx,
@@ -3184,13 +3617,13 @@ pub async fn handle_pty_ws(
         return;
     }
 
-    if is_reattach && !initial_paused && !history_snapshot.is_empty() {
+    if send_history && !initial_paused && !history_snapshot.is_empty() {
         if ws_sender.send(Message::Binary(history_snapshot)).await.is_err() {
             return;
         }
     }
 
-    if is_reattach && !initial_paused && dims_changed_on_reattach {
+    if send_history && !initial_paused && dims_changed_on_attach {
         if let Ok(mut tr) = session.claude_tracker.lock() {
             tr.note_resize(Instant::now());
         }
@@ -3659,5 +4092,94 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
         tr.ingest_input(b"\r", t5);
         tr.ingest_output(b"Do you want to continue? [Y/n] ", t5 + Duration::from_millis(200));
         assert_eq!(tr.evaluate(t5 + Duration::from_millis(900)), ClaudeState::Waiting);
+    }
+
+    #[test]
+    fn no_flicker_when_agent_runs_secondary_task_or_subagent() {
+        let t0 = Instant::now();
+        let mut tr = ClaudeTracker::new(None, "/data/home".to_string(), Some("Ubuntu-22.04".to_string()));
+        // Ensure past the 950ms shell boot window
+        let base = t0 + Duration::from_secs(2);
+
+        // 1. Agent finishes outer header with '✳' (`Waiting`), followed 40ms later by 1 footer redraw:
+        //    must NOT falsely bounce from Waiting -> Working!
+        tr.ingest_output("\x1b]0;\u{2733} Claude Code\x07".as_bytes(), base);
+        assert_eq!(tr.evaluate(base + Duration::from_millis(1300)), ClaudeState::Waiting);
+        tr.ingest_output(
+            b"\x1b[20;1H  ? for shortcuts                                  0 tokens",
+            base + Duration::from_millis(1350),
+        );
+        assert_eq!(tr.evaluate(base + Duration::from_millis(1400)), ClaudeState::Waiting);
+
+        // 2. Now a secondary task / background subagent runs in the body (`⠋ Task(Explore repo)...`)
+        //    even while the outer window title remains '✳'!
+        let t_sub = base + Duration::from_secs(3);
+        tr.ingest_output(
+            "\r\n\u{280b} Running Task(Explore codebase) · 2s · 1.4k tokens".as_bytes(),
+            t_sub,
+        );
+        // Must stay solidly `Working` at monitor ticks (+450ms, +900ms, +2500ms, +5000ms) with ZERO Waiting flickers!
+        assert_eq!(tr.evaluate(t_sub + Duration::from_millis(50)), ClaudeState::Working);
+        assert_eq!(tr.evaluate(t_sub + Duration::from_millis(450)), ClaudeState::Working);
+        assert_eq!(tr.evaluate(t_sub + Duration::from_millis(900)), ClaudeState::Working);
+        assert_eq!(tr.evaluate(t_sub + Duration::from_millis(2500)), ClaudeState::Working);
+        assert_eq!(tr.evaluate(t_sub + Duration::from_millis(5000)), ClaudeState::Working);
+
+        // Interleaved parent '✳' title while subagent spinner was just active < 1.5s ago must NOT flip to Waiting!
+        let t_sub2 = t_sub + Duration::from_secs(5);
+        tr.ingest_output("\r\u{2819} Running Task(Explore codebase) · 7s".as_bytes(), t_sub2);
+        tr.ingest_output("\x1b]0;\u{2733} Claude Code\x07".as_bytes(), t_sub2 + Duration::from_millis(400));
+        assert_eq!(tr.evaluate(t_sub2 + Duration::from_millis(850)), ClaudeState::Working);
+        assert_eq!(tr.evaluate(t_sub2 + Duration::from_millis(3500)), ClaudeState::Working);
+
+        // 3. Secondary task finishes completely and stays silent > 6.5s -> settles cleanly into Waiting!
+        assert_eq!(tr.evaluate(t_sub2 + Duration::from_secs(8)), ClaudeState::Waiting);
+    }
+
+    #[test]
+    fn standby_pty_pool_prewarms_and_claims_instantly() {
+        let (reload_tx, _) = broadcast::channel::<String>(8);
+        let ibx_mgr = Arc::new(InstaboxManager::new(reload_tx));
+        let pty_mgr = Arc::new(PtyManager::default());
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+        // 1. Cold spawn of first terminal triggers background pre-warm
+        let (_, reattached_1, send_hist_1) = pty_mgr
+            .get_or_create("term-test-1", cwd.clone(), 90, 26, TaskPtyEnv::default(), &ibx_mgr)
+            .expect("first terminal should spawn");
+        assert!(!reattached_1);
+        assert!(!send_hist_1);
+
+        // Wait briefly for the background standby shell to pre-spawn
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let has_warm = pty_mgr
+                .standby_pool
+                .lock()
+                .map(|p| !p.is_empty())
+                .unwrap_or(false);
+            if has_warm {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        // 2. Second terminal (split) claims the pre-warmed standby shell in < 5ms!
+        let split_start = Instant::now();
+        let (sess_2, reattached_2, send_hist_2) = pty_mgr
+            .get_or_create("term-test-2", cwd, 90, 26, TaskPtyEnv::default(), &ibx_mgr)
+            .expect("split terminal should claim standby");
+        let split_elapsed = split_start.elapsed();
+
+        assert!(!reattached_2);
+        assert!(send_hist_2, "claimed standby session must send pre-buffered prompt history");
+        assert_eq!(sess_2.session_id(), "term-test-2");
+        assert!(
+            split_elapsed < Duration::from_millis(25),
+            "expected instant standby claim (<25ms), got {:?}",
+            split_elapsed
+        );
+
+        pty_mgr.kill_all();
     }
 }

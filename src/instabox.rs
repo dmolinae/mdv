@@ -1788,16 +1788,12 @@ impl InstaboxManager {
                         .unwrap_or_else(|| PathBuf::from(r"C:\"));
                     let lower = bin.to_string_lossy().to_ascii_lowercase();
                     let mut cmd = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                        let mut c = CommandBuilder::new("powershell.exe");
-                        let esc_bin = bin.to_string_lossy().replace('\'', "''");
-                        let esc_box = box_name.replace('\'', "''");
+                        let mut c = CommandBuilder::new("cmd.exe");
                         c.args([
-                            "-NoLogo",
-                            "-NoProfile",
-                            "-ExecutionPolicy",
-                            "Bypass",
-                            "-Command",
-                            &format!("& '{}' ssh '{}'", esc_bin, esc_box),
+                            "/d",
+                            "/s",
+                            "/c",
+                            &format!("\"\"{}\" ssh \"{}\"\"" , bin.display(), box_name),
                         ]);
                         c
                     } else {

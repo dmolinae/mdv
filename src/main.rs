@@ -985,7 +985,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.28.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.29.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1346,7 +1346,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.28.0"></script>
+  <script src="/assets/app.js?v=2.29.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -2224,8 +2224,28 @@ async fn api_open_external_handler(Json(payload): Json<OpenExternalPayload>) -> 
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
-async fn api_prefs_handler(Json(patch): Json<serde_json::Value>) -> impl IntoResponse {
-    Json(save_user_config(patch))
+async fn api_prefs_handler(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let new_wsl = patch
+        .get("wsl_distro")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let saved = save_user_config(patch);
+    if let Some(distro) = new_wsl {
+        state.pty_mgr.schedule_prewarm(
+            state.workspace_dir(),
+            Some(distro),
+            90,
+            26,
+            Arc::clone(&state.instabox_mgr),
+            Duration::from_millis(40),
+        );
+    }
+    Json(saved)
 }
 
 async fn api_health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2779,12 +2799,17 @@ fn resolve_fast_pty_cwd(raw: Option<&str>, fallback: PathBuf) -> PathBuf {
         if cleaned.starts_with(r"\\") {
             return fallback;
         }
-        let p = PathBuf::from(cleaned);
-        if p.is_dir() {
-            p
-        } else {
-            fallback
+        // Avoid synchronous Win32 GetFileAttributesW on Tokio worker thread before WS upgrade;
+        // local drive paths like `C:\...` are already validated by active panes or workspace!
+        let bytes = cleaned.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return PathBuf::from(cleaned);
         }
+        fallback
     }
     #[cfg(not(windows))]
     {
