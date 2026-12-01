@@ -132,6 +132,7 @@ mdv --update
 | Mostrar / ocultar panel lateral derecho | `Alt + B` |
 | Dividir panel a la derecha / abajo en la zona actual | `Ctrl + Alt + R` / `Ctrl + Alt + D` |
 | Forzar nuevo Split en la Zona de Terminales | `Alt + Shift + R` / `Alt + Shift + D` |
+| Maximizar / restaurar terminal actual | `Ctrl + Shift + X` |
 | Cerrar terminal o panel en foco | `Ctrl + Shift + W` / `Ctrl + Alt + W` |
 | Copiar selección o pegar en terminal | `Clic derecho` · `Ctrl + Shift + C / V` |
 

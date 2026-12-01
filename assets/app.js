@@ -140,6 +140,11 @@
   const termIbxWrapEl = document.getElementById('mdv-term-ibx-wrap');
   const btnTermInstabox = document.getElementById('mdv-term-instabox-btn');
   const termIbxPopoverEl = document.getElementById('mdv-term-ibx-popover');
+  const termMoreWrapEl = document.getElementById('mdv-term-more-wrap');
+  const btnTermMore = document.getElementById('mdv-term-more-btn');
+  const termMorePopoverEl = document.getElementById('mdv-term-more-popover');
+  const btnTermZoomMenu = document.getElementById('mdv-term-zoom-menu-btn');
+  const termZoomMenuLabelEl = document.getElementById('mdv-term-zoom-menu-label');
   const bgActivityBtnEl = document.getElementById('mdv-bg-activity-btn');
   const topbarEl = document.getElementById('mdv-topbar');
   const workspaceCrumbEl = document.querySelector('.mdv-workspace-crumb-main');
@@ -189,7 +194,7 @@
     const isInteractiveTopbarTarget = (target) =>
       Boolean(
         target?.closest?.(
-          'button, select, input, a, .mdv-combobox, .mdv-combobox-popover, .mdv-settings-wrap, .mdv-settings-popover, .mdv-home-wrap, .mdv-home-popover, .mdv-term-wsl-wrap, .mdv-wsl-popover, .mdv-term-ibx-wrap, .mdv-ibx-popover, .mdv-btn-pill-group, .mdv-win-controls'
+          'button, select, input, a, .mdv-combobox, .mdv-combobox-popover, .mdv-settings-wrap, .mdv-settings-popover, .mdv-home-wrap, .mdv-home-popover, .mdv-term-wsl-wrap, .mdv-wsl-popover, .mdv-term-ibx-wrap, .mdv-ibx-popover, .mdv-term-more-wrap, .mdv-term-more-popover, .mdv-btn-pill-group, .mdv-win-controls'
         )
       );
 
@@ -388,6 +393,7 @@
 
   let focusedMdPaneId = null;
   let focusedTermPaneId = null;
+  let zoomedTermPaneId = null;
   let focusZone = 'terminal'; // 'terminal' | 'files' | 'markdown' | 'clickup'
   let activeSideTab = 'markdown'; // 'markdown' | 'clickup'
   let treeCursorEl = null;
@@ -464,6 +470,84 @@
     return visibleTermPanes()[0] || null;
   }
 
+  function syncTerminalZoomUi() {
+    const visTerms = visibleTermPanes();
+    if (zoomedTermPaneId) {
+      const zPane = termPanes.get(zoomedTermPaneId);
+      if (!zPane || zPane.isHidden || visTerms.length <= 1) {
+        zoomedTermPaneId = null;
+      }
+    }
+    if (termZoneEl) {
+      if (zoomedTermPaneId) {
+        termZoneEl.setAttribute('data-zoomed-pane', zoomedTermPaneId);
+      } else {
+        termZoneEl.removeAttribute('data-zoomed-pane');
+      }
+    }
+    for (const [id, p] of termPanes.entries()) {
+      const isZoomed = id === zoomedTermPaneId;
+      p.section.classList.toggle('is-zoomed', isZoomed);
+      const zBtn = p.zoomBtnEl;
+      if (zBtn) {
+        zBtn.classList.toggle('is-active', isZoomed);
+        zBtn.setAttribute('aria-pressed', isZoomed ? 'true' : 'false');
+        zBtn.title = isZoomed
+          ? 'Restaurar vista dividida de terminales (Ctrl+Shift+X)'
+          : 'Maximizar terminal al tamaño completo (Ctrl+Shift+X)';
+      }
+    }
+    if (btnTermZoomMenu) {
+      btnTermZoomMenu.hidden = visTerms.length <= 1;
+    }
+    if (termZoomMenuLabelEl) {
+      termZoomMenuLabelEl.textContent = zoomedTermPaneId
+        ? 'Restaurar vista dividida'
+        : 'Maximizar terminal';
+    }
+  }
+
+  function clearZoomedTerminalPane({ fit = true } = {}) {
+    if (!zoomedTermPaneId) return false;
+    zoomedTermPaneId = null;
+    syncTerminalZoomUi();
+    if (fit) {
+      requestAnimationFrame(() => fitAllTerminals());
+    }
+    return true;
+  }
+
+  function toggleZoomTerminalPane(targetPaneId = null) {
+    const pane =
+      (targetPaneId ? termPanes.get(targetPaneId) : null) ||
+      (focusedTermPaneId ? termPanes.get(focusedTermPaneId) : null) ||
+      activeTermPane();
+    if (!pane || pane.isHidden) return;
+
+    if (zoomedTermPaneId === pane.id) {
+      zoomedTermPaneId = null;
+      syncTerminalZoomUi();
+      setFocusZone('terminal', pane.id, false);
+      requestAnimationFrame(() => fitAllTerminals());
+      showToast('Vista dividida restaurada');
+      return;
+    }
+
+    if (visibleTermPanes().length <= 1) {
+      setFocusZone('terminal', pane.id, false);
+      showToast('La terminal ya ocupa todo el espacio');
+      return;
+    }
+
+    zoomedTermPaneId = pane.id;
+    syncTerminalZoomUi();
+    setFocusZone('terminal', pane.id, false);
+    requestAnimationFrame(() => {
+      pane.fitTerminal();
+    });
+    showToast('Terminal maximizada (Ctrl+Shift+X para restaurar)');
+  }
+
   function updateZoneCounts() {
     const visTerms = visibleTermPanes().length;
     mdZoneEl.setAttribute('data-md-count', String(mdPanes.size));
@@ -479,6 +563,8 @@
             : 'Sin terminales abiertas';
       }
     }
+    syncTerminalZoomUi();
+    syncWslTopbarLabel();
     syncBackgroundActivityUi();
     document.querySelectorAll('[data-pane-sync]').forEach((b) => b.classList.toggle('is-active', syncScroll));
   }
@@ -1188,17 +1274,50 @@
     return def ? def.name : '';
   }
 
+  function getTerminalPaneTypeKey(pane) {
+    if (!pane) return '';
+    if (pane.instabox) {
+      return `ibx:${String(pane.instabox).trim().toLowerCase()}`;
+    }
+    const distro = String(pane.wslDistro || '').trim().toLowerCase();
+    if (distro && wslState.available) {
+      return `wsl:${distro}`;
+    }
+    return 'local';
+  }
+
+  function hasMultipleOpenTerminalTypes() {
+    if (termPanes.size <= 1) return false;
+    const types = new Set();
+    for (const p of termPanes.values()) {
+      const k = getTerminalPaneTypeKey(p);
+      if (k) types.add(k);
+      if (types.size > 1) return true;
+    }
+    return false;
+  }
+
   function syncWslTopbarLabel() {
-    if (!termWslLabelEl) return;
-    const focused = focusedTermPaneId ? termPanes.get(focusedTermPaneId) : null;
-    const paneDistro =
-      focused && !focused.isHidden && !focused.dedicatedInstabox && focused.wslDistro
-        ? focused.wslDistro
-        : '';
-    const label = paneDistro || resolveCurrentWslDistro() || 'WSL';
-    termWslLabelEl.textContent = label;
-    if (btnTermWsl) {
-      btnTermWsl.title = `Instancia WSL activa: ${label} — clic para cambiar`;
+    const multiTypes = hasMultipleOpenTerminalTypes();
+    if (termWslLabelEl) {
+      const focused = focusedTermPaneId ? termPanes.get(focusedTermPaneId) : null;
+      const paneDistro =
+        focused && !focused.isHidden && !focused.dedicatedInstabox && focused.wslDistro
+          ? focused.wslDistro
+          : '';
+      const label = paneDistro || resolveCurrentWslDistro() || 'WSL';
+      termWslLabelEl.textContent = label;
+      termWslLabelEl.hidden = !multiTypes;
+      if (btnTermWsl) {
+        btnTermWsl.title = `Instancia WSL activa: ${label} — clic para cambiar`;
+      }
+    }
+    for (const p of termPanes.values()) {
+      if (p.wslBadgeEl) {
+        p.wslBadgeEl.hidden = Boolean(
+          !multiTypes || p.instabox || !p.wslDistro || !wslState.available
+        );
+      }
     }
   }
 
@@ -1274,6 +1393,37 @@
     return Boolean(termIbxPopoverEl && !termIbxPopoverEl.hidden);
   }
 
+  function isTermMoreMenuOpen() {
+    return Boolean(termMorePopoverEl && !termMorePopoverEl.hidden);
+  }
+
+  function closeTermMoreMenu({ restoreTerminalFocus = false } = {}) {
+    if (!termMorePopoverEl || termMorePopoverEl.hidden) return;
+    termMorePopoverEl.hidden = true;
+    termMoreWrapEl?.classList.remove('is-open');
+    btnTermMore?.setAttribute('aria-expanded', 'false');
+    if (restoreTerminalFocus && focusZone === 'terminal') {
+      activeTermPane()?.term?.focus?.();
+    }
+  }
+
+  function toggleTermMoreMenu() {
+    if (!termMorePopoverEl) return;
+    if (!termMorePopoverEl.hidden) {
+      closeTermMoreMenu({ restoreTerminalFocus: true });
+      return;
+    }
+    closeSettingsMenu({ restoreTerminalFocus: false });
+    closeHomeMenu({ restoreTerminalFocus: false });
+    closeWslMenu({ restoreTerminalFocus: false });
+    closeIbxMenu({ restoreTerminalFocus: false });
+    if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
+    syncTerminalZoomUi();
+    termMorePopoverEl.hidden = false;
+    termMoreWrapEl?.classList.add('is-open');
+    btnTermMore?.setAttribute('aria-expanded', 'true');
+  }
+
   function closeHomeMenu({ restoreTerminalFocus = false } = {}) {
     if (!homePopoverEl || homePopoverEl.hidden) return;
     homePopoverEl.hidden = true;
@@ -1334,6 +1484,7 @@
     closeHomeMenu({ restoreTerminalFocus: false });
     closeWslMenu({ restoreTerminalFocus: false });
     closeIbxMenu({ restoreTerminalFocus: false });
+    closeTermMoreMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) {
       activeOpenCombobox.close({ restoreTerminalFocus: false });
     }
@@ -1410,6 +1561,7 @@
     closeHomeMenu({ restoreTerminalFocus: false });
     closeWslMenu({ restoreTerminalFocus: false });
     closeIbxMenu({ restoreTerminalFocus: false });
+    closeTermMoreMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
     wslState.targetPaneId = targetPaneId || focusedTermPaneId || null;
     wslState.anchorEl = nextAnchor;
@@ -1546,6 +1698,7 @@
     closeSettingsMenu({ restoreTerminalFocus: false });
     closeHomeMenu({ restoreTerminalFocus: false });
     closeWslMenu({ restoreTerminalFocus: false });
+    closeTermMoreMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
     termIbxPopoverEl.hidden = false;
     termIbxWrapEl?.classList.add('is-open');
@@ -1698,6 +1851,7 @@
     closeSettingsMenu({ restoreTerminalFocus: false });
     closeWslMenu({ restoreTerminalFocus: false });
     closeIbxMenu({ restoreTerminalFocus: false });
+    closeTermMoreMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
     homePopoverEl.hidden = false;
     homeWrapEl?.classList.add('is-open');
@@ -1736,6 +1890,9 @@
     }
     if (isIbxMenuOpen() && !termIbxWrapEl?.contains(e.target)) {
       closeIbxMenu({ restoreTerminalFocus: false });
+    }
+    if (isTermMoreMenuOpen() && !termMoreWrapEl?.contains(e.target)) {
+      closeTermMoreMenu({ restoreTerminalFocus: false });
     }
   });
 
@@ -2041,6 +2198,7 @@
     closeHomeMenu({ restoreTerminalFocus: false });
     closeWslMenu({ restoreTerminalFocus: false });
     closeIbxMenu({ restoreTerminalFocus: false });
+    closeTermMoreMenu({ restoreTerminalFocus: false });
     if (activeOpenCombobox) activeOpenCombobox.close({ restoreTerminalFocus: false });
 
     const backdrop = ensureBrowserPickerDom();
@@ -2518,6 +2676,7 @@
 
   function fitAllTerminals() {
     for (const tp of termPanes.values()) {
+      if (zoomedTermPaneId && tp.id !== zoomedTermPaneId) continue;
       tp.fitTerminal?.();
     }
   }
@@ -2607,7 +2766,7 @@
         const tip = `${baseTip} — clic para abrir tarea en ClickUp`;
         leftBadge = `<span class="mdv-term-task-badge${taskClickCls}" data-pane-task-badge="${id}"${colorStyleAttr} title="${escapeHtmlAttr(tip)}">${escapeHtmlAttr(taskMeta.code)}</span>`;
       }
-      const showWslBadge = Boolean(wslDistroName && !instaboxName);
+      const showWslBadge = Boolean(wslDistroName && !instaboxName && hasMultipleOpenTerminalTypes());
       const wslBadge = `<button type="button" class="mdv-term-wsl-badge" data-pane-wsl-badge="${id}" title="${escapeHtmlAttr(
         wslDistroName ? `Instancia WSL: ${wslDistroName} (clic para cambiar)` : 'Cambiar instancia WSL'
       )}"${showWslBadge ? '' : ' hidden'}>${escapeHtmlAttr(wslDistroName || '')}</button>`;
@@ -2624,6 +2783,7 @@
         taskMeta && !worktreeMeta
           ? `<button type="button" class="mdv-pane-btn" data-pane-hide="${id}" title="Ocultar terminal en 2° plano (toggle)">—</button>`
           : '';
+      const zoomBtn = `<button type="button" class="mdv-pane-btn mdv-pane-zoom-btn" data-pane-zoom="${id}" title="Maximizar terminal al tamaño completo (Ctrl+Shift+X)" aria-label="Maximizar terminal" aria-pressed="false"><svg class="mdv-icon-pane-expand" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 1.5h3v3M4.5 10.5h-3v-3M10.5 1.5 6.8 5.2M1.5 10.5l3.7-3.7"/></svg><svg class="mdv-icon-pane-restore" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 4.5h-3v-3M1.5 7.5h3v3M7.5 4.5l3.3-3.3M4.5 7.5l-3.3 3.3"/></svg></button>`;
       return `
         <div class="mdv-pane-bar">
           <div class="mdv-pane-bar-left">
@@ -2638,6 +2798,7 @@
             ${setHomeBtn}
             ${wtSlot}
             ${hideBtn}
+            ${zoomBtn}
             <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="terminal" title="Cerrar esta terminal (Ctrl+Shift+W / Ctrl+Alt+W)">✕</button>
           </div>
         </div>`;
@@ -2792,9 +2953,7 @@
         pane.ibxBadgeEl.hidden = true;
       }
     }
-    if (pane.wslBadgeEl) {
-      pane.wslBadgeEl.hidden = Boolean(pane.instabox || !pane.wslDistro || !wslState.available);
-    }
+    syncWslTopbarLabel();
 
     if (!pane.taskMeta && !pane.worktreeMeta && !pane.hasCustomOscTitle && pane.titleEl) {
       if (pane.instabox) {
@@ -3802,6 +3961,7 @@
     const ibxBadgeEl = section.querySelector('[data-pane-ibx-badge]');
     const wtSlotEl = section.querySelector('[data-pane-wt-slot]');
     const setHomeBtnEl = section.querySelector('[data-pane-set-home]');
+    const zoomBtnEl = section.querySelector('[data-pane-zoom]');
 
     const termPx = computeTermFontSize(zoomPercent);
     const term = window.Terminal
@@ -3972,6 +4132,7 @@
       ibxBadgeEl,
       wtSlotEl,
       setHomeBtnEl,
+      zoomBtnEl,
       claudeState: 'none',
       workingSince: 0,
       bgDone: false,
@@ -3994,8 +4155,8 @@
         if (pane.wslBadgeEl) {
           pane.wslBadgeEl.textContent = cleanedDistro;
           pane.wslBadgeEl.title = `Instancia WSL: ${cleanedDistro} (clic para cambiar)`;
-          pane.wslBadgeEl.hidden = !wslState.available;
         }
+        syncWslTopbarLabel();
         const uncMatch = String(targetCwd || '')
           .replace(/\//g, '\\')
           .match(/^\\\\wsl(?:\.localhost|\$)\\([^\\]+)(?:\\|$)/i);
@@ -4168,7 +4329,7 @@
             return false;
           }
           if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey) {
-            if (ev.code === 'KeyW' || kLow === 'w') {
+            if (ev.code === 'KeyW' || kLow === 'w' || ev.code === 'KeyX' || kLow === 'x') {
               return false;
             }
             if (ev.code === 'KeyC' && term.hasSelection()) {
@@ -4190,7 +4351,7 @@
             if (isNativeMacHost && !ev.shiftKey && (ev.code === 'KeyQ' || kLow === 'q')) {
               return false;
             }
-            if (ev.shiftKey && (ev.code === 'KeyW' || kLow === 'w')) {
+            if (ev.shiftKey && (ev.code === 'KeyW' || kLow === 'w' || ev.code === 'KeyX' || kLow === 'x')) {
               return false;
             }
             if (!ev.shiftKey && (ev.code === 'KeyP' || kLow === 'p')) {
@@ -4299,11 +4460,8 @@
                     if (pane.wslBadgeEl) {
                       pane.wslBadgeEl.textContent = msg.wslDistro;
                       pane.wslBadgeEl.title = `Instancia WSL: ${msg.wslDistro} (clic para cambiar)`;
-                      pane.wslBadgeEl.hidden = Boolean(pane.instabox || !wslState.available);
                     }
-                    if (pane.id === focusedTermPaneId) {
-                      syncWslTopbarLabel();
-                    }
+                    syncWslTopbarLabel();
                     if (prevWsl !== msg.wslDistro) {
                       scheduleSaveWorkspaceState();
                     }
@@ -4350,10 +4508,10 @@
                       pane.remoteCwd = '';
                       pane.wslDistro = resolveCurrentWslDistro();
                       if (pane.ibxBadgeEl) pane.ibxBadgeEl.hidden = true;
-                      if (pane.wslBadgeEl && pane.wslDistro && wslState.available) {
+                      if (pane.wslBadgeEl && pane.wslDistro) {
                         pane.wslBadgeEl.textContent = pane.wslDistro;
-                        pane.wslBadgeEl.hidden = false;
                       }
+                      syncWslTopbarLabel();
                     }
                     fetch('/api/pty/kill', {
                       method: 'POST',
@@ -4409,7 +4567,9 @@
         });
 
         resizeObserver = new ResizeObserver(() => {
-          if (isDraggingSplit || pane.isHidden) return;
+          if (isDraggingSplit || pane.isHidden || (zoomedTermPaneId && zoomedTermPaneId !== id)) {
+            return;
+          }
           if (resizeRaf) cancelAnimationFrame(resizeRaf);
           resizeRaf = requestAnimationFrame(() => {
             resizeRaf = 0;
@@ -4606,6 +4766,9 @@
   }
 
   function attachPaneToTermTree(pane, preferredDirection = null) {
+    if (!workspaceRestoring) {
+      clearZoomedTerminalPane({ fit: false });
+    }
     pane.el.style.flex = '1 1 100%';
     if (!termRootTree) {
       termRootTree = pane;
@@ -4627,6 +4790,9 @@
   function hideTerminalPane(paneId) {
     const pane = termPanes.get(paneId);
     if (!pane || pane.isHidden) return;
+    if (zoomedTermPaneId === paneId) {
+      zoomedTermPaneId = null;
+    }
     const sibling = detachPaneFromTermTree(pane);
     pane.isHidden = true;
     pane.setOutputPaused?.(true);
@@ -4749,6 +4915,7 @@
 
   function openTaskWorktreeTerminal(sourcePaneId, wtPath, wtRepo) {
     if (!wtPath) return;
+    clearZoomedTerminalPane({ fit: false });
     const sourcePane = sourcePaneId ? termPanes.get(sourcePaneId) : null;
     const targetPane =
       (sourcePane && !sourcePane.isHidden ? sourcePane : null) || activeTermPane();
@@ -4915,6 +5082,7 @@
 
   // Split inside Principal Terminal Zone (Left)
   function splitTerminalPane(targetId, direction = 'vertical', cwd = '', extra = {}) {
+    clearZoomedTerminalPane({ fit: false });
     const requested = targetId ? termPanes.get(targetId) : null;
     const targetPane = (requested && !requested.isHidden ? requested : null) || activeTermPane();
     const explicitBox = extra.instabox || null;
@@ -5030,6 +5198,10 @@
     if (!pane.taskMeta && termPanes.size <= 1) {
       showToast('La vista principal mantiene al menos 1 terminal activa');
       return;
+    }
+
+    if (zoomedTermPaneId === paneId) {
+      zoomedTermPaneId = null;
     }
 
     let sibling = null;
@@ -5297,13 +5469,14 @@
   }
 
   function findNeighborInMap(curPane, paneMap, dir) {
+    if (paneMap === termPanes && zoomedTermPaneId) return null;
     const curRect = curPane.section.getBoundingClientRect();
     let best = null;
     let bestDist = Infinity;
     let bestOverlap = -1;
 
     for (const cand of paneMap.values()) {
-      if (cand.id === curPane.id) continue;
+      if (cand.id === curPane.id || cand.isHidden) continue;
       const r = cand.section.getBoundingClientRect();
       if (r.width < 10 || r.height < 10) continue;
 
@@ -5345,7 +5518,13 @@
   }
 
   function pickEdgePane(paneMap, edge, refRect = null) {
-    const list = Array.from(paneMap.values()).filter((p) => p.section.getBoundingClientRect().width > 10);
+    if (paneMap === termPanes && zoomedTermPaneId) {
+      const zPane = termPanes.get(zoomedTermPaneId);
+      if (zPane && !zPane.isHidden) return zPane;
+    }
+    const list = Array.from(paneMap.values()).filter(
+      (p) => !p.isHidden && p.section.getBoundingClientRect().width > 10
+    );
     if (!list.length) return null;
     list.sort((a, b) => {
       const ra = a.section.getBoundingClientRect();
@@ -5709,8 +5888,18 @@
   btnWide?.addEventListener('click', toggleWideMode);
   btnSplitV?.addEventListener('click', () => splitMarkdownPane(focusedMdPaneId, 'vertical'));
   btnSplitH?.addEventListener('click', () => splitMarkdownPane(focusedMdPaneId, 'horizontal'));
-  btnTermV?.addEventListener('click', () => splitTerminalPane(focusedTermPaneId, 'vertical'));
-  btnTermH?.addEventListener('click', () => splitTerminalPane(focusedTermPaneId, 'horizontal'));
+  btnTermV?.addEventListener('click', () => {
+    closeTermMoreMenu({ restoreTerminalFocus: false });
+    splitTerminalPane(focusedTermPaneId, 'vertical');
+  });
+  btnTermH?.addEventListener('click', () => {
+    closeTermMoreMenu({ restoreTerminalFocus: false });
+    splitTerminalPane(focusedTermPaneId, 'horizontal');
+  });
+  btnTermZoomMenu?.addEventListener('click', () => {
+    closeTermMoreMenu({ restoreTerminalFocus: false });
+    toggleZoomTerminalPane(focusedTermPaneId);
+  });
   btnSearch?.addEventListener('click', () => openSearchBar());
   btnSettings?.addEventListener('click', (e) => {
     e.preventDefault();
@@ -6096,6 +6285,7 @@
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">Alt+B</kbd></span></div>
             <div class="mdv-help-row"><span>Split Right / Down en zona actual</span><span><kbd class="mdv-kbd">Ctrl+Alt+R</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+D</kbd></span></div>
             <div class="mdv-help-row"><span>Forzar nuevo Split Terminal</span><span><kbd class="mdv-kbd">Alt+Shift+R</kbd> / <kbd class="mdv-kbd">Alt+Shift+D</kbd></span></div>
+            <div class="mdv-help-row"><span>Maximizar / restaurar terminal</span><span><kbd class="mdv-kbd">Ctrl+Shift+X</kbd></span></div>
             <div class="mdv-help-row"><span>Cerrar terminal en foco</span><span><kbd class="mdv-kbd">Ctrl+Shift+W</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+W</kbd></span></div>
             <div class="mdv-help-row"><span>Copiar selección / Pegar</span><span><kbd class="mdv-kbd">Clic derecho</kbd> · <kbd class="mdv-kbd">Ctrl+Shift+C/V</kbd></span></div>
           </div>
@@ -6137,6 +6327,12 @@
     e.preventDefault();
     e.stopPropagation();
     toggleIbxMenu();
+  });
+
+  btnTermMore?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    toggleTermMoreMenu();
   });
 
   document.addEventListener('submit', async (e) => {
@@ -6324,6 +6520,15 @@
     if (paneHideBtn) {
       const pid = paneHideBtn.getAttribute('data-pane-hide');
       if (pid) hideTerminalPane(pid);
+      return;
+    }
+
+    const paneZoomBtn = e.target.closest('[data-pane-zoom]');
+    if (paneZoomBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const pid = paneZoomBtn.getAttribute('data-pane-zoom');
+      if (pid) toggleZoomTerminalPane(pid);
       return;
     }
 
@@ -6531,6 +6736,14 @@
         }
         return;
       }
+      if (isTermMoreMenuOpen()) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeTermMoreMenu({ restoreTerminalFocus: true });
+        }
+        return;
+      }
       if (modalEl && !modalEl.hidden && e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -6572,6 +6785,12 @@
               closeTerminalPane(curTerm.id);
             }
           }
+          return;
+        }
+        if (e.shiftKey && (e.code === 'KeyX' || kLow === 'x')) {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleZoomTerminalPane(focusedTermPaneId);
           return;
         }
         if (!e.shiftKey && !inInput && (e.code === 'KeyP' || kLow === 'p')) {
@@ -6648,6 +6867,14 @@
             closeTerminalPane(curTerm.id);
           }
         }
+        return;
+      }
+
+      // Toggle maximize focused terminal with Ctrl+Shift+X
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'KeyX' || e.key?.toLowerCase() === 'x')) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleZoomTerminalPane(focusedTermPaneId);
         return;
       }
 

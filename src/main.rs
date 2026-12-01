@@ -1022,16 +1022,10 @@ fn build_html_shell(
           <span class="mdv-term-glyph">&gt;_</span>
           <span>Terminales</span>
         </button>
-        <button type="button" id="mdv-term-vertical" class="mdv-tool-btn mdv-term-btn" title="Dividir Terminal a la derecha (Ctrl+Alt+R o Alt+Shift+R)">
-          <span>+|</span>
-        </button>
-        <button type="button" id="mdv-term-horizontal" class="mdv-tool-btn mdv-term-btn" title="Dividir Terminal abajo (Ctrl+Alt+D o Alt+Shift+D)">
-          <span>+—</span>
-        </button>
         <div id="mdv-term-wsl-wrap" class="mdv-term-wsl-wrap"{wsl_wrap_hidden}>
           <button type="button" id="mdv-term-wsl-btn" class="mdv-tool-btn mdv-term-btn mdv-term-wsl-btn" aria-haspopup="true" aria-expanded="false" title="Seleccionar instancia de WSL para la terminal">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2"/><path d="m4.75 6.25 2.25 1.75-2.25 1.75M8.5 9.75h2.75"/></svg>
-            <span id="mdv-term-wsl-label">{wsl_btn_label}</span>
+            <span id="mdv-term-wsl-label" hidden>{wsl_btn_label}</span>
             <span class="mdv-home-caret">▾</span>
           </button>
           <div id="mdv-term-wsl-popover" class="mdv-wsl-popover" hidden></div>
@@ -1042,6 +1036,33 @@ fn build_html_shell(
             <span>+▾</span>
           </button>
           <div id="mdv-term-ibx-popover" class="mdv-ibx-popover" hidden></div>
+        </div>
+        <div id="mdv-term-more-wrap" class="mdv-term-more-wrap">
+          <button type="button" id="mdv-term-more-btn" class="mdv-tool-btn mdv-term-btn mdv-term-more-btn" aria-haspopup="true" aria-expanded="false" aria-label="Duplicar o dividir terminal" title="Duplicar o dividir terminal">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="3.25" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.75" cy="8" r="1.3"/></svg>
+          </button>
+          <div id="mdv-term-more-popover" class="mdv-term-more-popover" hidden>
+            <div class="mdv-pop-head">
+              <span>Acciones de terminal</span>
+            </div>
+            <div class="mdv-pop-list">
+              <button type="button" id="mdv-term-vertical" class="mdv-pop-item" title="Dividir Terminal a la derecha (Ctrl+Alt+R o Alt+Shift+R)">
+                <span class="mdv-term-glyph">+|</span>
+                <span class="mdv-pop-item-main"><strong>Dividir a la derecha</strong></span>
+                <kbd class="mdv-kbd">Ctrl+Alt+R</kbd>
+              </button>
+              <button type="button" id="mdv-term-horizontal" class="mdv-pop-item" title="Dividir Terminal abajo (Ctrl+Alt+D o Alt+Shift+D)">
+                <span class="mdv-term-glyph">+—</span>
+                <span class="mdv-pop-item-main"><strong>Dividir abajo</strong></span>
+                <kbd class="mdv-kbd">Ctrl+Alt+D</kbd>
+              </button>
+              <button type="button" id="mdv-term-zoom-menu-btn" class="mdv-pop-item" title="Maximizar o restaurar terminal actual (Ctrl+Shift+X)">
+                <span class="mdv-term-glyph">⤢</span>
+                <span class="mdv-pop-item-main"><strong id="mdv-term-zoom-menu-label">Maximizar terminal</strong></span>
+                <kbd class="mdv-kbd">Ctrl+Shift+X</kbd>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
       <button type="button" id="mdv-bg-activity-btn" class="mdv-bg-activity-btn" hidden title="Actividad en consolas en segundo plano — clic para ir a la consola"></button>
