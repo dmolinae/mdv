@@ -1996,11 +1996,15 @@
     if (!browserPickerBackdropEl) return;
     bpState.open = false;
     bpState.launching = false;
+    const hadFocusInside =
+      document.activeElement && browserPickerBackdropEl.contains(document.activeElement);
     browserPickerBackdropEl.hidden = true;
     if (restoreTerminalFocus && focusZone === 'terminal') {
       requestAnimationFrame(() => {
         activeTermPane()?.term?.focus?.();
       });
+    } else if (hadFocusInside) {
+      document.activeElement?.blur?.();
     }
   }
 
@@ -2570,17 +2574,21 @@
       const colorStyleAttr = safeStatusColor
         ? ` style="--task-status-color:${escapeHtmlAttr(safeStatusColor)}" data-has-status-color="1"`
         : '';
+      const hasTaskLink = Boolean(taskMeta?.url || taskMeta?.id || worktreeMeta?.taskId);
+      const taskClickCls = hasTaskLink ? ' is-clickable' : '';
       if (worktreeMeta) {
         const wtCodeLabel = worktreeMeta.code
           ? `${worktreeMeta.code}/${worktreeMeta.repo}`
           : worktreeMeta.repo || 'worktree';
-        const tip = taskMeta?.status
+        const baseTip = taskMeta?.status
           ? `${taskMeta.status} · ${worktreeMeta.path || ''}`
           : worktreeMeta.path || '';
-        leftBadge = `<span class="mdv-term-task-badge is-worktree" data-pane-task-badge${colorStyleAttr} title="${escapeHtmlAttr(tip)}">⎇ ${escapeHtmlAttr(wtCodeLabel)}</span>`;
+        const tip = hasTaskLink ? `${baseTip} — clic para abrir tarea en ClickUp` : baseTip;
+        leftBadge = `<span class="mdv-term-task-badge is-worktree${taskClickCls}" data-pane-task-badge="${id}"${colorStyleAttr} title="${escapeHtmlAttr(tip)}">⎇ ${escapeHtmlAttr(wtCodeLabel)}</span>`;
       } else if (taskMeta) {
-        const tip = taskMeta.status ? `Estado en ClickUp: ${taskMeta.status}` : taskMeta.code;
-        leftBadge = `<span class="mdv-term-task-badge" data-pane-task-badge${colorStyleAttr} title="${escapeHtmlAttr(tip)}">${escapeHtmlAttr(taskMeta.code)}</span>`;
+        const baseTip = taskMeta.status ? `Estado en ClickUp: ${taskMeta.status}` : taskMeta.code;
+        const tip = `${baseTip} — clic para abrir tarea en ClickUp`;
+        leftBadge = `<span class="mdv-term-task-badge${taskClickCls}" data-pane-task-badge="${id}"${colorStyleAttr} title="${escapeHtmlAttr(tip)}">${escapeHtmlAttr(taskMeta.code)}</span>`;
       }
       const showWslBadge = Boolean(wslDistroName && !instaboxName);
       const wslBadge = `<button type="button" class="mdv-term-wsl-badge" data-pane-wsl-badge="${id}" title="${escapeHtmlAttr(
@@ -6149,6 +6157,20 @@
       return;
     }
 
+    const taskBadgeEl = e.target.closest('[data-pane-task-badge]');
+    if (taskBadgeEl) {
+      const pid = taskBadgeEl.getAttribute('data-pane-task-badge');
+      const tp = pid ? termPanes.get(pid) : null;
+      const tid = tp?.taskMeta?.id || tp?.worktreeMeta?.taskId || '';
+      const taskUrl = tp?.taskMeta?.url || (tid ? findClickUpTaskById(tid)?.url : '') || '';
+      if (taskUrl) {
+        e.preventDefault();
+        e.stopPropagation();
+        await openExternalUrl(taskUrl);
+        return;
+      }
+    }
+
     const ibxBadgeBtn = e.target.closest('[data-pane-ibx-badge]');
     if (ibxBadgeBtn) {
       e.preventDefault();
@@ -6292,6 +6314,19 @@
             setFocusZone('markdown', mp.id, false);
           }
         }
+      }
+      return;
+    }
+
+    const extArticleLink = e.target.closest('.mdv-article a[href]');
+    if (extArticleLink && !extArticleLink.hasAttribute('data-md-link')) {
+      const rawHref = extArticleLink.getAttribute('href') || '';
+      const normalized = normalizeTerminalUrl(rawHref);
+      if (normalized) {
+        e.preventDefault();
+        e.stopPropagation();
+        await openBrowserPicker(normalized);
+        return;
       }
     }
   });
@@ -7329,6 +7364,11 @@
 
   async function openExternalUrl(url) {
     if (!url) return;
+    const normalized = normalizeTerminalUrl(url);
+    if (normalized) {
+      await openBrowserPicker(normalized);
+      return;
+    }
     try {
       await fetch('/api/open-external', {
         method: 'POST',
@@ -8009,6 +8049,8 @@
     if (!badgeEl) return;
     const color = sanitizeCssColor(pane.taskMeta?.statusColor);
     const statusTxt = pane.taskMeta?.status || '';
+    const hasTaskLink = Boolean(pane.taskMeta?.url || pane.taskMeta?.id || pane.worktreeMeta?.taskId);
+    badgeEl.classList.toggle('is-clickable', hasTaskLink);
     if (color) {
       badgeEl.style.setProperty('--task-status-color', color);
       badgeEl.setAttribute('data-has-status-color', '1');
@@ -8018,9 +8060,10 @@
     }
     if (pane.worktreeMeta) {
       const baseTip = pane.worktreeMeta.path || '';
-      badgeEl.title = statusTxt ? `${statusTxt} · ${baseTip}` : baseTip;
+      const coreTip = statusTxt ? `${statusTxt} · ${baseTip}` : baseTip;
+      badgeEl.title = hasTaskLink ? `${coreTip} — clic para abrir tarea en ClickUp` : coreTip;
     } else if (statusTxt) {
-      badgeEl.title = `Estado en ClickUp: ${statusTxt}`;
+      badgeEl.title = `Estado en ClickUp: ${statusTxt} — clic para abrir tarea en ClickUp`;
     }
   }
 
@@ -8037,11 +8080,17 @@
       if (task) {
         const nextStatus = task.status || '';
         const nextColor = task.statusColor || '';
-        if (pane.taskMeta.status !== nextStatus || pane.taskMeta.statusColor !== nextColor) {
+        const nextUrl = task.url || pane.taskMeta.url || '';
+        if (
+          pane.taskMeta.status !== nextStatus ||
+          pane.taskMeta.statusColor !== nextColor ||
+          pane.taskMeta.url !== nextUrl
+        ) {
           pane.taskMeta = {
             ...pane.taskMeta,
             status: nextStatus,
-            statusColor: nextColor
+            statusColor: nextColor,
+            url: nextUrl
           };
           changed = true;
         }
@@ -8221,7 +8270,11 @@
   }
 
   function openSelectedClickUpTask() {
-    const sel = cuTaskListEl?.querySelector('.mdv-cu-task-item.is-selected');
+    let sel = cuTaskListEl?.querySelector('.mdv-cu-task-item.is-selected');
+    if (!sel) {
+      moveClickUpSelection(0);
+      sel = cuTaskListEl?.querySelector('.mdv-cu-task-item.is-selected');
+    }
     const url = sel?.getAttribute('data-cu-url');
     if (url) openExternalUrl(url);
   }

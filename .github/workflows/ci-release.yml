@@ -116,7 +116,7 @@ jobs:
             mdv-linux-x86_64.tar.gz > checksums.txt
           ls -lh
           TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v2.6.1"; fi
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v2.6.2"; fi
           gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --latest --title "mdv $TAG" --notes "Automated native Windows (WebView2 + GUI Installer), macOS Universal2 (.pkg + .dmg + WKWebView), & Linux/WSL2 release binaries."
           gh release upload "$TAG" \
             mdv-setup-x64.exe \

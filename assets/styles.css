@@ -2676,6 +2676,15 @@ html, body {
   --task-status-color: #a855f7;
 }
 
+.mdv-term-task-badge.is-clickable {
+  cursor: pointer;
+}
+
+.mdv-term-task-badge.is-clickable:hover {
+  background: color-mix(in srgb, var(--task-status-color) 28%, transparent);
+  border-color: color-mix(in srgb, var(--task-status-color) 72%, transparent);
+}
+
 .mdv-pane-wt-slot {
   display: inline-flex;
   align-items: center;
