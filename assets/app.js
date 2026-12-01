@@ -3700,6 +3700,13 @@
     return '';
   }
 
+  function isSyntheticTerminalQueryReply(str) {
+    if (!str || str.charCodeAt(0) !== 0x1b) return false;
+    return /^\x1b(?:\[[?>=]?[\d;]*c|\[\??\d+;\d+R|\[0n|\[\??[\d;]+\$y|\[[468];\d+;\d+t|\[\?\d*u|\](?:4;\d+|5;\d+|1\d|52;[^;]*);[^\x07\x1b]*(?:\x07|\x1b\\)|P[01]\$r[\s\S]*?\x1b\\|P>\|[\s\S]*?\x1b\\|P![|][\s\S]*?\x1b\\)$/.test(
+      str
+    );
+  }
+
   function createTerminalPane({
     id: requestedId = '',
     cwd = '',
@@ -3827,6 +3834,8 @@
     let writeQueue = [];
     let writeQueueBytes = 0;
     let writeRaf = 0;
+    let expectingReplayBinary = false;
+    let activeReplayWrites = 0;
 
     const clearPendingWriteQueue = () => {
       writeQueue = [];
@@ -3877,10 +3886,24 @@
       }
     };
 
-    const enqueuePtyOutput = (arrayBuf) => {
+    const enqueuePtyOutput = (arrayBuf, isReplayChunk = false) => {
       if (disposed || pane.isHidden || !term) return;
       const u8 = new Uint8Array(arrayBuf);
       if (u8.byteLength === 0) return;
+      if (isReplayChunk) {
+        if (writeQueue.length > 0) {
+          if (writeRaf) {
+            cancelAnimationFrame(writeRaf);
+            writeRaf = 0;
+          }
+          flushWriteQueue();
+        }
+        activeReplayWrites++;
+        term.write(u8, () => {
+          activeReplayWrites = Math.max(0, activeReplayWrites - 1);
+        });
+        return;
+      }
       // Instant fast-path for interactive keystroke echo (< 512 bytes when queue is idle)
       if (!writeRaf && writeQueue.length === 0 && u8.byteLength <= 512) {
         term.write(u8);
@@ -4238,7 +4261,9 @@
 
           ws.onmessage = (ev) => {
             if (ev.data instanceof ArrayBuffer) {
-              enqueuePtyOutput(ev.data);
+              const isReplay = expectingReplayBinary;
+              expectingReplayBinary = false;
+              enqueuePtyOutput(ev.data, isReplay);
               scheduleIbxBufferScan(240);
               if (!shellReady) {
                 clearTimeout(readyTimer);
@@ -4251,6 +4276,7 @@
               try {
                 const msg = JSON.parse(ev.data);
                 if (msg.type === 'ready') {
+                  expectingReplayBinary = Boolean(msg.hasReplay);
                   if (msg.wslDistro && !pane.dedicatedInstabox) {
                     const prevWsl = pane.wslDistro;
                     pane.wslDistro = msg.wslDistro;
@@ -4288,6 +4314,7 @@
                 } else if (msg.type === 'sync_reset') {
                   clearPendingWriteQueue();
                   term.reset();
+                  expectingReplayBinary = Boolean(msg.hasReplay);
                 } else if (msg.type === 'claude_state') {
                   setPaneClaudeState(pane, msg.state);
                 } else if (msg.type === 'cwd') {
@@ -4352,6 +4379,9 @@
 
         // Send raw UTF-8 binary frames on every keystroke (0 JSON stringify/parse overhead!)
         term.onData((data) => {
+          if (activeReplayWrites > 0 && isSyntheticTerminalQueryReply(data)) {
+            return;
+          }
           sendRawInput(data);
         });
 

@@ -3547,6 +3547,178 @@ fn build_cwd_ws_json(msg_type: &str, cwd_val: &str) -> serde_json::Value {
     })
 }
 
+fn is_csi_terminal_query(params: &[u8], intermediates: &[u8], final_byte: u8) -> bool {
+    match final_byte {
+        // DA1 (`\x1b[c`, `\x1b[0c`), DA2 (`\x1b[>c`, `\x1b[>0c`), DA3 (`\x1b[=c`, `\x1b[=0c`)
+        b'c' if intermediates.is_empty() => matches!(
+            params,
+            b"" | b"0" | b">" | b">0" | b"=" | b"=0"
+        ),
+        // DSR / CPR (`\x1b[5n`, `\x1b[6n`, `\x1b[?6n`, `\x1b[?15n`, etc.)
+        b'n' if intermediates.is_empty() => true,
+        // DECRQM (`\x1b[<mode>$p`, `\x1b[?<mode>$p`)
+        b'p' if intermediates == b"$" => true,
+        // XTVERSION (`\x1b[>q`, `\x1b[>0q`) — preserves DECSCUSR (`\x1b[2 q` where intermediates == b" ")
+        b'q' if intermediates.is_empty() => matches!(params, b">" | b">0"),
+        // Kitty keyboard query (`\x1b[?u`) — preserves SCORC (`\x1b[u`)
+        b'u' if intermediates.is_empty() => params == b"?",
+        // XTWINOPS size/state report queries (`\x1b[14t`, `\x1b[16t`, `\x1b[18t`, `19t`, `20t`, `21t`)
+        b't' if intermediates.is_empty() => {
+            let first = params.split(|&b| b == b';').next().unwrap_or(b"");
+            matches!(first, b"14" | b"16" | b"18" | b"19" | b"20" | b"21")
+        }
+        // DECREQTPARM (`\x1b[x`, `\x1b[0x`, `\x1b[1x`)
+        b'x' if intermediates.is_empty() => matches!(params, b"" | b"0" | b"1"),
+        _ => false,
+    }
+}
+
+fn is_osc_terminal_query(payload: &[u8]) -> bool {
+    let Some(semi) = payload.iter().position(|&b| b == b';') else {
+        return false;
+    };
+    let code_bytes = &payload[..semi];
+    let rest = &payload[semi + 1..];
+    let last_field = rest.rsplit(|&b| b == b';').next().unwrap_or(b"");
+    if last_field != b"?" {
+        return false;
+    }
+    matches!(
+        code_bytes,
+        b"4" | b"5"
+            | b"10"
+            | b"11"
+            | b"12"
+            | b"13"
+            | b"14"
+            | b"15"
+            | b"16"
+            | b"17"
+            | b"18"
+            | b"19"
+            | b"52"
+    )
+}
+
+/// Strips historical terminal capability/status query sequences (such as ConPTY's startup `\x1b[c` DA1,
+/// `\x1b[6n` CPR, `\x1b]10;?\x07` OSC color queries, and DCS `$q`/`+q`) before replaying `history` to `xterm.js`.
+/// Without stripping, replaying a stale `\x1b[c` from a pre-warmed standby shell causes `xterm.js` to send
+/// `\x1b[?1;2c` into the already-idle shell prompt, printing `1;2c` on split!
+fn strip_terminal_queries_for_replay(raw: &[u8]) -> Vec<u8> {
+    let len = raw.len();
+    let mut out = Vec::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        let b = raw[i];
+        if b == 0x05 {
+            i += 1;
+            continue;
+        }
+        if b != 0x1b {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= len {
+            out.push(0x1b);
+            break;
+        }
+
+        match raw[i + 1] {
+            b'[' => {
+                let p_start = i + 2;
+                let mut p_end = p_start;
+                while p_end < len && (0x30..=0x3f).contains(&raw[p_end]) {
+                    p_end += 1;
+                }
+                let mut im_end = p_end;
+                while im_end < len && (0x20..=0x2f).contains(&raw[im_end]) {
+                    im_end += 1;
+                }
+                if im_end < len && (0x40..=0x7e).contains(&raw[im_end]) {
+                    let final_byte = raw[im_end];
+                    let seq_end = im_end + 1;
+                    if !is_csi_terminal_query(&raw[p_start..p_end], &raw[p_end..im_end], final_byte)
+                    {
+                        out.extend_from_slice(&raw[i..seq_end]);
+                    }
+                    i = seq_end;
+                } else {
+                    out.push(0x1b);
+                    i += 1;
+                }
+            }
+            b']' => {
+                let payload_start = i + 2;
+                let mut j = payload_start;
+                let mut term_end = None;
+                while j < len {
+                    if raw[j] == 0x07 {
+                        term_end = Some((j, j + 1));
+                        break;
+                    }
+                    if raw[j] == 0x1b && j + 1 < len && raw[j + 1] == b'\\' {
+                        term_end = Some((j, j + 2));
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some((payload_end, seq_end)) = term_end {
+                    if !is_osc_terminal_query(&raw[payload_start..payload_end]) {
+                        out.extend_from_slice(&raw[i..seq_end]);
+                    }
+                    i = seq_end;
+                } else {
+                    out.push(0x1b);
+                    i += 1;
+                }
+            }
+            b'P' => {
+                let payload_start = i + 2;
+                let mut j = payload_start;
+                let mut term_end = None;
+                while j < len {
+                    if raw[j] == 0x07 {
+                        term_end = Some((j, j + 1));
+                        break;
+                    }
+                    if raw[j] == 0x1b && j + 1 < len && raw[j + 1] == b'\\' {
+                        term_end = Some((j, j + 2));
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some((payload_end, seq_end)) = term_end {
+                    let payload = &raw[payload_start..payload_end];
+                    let is_dcs_query = payload.starts_with(b"$q") || payload.starts_with(b"+q");
+                    if !is_dcs_query {
+                        out.extend_from_slice(&raw[i..seq_end]);
+                    }
+                    i = seq_end;
+                } else {
+                    out.push(0x1b);
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push(0x1b);
+                i += 1;
+            }
+        }
+    }
+
+    out
+}
+
+fn collect_sanitized_history(hist: &VecDeque<u8>) -> Vec<u8> {
+    if hist.is_empty() {
+        return Vec::new();
+    }
+    let raw: Vec<u8> = hist.iter().copied().collect();
+    strip_terminal_queries_for_replay(&raw)
+}
+
 pub async fn handle_pty_ws(
     socket: WebSocket,
     pty_mgr: Arc<PtyManager>,
@@ -3580,11 +3752,11 @@ pub async fn handle_pty_ws(
         false
     };
 
-    // Snapshot buffered history and subscribe atomically under history lock so zero bytes are missed/duplicated
+    // Snapshot buffered history (with stale terminal queries stripped) and subscribe atomically
     let (history_snapshot, mut out_rx) = {
         let guard = session.history.lock().unwrap();
         let snap: Vec<u8> = if send_history && !initial_paused {
-            guard.iter().copied().collect()
+            collect_sanitized_history(&guard)
         } else {
             Vec::new()
         };
@@ -3594,6 +3766,7 @@ pub async fn handle_pty_ws(
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
+    let will_send_replay = send_history && !initial_paused && !history_snapshot.is_empty();
     let initial_claude_state = session.current_claude_state();
     let initial_cwd = session.current_cwd_string();
     let (init_ibx, init_rpath) = match parse_instabox_spec(&initial_cwd) {
@@ -3605,6 +3778,7 @@ pub async fn handle_pty_ws(
         "sessionId": session.session_id(),
         "reattached": is_reattach,
         "prewarmed": send_history && !is_reattach,
+        "hasReplay": will_send_replay,
         "claudeState": initial_claude_state.as_str(),
         "cwd": initial_cwd,
         "instabox": init_ibx,
@@ -3617,7 +3791,7 @@ pub async fn handle_pty_ws(
         return;
     }
 
-    if send_history && !initial_paused && !history_snapshot.is_empty() {
+    if will_send_replay {
         if ws_sender.send(Message::Binary(history_snapshot)).await.is_err() {
             return;
         }
@@ -3676,16 +3850,17 @@ pub async fn handle_pty_ws(
                         // and re-subscribe so the UI catches up instantaneously without having rendered in background!
                         let (snap, fresh_rx) = {
                             let guard = sess_for_send.history.lock().unwrap();
-                            let s: Vec<u8> = guard.iter().copied().collect();
+                            let s = collect_sanitized_history(&guard);
                             let rx = sess_for_send.output_tx.subscribe();
                             (s, rx)
                         };
                         out_rx = fresh_rx;
-                        if ws_sender
-                            .send(Message::Text(r#"{"type":"sync_reset"}"#.to_string()))
-                            .await
-                            .is_err()
-                        {
+                        let sync_msg = serde_json::json!({
+                            "type": "sync_reset",
+                            "hasReplay": !snap.is_empty(),
+                        })
+                        .to_string();
+                        if ws_sender.send(Message::Text(sync_msg)).await.is_err() {
                             break;
                         }
                         if !snap.is_empty() && ws_sender.send(Message::Binary(snap)).await.is_err() {
@@ -3766,13 +3941,14 @@ pub async fn handle_pty_ws(
                                 let snap: Vec<u8> = sess_for_send
                                     .history
                                     .lock()
-                                    .map(|g| g.iter().copied().collect())
+                                    .map(|g| collect_sanitized_history(&g))
                                     .unwrap_or_default();
-                                if ws_sender
-                                    .send(Message::Text(r#"{"type":"sync_reset"}"#.to_string()))
-                                    .await
-                                    .is_err()
-                                {
+                                let sync_msg = serde_json::json!({
+                                    "type": "sync_reset",
+                                    "hasReplay": !snap.is_empty(),
+                                })
+                                .to_string();
+                                if ws_sender.send(Message::Text(sync_msg)).await.is_err() {
                                     break;
                                 }
                                 if !snap.is_empty()
@@ -4181,5 +4357,19 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
         );
 
         pty_mgr.kill_all();
+    }
+
+    #[test]
+    fn strips_da1_cpr_osc_and_dcs_queries_from_replay_history() {
+        let mut raw = Vec::new();
+        // ConPTY / WSL startup queries that would trigger `1;2c` etc. if replayed to xterm.js:
+        raw.extend_from_slice(b"\x1b[c\x1b[0c\x1b[>0c\x1b[=c\x1b[5n\x1b[6n\x1b[?6n\x1b[?2026$p\x1b[>0q\x1b[?u\x1b[18t\x05");
+        raw.extend_from_slice(b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]4;0;?\x07\x1bP$qm\x1b\\\x1bP+q544e\x1b\\");
+        // Legitimate sequences (titles, CWDs, modes, cursor shape, 24-bit SGR, UTF-8 prompt) that MUST remain intact:
+        let expected = b"\x1b[?2004h\x1b[2 q\x1b]0;What?\x07\x1b]9;9;\"\\\\wsl.localhost\\Ubuntu-22.04\\home\\dev\"\x07\x1b]7;file://ubuntu/home/dev\x1b\\\x1b[38;2;16;185;129m\xe2\x9e\x9c  ~/code\x1b[0m$ ";
+        raw.extend_from_slice(expected);
+
+        let cleaned = strip_terminal_queries_for_replay(&raw);
+        assert_eq!(cleaned, expected);
     }
 }
