@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO="dmolinae/mdv"
 BIN_DIR="${MDV_BIN_DIR:-$HOME/.local/bin}"
+OS_NAME="$(uname -s)"
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -20,7 +21,86 @@ mkdir -p "$BIN_DIR"
 # Detener demonios previos de mdv en segundo plano para que al abrir tras actualizar se cargue el nuevo binario
 pkill -f 'mdv .*--server-child' 2>/dev/null || true
 
-if [[ "${1:-}" == "--local" ]]; then
+install_macos_app_bundle() {
+  local src_app="$1"
+  local dest_dir="/Applications"
+  if [[ ! -w "/Applications" ]]; then
+    dest_dir="$HOME/Applications"
+    mkdir -p "$dest_dir"
+  fi
+  rm -rf "$dest_dir/mdv.app"
+  cp -R "$src_app" "$dest_dir/mdv.app"
+  /usr/bin/xattr -cr "$dest_dir/mdv.app" 2>/dev/null || true
+  /usr/bin/codesign --force --deep --sign - "$dest_dir/mdv.app" 2>/dev/null || true
+  ln -sf "$dest_dir/mdv.app/Contents/MacOS/mdv" "$BIN_DIR/mdv"
+  if [[ -w "/usr/local/bin" ]]; then
+    ln -sf "$dest_dir/mdv.app/Contents/MacOS/mdv" "/usr/local/bin/mdv" 2>/dev/null || true
+  fi
+  ok "mdv.app instalado en $dest_dir/mdv.app"
+  ok "CLI mdv enlazado en $BIN_DIR/mdv"
+}
+
+if [[ "$OS_NAME" == "Darwin" ]]; then
+  if [[ "${1:-}" == "--local" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    command -v cargo >/dev/null 2>&1 || err "Modo --local requiere Rust/Cargo instalado."
+    info "Compilando mdv nativo para macOS (release)..."
+    (cd "$SCRIPT_DIR" && cargo build --release --bin mdv)
+    TMP_BUILD_OUT="$(mktemp -d)"
+    trap 'rm -rf "$TMP_BUILD_OUT"' EXIT
+    bash "$SCRIPT_DIR/installer/macos/build-macos-installer.sh" \
+      --bin "$SCRIPT_DIR/target/release/mdv" \
+      --out-dir "$TMP_BUILD_OUT" \
+      --app-only
+    install_macos_app_bundle "$TMP_BUILD_OUT/mdv.app"
+  else
+    command -v curl >/dev/null 2>&1 || err "Se requiere 'curl'."
+    info "Consultando último release de $REPO para macOS..."
+    RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
+    DMG_URL="$(printf '%s' "$RELEASE_JSON" \
+      | grep -oE '"browser_download_url":\s*"[^"]*mdv-macos-universal\.dmg"' \
+      | head -n 1 \
+      | cut -d'"' -f4 || true)"
+    TAR_URL="$(printf '%s' "$RELEASE_JSON" \
+      | grep -oE '"browser_download_url":\s*"[^"]*mdv-macos-universal\.tar\.gz"' \
+      | head -n 1 \
+      | cut -d'"' -f4 || true)"
+
+    TMP_DIR="$(mktemp -d)"
+    MOUNT_DIR="$TMP_DIR/mnt"
+    cleanup_mac_tmp() {
+      if [[ -d "$MOUNT_DIR" ]]; then
+        /usr/bin/hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true
+      fi
+      rm -rf "$TMP_DIR"
+    }
+    trap cleanup_mac_tmp EXIT
+
+    if [[ -n "$DMG_URL" ]]; then
+      info "Descargando mdv.app Universal desde $DMG_URL..."
+      curl -fsSL "$DMG_URL" -o "$TMP_DIR/mdv.dmg"
+      mkdir -p "$MOUNT_DIR"
+      /usr/bin/hdiutil attach "$TMP_DIR/mdv.dmg" -nobrowse -readonly -mountpoint "$MOUNT_DIR" -quiet
+      install_macos_app_bundle "$MOUNT_DIR/mdv.app"
+      /usr/bin/hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true
+      rmdir "$MOUNT_DIR" 2>/dev/null || true
+    elif [[ -n "$TAR_URL" ]]; then
+      info "Descargando binario Universal macOS desde $TAR_URL..."
+      curl -fsSL "$TAR_URL" -o "$TMP_DIR/mdv.tar.gz"
+      tar -xzf "$TMP_DIR/mdv.tar.gz" -C "$TMP_DIR"
+      install -m 755 "$TMP_DIR/mdv" "$BIN_DIR/mdv"
+      /usr/bin/xattr -cr "$BIN_DIR/mdv" 2>/dev/null || true
+      /usr/bin/codesign --force --sign - "$BIN_DIR/mdv" 2>/dev/null || true
+      ok "mdv instalado en $BIN_DIR/mdv"
+    elif command -v cargo >/dev/null 2>&1; then
+      warn "Aún no hay binario precompilado publicado; compilando desde código fuente con Cargo..."
+      cargo install --git "https://github.com/$REPO.git" --root "$HOME/.local" --force
+      ok "mdv compilado e instalado en $BIN_DIR/mdv"
+    else
+      err "No se encontró release de macOS publicado aún y 'cargo' no está instalado."
+    fi
+  fi
+elif [[ "${1:-}" == "--local" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   command -v cargo >/dev/null 2>&1 || err "Modo --local requiere Rust/Cargo instalado."
   info "Compilando binario nativo Linux/WSL2 mdv en Rust (release)..."
@@ -52,7 +132,6 @@ if [[ "${1:-}" == "--local" ]]; then
       if [[ -f "$WIN_CARGO_EXE" ]]; then
         info "Compilando ventana nativa de Windows (mdv.exe con WebView2) usando Cargo de Windows..."
         WIN_STAGE_WSL="$WIN_LOCAL_WSL/Temp/mdv-win-build-src"
-        WIN_STAGE_DOS="$WIN_LOCALAPPDATA\\Temp\\mdv-win-build-src"
         mkdir -p "$WIN_STAGE_WSL" "$WIN_DEST"
         rm -rf "$WIN_STAGE_WSL/src" "$WIN_STAGE_WSL/assets"
         cp -f "$SCRIPT_DIR/Cargo.toml" "$SCRIPT_DIR/Cargo.lock" "$SCRIPT_DIR/build.rs" "$WIN_STAGE_WSL/"
@@ -142,6 +221,9 @@ ensure_path_in_rc() {
 }
 
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+  if [[ "$OS_NAME" == "Darwin" && ! -f "$HOME/.zshrc" ]]; then
+    touch "$HOME/.zshrc"
+  fi
   ensure_path_in_rc "$HOME/.bashrc"
   ensure_path_in_rc "$HOME/.zshrc"
   warn "$BIN_DIR no está en tu sesión actual. Ejecuta: source ~/.zshrc (o ~/.bashrc)"

@@ -153,9 +153,13 @@
     window.chrome?.webview ||
     new URLSearchParams(location.search).get('native_win') === '1'
   );
+  const isNativeMacHost = Boolean(
+    window.__MDV_NATIVE_MAC__ ||
+    new URLSearchParams(location.search).get('native_mac') === '1'
+  );
 
   function postNativeWin(msg) {
-    if (!isNativeWinHost) return;
+    if (!isNativeWinHost && !isNativeMacHost) return;
     if (window.ipc?.postMessage) {
       window.ipc.postMessage(msg);
     } else if (window.chrome?.webview?.postMessage) {
@@ -284,6 +288,8 @@
   const vimToastEl = document.getElementById('mdv-vim-toast');
 
   const initCfg = window.__MDV_INITIAL__ || {};
+  const isMacPlatform =
+    initCfg.platform === 'macos' || /Mac|iPhone|iPad/i.test(navigator.platform || '');
   const initialHtml = initialHtmlHolder ? initialHtmlHolder.innerHTML : '';
   initialHtmlHolder?.remove();
 
@@ -720,7 +726,7 @@
     monospace: {
       label: 'Sistema Mono',
       probes: [],
-      stack: 'ui-monospace, monospace'
+      stack: '"SF Mono", "Menlo", "Monaco", ui-monospace, monospace'
     }
   };
 
@@ -1230,6 +1236,10 @@
       }
     } catch {}
     return wslState;
+  }
+
+  function defaultLocalTermPrefix() {
+    return wslState.available || initCfg.platform === 'windows' ? 'WSL' : 'Terminal';
   }
 
   function isSettingsMenuOpen() {
@@ -2769,8 +2779,9 @@
             : (pane.remoteCwd || '').split('/').filter(Boolean).pop() || '~';
         pane.titleEl.textContent = `${pane.instabox} (${shortRemote})`;
       } else {
-        const shortDir = cleaned.split(/[/\\]/).filter(Boolean).pop() || 'wsl';
-        pane.titleEl.textContent = `WSL (${shortDir})`;
+        const fallbackLeaf = wslState.available || initCfg.platform === 'windows' ? 'wsl' : '~';
+        const shortDir = cleaned.split(/[/\\]/).filter(Boolean).pop() || fallbackLeaf;
+        pane.titleEl.textContent = `${defaultLocalTermPrefix()} (${shortDir})`;
       }
     }
     refreshSetHomeButtons();
@@ -3717,18 +3728,19 @@
       : cleanInputCwd
         ? cleanInputCwd
         : resolvePreferredCwd() || '';
+    const fallbackLeaf = wslState.available || initCfg.platform === 'windows' ? 'wsl' : '~';
     const shortDir = effectiveIbx
       ? effectiveRemoteCwd === '~' || effectiveRemoteCwd === '/'
         ? effectiveRemoteCwd
         : effectiveRemoteCwd.split('/').filter(Boolean).pop() || '~'
-      : targetCwd.split(/[/\\]/).filter(Boolean).pop() || 'wsl';
+      : targetCwd.split(/[/\\]/).filter(Boolean).pop() || fallbackLeaf;
     const headerTitle = worktreeMeta
       ? `worktree (${worktreeMeta.repo || shortDir})`
       : taskMeta
         ? taskMeta.name
         : effectiveIbx
           ? `${effectiveIbx} (${shortDir})`
-          : `WSL (${shortDir})`;
+          : `${defaultLocalTermPrefix()} (${shortDir})`;
     const section = document.createElement('section');
     section.className = 'mdv-pane';
     section.setAttribute('data-pane-id', id);
@@ -4122,6 +4134,40 @@
                 readTextFromClipboard().then((txt) => {
                   if (txt && !disposed) term.paste(txt);
                 });
+              }
+              return false;
+            }
+          }
+          if (isMacPlatform && ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+            if (isNativeMacHost && !ev.shiftKey && (ev.code === 'KeyQ' || kLow === 'q')) {
+              return false;
+            }
+            if (ev.shiftKey && (ev.code === 'KeyW' || kLow === 'w')) {
+              return false;
+            }
+            if (!ev.shiftKey && (ev.code === 'KeyP' || kLow === 'p')) {
+              return false;
+            }
+            if (!ev.shiftKey && (ev.code === 'KeyC' || kLow === 'c')) {
+              if (term.hasSelection()) {
+                if (ev.type === 'keydown') {
+                  copyTextToClipboard(term.getSelection());
+                  term.clearSelection();
+                }
+              }
+              return false;
+            }
+            if (!ev.shiftKey && (ev.code === 'KeyV' || kLow === 'v')) {
+              if (ev.type === 'keydown') {
+                readTextFromClipboard().then((txt) => {
+                  if (txt && !disposed) term.paste(txt);
+                });
+              }
+              return false;
+            }
+            if (!ev.shiftKey && (ev.code === 'KeyK' || kLow === 'k')) {
+              if (ev.type === 'keydown') {
+                term.clear();
               }
               return false;
             }
@@ -6373,6 +6419,90 @@
       const inXterm = Boolean(e.target?.closest?.('.xterm'));
       const inInput = !inXterm && Boolean(e.target?.matches?.('input, textarea, select'));
       const isCtrlAlt = (e.ctrlKey && e.altKey && !e.metaKey) || (!inInput && isAltGraph && !e.metaKey);
+
+      // macOS Cmd shortcuts (Cmd+Q quit, Cmd+Shift+W close split, Cmd+P filter, WKWebView input clipboard)
+      if (isMacPlatform && e.metaKey && !e.ctrlKey && !e.altKey) {
+        const kLow = e.key ? e.key.toLowerCase() : '';
+        if (isNativeMacHost && !e.shiftKey && (e.code === 'KeyQ' || kLow === 'q')) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.__mdvFlushBeforeNativeClose?.();
+          return;
+        }
+        if (e.shiftKey && (e.code === 'KeyW' || kLow === 'w')) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (focusZone === 'terminal' && focusedTermPaneId) {
+            const curTerm = termPanes.get(focusedTermPaneId);
+            if (curTerm && !curTerm.isHidden) {
+              closeTerminalPane(curTerm.id);
+            }
+          }
+          return;
+        }
+        if (!e.shiftKey && !inInput && (e.code === 'KeyP' || kLow === 'p')) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (document.body.classList.contains('hide-files')) toggleFilesPanel();
+          fileFilterEl?.focus();
+          fileFilterEl?.select();
+          return;
+        }
+        if (isNativeMacHost && !inXterm && !e.shiftKey) {
+          const el = e.target;
+          const isTextInput =
+            inInput && el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
+          if (e.code === 'KeyA' || kLow === 'a') {
+            if (isTextInput && typeof el.select === 'function') {
+              e.preventDefault();
+              el.select();
+              return;
+            }
+          } else if (e.code === 'KeyC' || kLow === 'c') {
+            if (isTextInput && typeof el.selectionStart === 'number') {
+              const sel = (el.value || '').slice(el.selectionStart, el.selectionEnd);
+              if (sel) {
+                e.preventDefault();
+                await copyTextToClipboard(sel);
+              }
+              return;
+            }
+            const winSel = window.getSelection?.()?.toString?.() || '';
+            if (winSel) {
+              e.preventDefault();
+              await copyTextToClipboard(winSel);
+              return;
+            }
+          } else if ((e.code === 'KeyX' || kLow === 'x') && isTextInput && !el.readOnly && !el.disabled) {
+            if (typeof el.selectionStart === 'number' && el.selectionStart !== el.selectionEnd) {
+              e.preventDefault();
+              const start = el.selectionStart;
+              const end = el.selectionEnd;
+              const val = el.value || '';
+              await copyTextToClipboard(val.slice(start, end));
+              el.value = val.slice(0, start) + val.slice(end);
+              el.selectionStart = el.selectionEnd = start;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              return;
+            }
+          } else if ((e.code === 'KeyV' || kLow === 'v') && isTextInput && !el.readOnly && !el.disabled) {
+            e.preventDefault();
+            const clip = await readTextFromClipboard();
+            if (clip) {
+              const val = el.value || '';
+              const start = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
+              const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : val.length;
+              el.value = val.slice(0, start) + clip + val.slice(end);
+              const nextPos = start + clip.length;
+              try {
+                el.selectionStart = el.selectionEnd = nextPos;
+              } catch {}
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            return;
+          }
+        }
+      }
 
       // Close focused terminal with Ctrl+Shift+W
       if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'KeyW' || e.key?.toLowerCase() === 'w')) {

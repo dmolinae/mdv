@@ -8,6 +8,8 @@ mod instabox;
 mod markdown;
 mod pty;
 mod updater;
+#[cfg(target_os = "macos")]
+mod mac_app;
 #[cfg(windows)]
 mod win_app;
 mod workspace;
@@ -909,6 +911,7 @@ fn build_html_shell(
     let cu = &user_cfg.clickup;
     let init_json = serde_json::json!({
         "appVersion": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
         "currentFile": file_str,
         "initialToc": rendered.toc,
         "initialRelPath": if file_loc.is_some() { rel_display.clone() } else { String::new() },
@@ -982,7 +985,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.27.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.28.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1343,7 +1346,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.27.0"></script>
+  <script src="/assets/app.js?v=2.28.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -2287,7 +2290,22 @@ struct SetClipboardPayload {
 }
 
 fn read_system_clipboard() -> Option<String> {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("/usr/bin/pbpaste")
+            .env("LANG", "en_US.UTF-8")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+        None
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::process::{Command, Stdio};
 
@@ -2421,7 +2439,27 @@ fn read_system_clipboard() -> Option<String> {
 }
 
 fn write_system_clipboard(text: &str) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+            .env("LANG", "en_US.UTF-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut sin) = child.stdin.take() {
+                let _ = sin.write_all(text.as_bytes());
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::io::Write;
         use std::process::{Command, Stdio};
@@ -2853,6 +2891,27 @@ fn find_chromium_browser() -> Option<PathBuf> {
 
     #[cfg(unix)]
     {
+        #[cfg(target_os = "macos")]
+        {
+            let mac_rels = [
+                "Google Chrome.app/Contents/MacOS/Google Chrome",
+                "Brave Browser.app/Contents/MacOS/Brave Browser",
+                "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "Chromium.app/Contents/MacOS/Chromium",
+            ];
+            for rel in mac_rels {
+                let sys = Path::new("/Applications").join(rel);
+                if sys.is_file() {
+                    return Some(sys);
+                }
+                if let Some(home) = dirs::home_dir() {
+                    let usr = home.join("Applications").join(rel);
+                    if usr.is_file() {
+                        return Some(usr);
+                    }
+                }
+            }
+        }
         let wsl_candidates = [
             "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
             "/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe",
@@ -2956,7 +3015,7 @@ fn get_app_profile_dir(for_windows_browser: bool) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn win_path_to_wsl(win_path: &str) -> Option<PathBuf> {
     let trimmed = win_path.trim().replace('\\', "/");
     let bytes = trimmed.as_bytes();
@@ -2967,7 +3026,7 @@ pub(crate) fn win_path_to_wsl(win_path: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn find_windows_native_mdv_exe() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("MDV_WIN_EXE") {
         let p = PathBuf::from(explicit.trim());
@@ -3014,10 +3073,18 @@ pub(crate) fn find_windows_native_mdv_exe() -> Option<PathBuf> {
     None
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn append_native_win_params(url: &str, maximized: bool) -> String {
     let sep = if url.contains('?') { '&' } else { '?' };
     let max_flag = if maximized { 1 } else { 0 };
     format!("{}{}native_win=1&max={}", url, sep, max_flag)
+}
+
+#[cfg(target_os = "macos")]
+fn append_native_mac_params(url: &str, maximized: bool) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let max_flag = if maximized { 1 } else { 0 };
+    format!("{}{}native_mac=1&max={}", url, sep, max_flag)
 }
 
 pub(crate) fn launch_window(url: &str, app_mode: bool, maximized: bool) {
@@ -3039,7 +3106,23 @@ pub(crate) fn launch_window(url: &str, app_mode: bool, maximized: bool) {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    if app_mode {
+        if let Ok(self_exe) = std::env::current_exe() {
+            let native_url = append_native_mac_params(url, maximized);
+            let mut cmd = Command::new(self_exe);
+            cmd.arg("--app-url").arg(&native_url);
+            if !maximized {
+                cmd.arg("--windowed");
+            }
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            if cmd.spawn().is_ok() {
+                return;
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     if app_mode {
         if let Some(win_mdv) = find_windows_native_mdv_exe() {
             let native_url = append_native_win_params(url, maximized);
@@ -3062,6 +3145,17 @@ pub(crate) fn launch_window(url: &str, app_mode: bool, maximized: bool) {
 }
 
 pub(crate) fn launch_browser_window(url: &str, app_mode: bool, maximized: bool) {
+    #[cfg(target_os = "macos")]
+    if !app_mode {
+        let _ = Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return;
+    }
+
     if let Some(browser) = find_chromium_browser() {
         let is_win_browser = cfg!(windows)
             || browser
@@ -3175,10 +3269,20 @@ fn resolve_initial_target(
     target_arg: Option<&str>,
     explicit_workspace: Option<&str>,
 ) -> (Option<instabox::FsLocation>, instabox::FsLocation, PathBuf, bool) {
-    #[cfg_attr(not(windows), allow(unused_mut))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     #[cfg(windows)]
     if target_arg.is_none() && explicit_workspace.is_none() && is_windows_system_or_install_dir(&cwd) {
+        if let Some(home) = dirs::home_dir().filter(|p| p.is_dir()) {
+            let _ = std::env::set_current_dir(&home);
+            cwd = home;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if target_arg.is_none()
+        && explicit_workspace.is_none()
+        && mac_app::is_macos_bundle_or_root_cwd(&cwd)
+    {
         if let Some(home) = dirs::home_dir().filter(|p| p.is_dir()) {
             let _ = std::env::set_current_dir(&home);
             cwd = home;
@@ -3273,6 +3377,21 @@ fn run_self_update() -> ! {
     updater::run_cli_self_update()
 }
 
+#[cfg(not(windows))]
+fn has_piped_unix_stdin() -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::FileTypeExt;
+    let fd = std::io::stdin().as_raw_fd();
+    if fd < 0 {
+        return false;
+    }
+    let borrowed = std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_fd(fd) });
+    borrowed
+        .metadata()
+        .map(|m| m.file_type().is_fifo())
+        .unwrap_or(false)
+}
+
 fn main() {
     #[cfg(windows)]
     {
@@ -3293,6 +3412,16 @@ fn main() {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        mac_app::ensure_app_bundle_cli_symlink();
+    }
+
+    #[cfg(target_os = "macos")]
+    let mut cli = Cli::parse_from(
+        std::env::args_os().filter(|a| !a.to_string_lossy().starts_with("-psn_")),
+    );
+    #[cfg(not(target_os = "macos"))]
     let mut cli = Cli::parse();
 
     #[cfg(windows)]
@@ -3312,7 +3441,12 @@ fn main() {
         win_app::run_native_window(remote_url, "mdv", !cli.windowed, true, None);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    if let Some(ref remote_url) = cli.app_url {
+        mac_app::run_native_window(remote_url, "mdv", !cli.windowed, true, None);
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     if let Some(ref remote_url) = cli.app_url {
         launch_window(remote_url, true, !cli.windowed);
         return;
@@ -3326,8 +3460,7 @@ fn main() {
         }
         #[cfg(not(windows))]
         {
-            use std::io::IsTerminal;
-            !cli.server_child && !std::io::stdin().is_terminal()
+            !cli.server_child && has_piped_unix_stdin()
         }
     };
     if cli.target.is_none() && cli.stdin_file.is_none() && stdin_piped {
@@ -3519,9 +3652,9 @@ fn main() {
         return;
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let stdin_cleanup = cli.stdin_file.as_ref().map(PathBuf::from);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let initial_win_title = initial_file
         .as_ref()
         .map(|p| format!("{} — mdv", p.leaf_name()))
@@ -3548,7 +3681,10 @@ fn main() {
         }
 
         let record_daemon = cli.stdin_file.is_none() && (cli.port == 0 || cli.server_child);
-        let is_fg_win = cfg!(windows) && cli.foreground && !cli.browser && !cli.no_open;
+        let is_fg_win = cfg!(any(windows, target_os = "macos"))
+            && cli.foreground
+            && !cli.browser
+            && !cli.no_open;
         let state = Arc::new(AppState {
             initial_file: RwLock::new(initial_file.clone()),
             split_file: resolved_split,
@@ -3828,6 +3964,34 @@ fn main() {
 
         let bound_url = append_native_win_params(&url_rx.recv().expect("Local server failed to start"), maximized);
         win_app::run_native_window(&bound_url, &initial_win_title, maximized, true, stdin_cleanup);
+    }
+
+    #[cfg(target_os = "macos")]
+    if cli.foreground && !cli.browser && !cli.no_open {
+        let (url_tx, url_rx) = std::sync::mpsc::sync_channel::<String>(1);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to initialize Tokio runtime");
+            rt.block_on(async move {
+                let (listener, app, url) = server_future.await;
+                let _ = url_tx.send(url);
+                axum::serve(listener, app).tcp_nodelay(true).await.unwrap();
+            });
+        });
+
+        let bound_url = append_native_mac_params(
+            &url_rx.recv().expect("Local server failed to start"),
+            maximized,
+        );
+        mac_app::run_native_window(
+            &bound_url,
+            &initial_win_title,
+            maximized,
+            true,
+            stdin_cleanup,
+        );
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()

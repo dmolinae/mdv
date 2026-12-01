@@ -229,6 +229,17 @@ pub fn detect_local_hostname() -> &'static str {
                 return t.to_ascii_lowercase();
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("/bin/hostname").arg("-s").output() {
+                if out.status.success() {
+                    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !t.is_empty() {
+                        return t.to_ascii_lowercase();
+                    }
+                }
+            }
+        }
         String::new()
     })
 }
@@ -2938,15 +2949,45 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Op
 
         static UNIX_SHELL_BIN: OnceLock<String> = OnceLock::new();
         let shell_bin = UNIX_SHELL_BIN.get_or_init(|| {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+            let fallback = if cfg!(target_os = "macos") {
+                "/bin/zsh"
+            } else {
+                "/bin/bash"
+            };
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| fallback.to_string());
             if Path::new(&shell).exists() {
                 shell
             } else {
-                "/bin/bash".to_string()
+                fallback.to_string()
             }
         });
         let mut cmd = CommandBuilder::new(shell_bin);
-        cmd.arg("-i");
+        #[cfg(target_os = "macos")]
+        {
+            // Login + interactive shell on macOS loads ~/.zprofile (Homebrew /opt/homebrew/bin) even when launched from Finder/Dock!
+            cmd.arg("-il");
+            let cur_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".to_string());
+            let mut extra_dirs = vec![
+                "/opt/homebrew/bin".to_string(),
+                "/opt/homebrew/sbin".to_string(),
+                "/usr/local/bin".to_string(),
+            ];
+            if let Some(h) = dirs::home_dir() {
+                extra_dirs.push(h.join(".local/bin").to_string_lossy().to_string());
+                extra_dirs.push(h.join(".cargo/bin").to_string_lossy().to_string());
+            }
+            let mut merged: Vec<String> = Vec::new();
+            for p in extra_dirs.into_iter().chain(cur_path.split(':').map(str::to_string)) {
+                if !p.is_empty() && !merged.contains(&p) {
+                    merged.push(p);
+                }
+            }
+            cmd.env("PATH", merged.join(":"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            cmd.arg("-i");
+        }
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");

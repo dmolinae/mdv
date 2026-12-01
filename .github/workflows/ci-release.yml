@@ -36,6 +36,44 @@ jobs:
             mdv-setup-x64.exe
             mdv-windows-x86_64.zip
 
+  build-macos:
+    name: macOS Native WKWebView & Installers (Universal2)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build mdv Universal2 (Apple Silicon + Intel)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          cargo build --release --target aarch64-apple-darwin --bin mdv
+          cargo build --release --target x86_64-apple-darwin --bin mdv
+          lipo -create -output mdv-universal \
+            target/aarch64-apple-darwin/release/mdv \
+            target/x86_64-apple-darwin/release/mdv
+          chmod +x mdv-universal
+          file mdv-universal
+      - name: Build macOS Installers (.pkg, .dmg, .tar.gz)
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VER="$(grep -E '^version\s*=\s*"' Cargo.toml | head -n 1 | cut -d'"' -f2)"
+          fi
+          bash installer/macos/build-macos-installer.sh \
+            --bin ./mdv-universal \
+            --version "$VER" \
+            --out-dir .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-assets
+          path: |
+            mdv-macos-universal.pkg
+            mdv-macos-universal.dmg
+            mdv-macos-universal.tar.gz
+
   build-linux:
     name: Linux / WSL2 Native (x86_64)
     runs-on: ubuntu-latest
@@ -54,7 +92,7 @@ jobs:
 
   publish-release:
     name: Update GitHub Release Assets
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     concurrency:
       group: publish-release-assets
@@ -69,9 +107,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd release-assets
-          sha256sum mdv-setup-x64.exe mdv-windows-x86_64.zip mdv-linux-x86_64.tar.gz > checksums.txt
+          sha256sum \
+            mdv-setup-x64.exe \
+            mdv-windows-x86_64.zip \
+            mdv-macos-universal.pkg \
+            mdv-macos-universal.dmg \
+            mdv-macos-universal.tar.gz \
+            mdv-linux-x86_64.tar.gz > checksums.txt
           ls -lh
           TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v2.5.8"; fi
-          gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --latest --title "mdv $TAG" --notes "Automated native Windows (WebView2 + GUI Installer) & Linux/WSL2 release binaries."
-          gh release upload "$TAG" mdv-setup-x64.exe mdv-windows-x86_64.zip mdv-linux-x86_64.tar.gz checksums.txt -R "${GITHUB_REPOSITORY}" --clobber
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v2.6.0"; fi
+          gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --latest --title "mdv $TAG" --notes "Automated native Windows (WebView2 + GUI Installer), macOS Universal2 (.pkg + .dmg + WKWebView), & Linux/WSL2 release binaries."
+          gh release upload "$TAG" \
+            mdv-setup-x64.exe \
+            mdv-windows-x86_64.zip \
+            mdv-macos-universal.pkg \
+            mdv-macos-universal.dmg \
+            mdv-macos-universal.tar.gz \
+            mdv-linux-x86_64.tar.gz \
+            checksums.txt \
+            -R "${GITHUB_REPOSITORY}" --clobber

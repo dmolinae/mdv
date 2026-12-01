@@ -89,7 +89,11 @@ fn expected_asset_name() -> &'static str {
     {
         "mdv-windows-x86_64.zip"
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        "mdv-macos-universal.tar.gz"
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         "mdv-linux-x86_64.tar.gz"
     }
@@ -605,10 +609,11 @@ fn install_release_binary_blocking(tag: &str) -> Result<InstallOutcome, String> 
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("Crear carpeta temporal: {}", e))?;
 
-    let tar_path = tmp_dir.join("mdv-linux-x86_64.tar.gz");
+    let asset_name = expected_asset_name();
+    let tar_path = tmp_dir.join(asset_name);
     let url = format!(
-        "https://github.com/{}/releases/download/{}/mdv-linux-x86_64.tar.gz",
-        REPO, tag
+        "https://github.com/{}/releases/download/{}/{}",
+        REPO, tag, asset_name
     );
     download_file(&url, &tar_path)?;
 
@@ -623,7 +628,8 @@ fn install_release_binary_blocking(tag: &str) -> Result<InstallOutcome, String> 
     if !out.status.success() {
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(format!(
-            "Error al descomprimir mdv-linux-x86_64.tar.gz: {}",
+            "Error al descomprimir {}: {}",
+            asset_name,
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
@@ -651,14 +657,62 @@ fn install_release_binary_blocking(tag: &str) -> Result<InstallOutcome, String> 
         )
     })?;
     let _ = fs::set_permissions(&staged_target, fs::Permissions::from_mode(0o755));
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-cr"])
+            .arg(&staged_target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&staged_target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     if let Err(e) = fs::rename(&staged_target, &self_exe) {
         let _ = fs::remove_file(&staged_target);
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(format!("No se pudo reemplazar el ejecutable mdv: {}", e));
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let clean_ver = tag.trim_start_matches(['v', 'V']);
+        if let Some(contents_dir) = parent_dir
+            .parent()
+            .filter(|d| d.file_name().and_then(|n| n.to_str()) == Some("Contents"))
+        {
+            let plist_path = contents_dir.join("Info.plist");
+            if plist_path.is_file() {
+                for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+                    let _ = Command::new("/usr/bin/plutil")
+                        .args(["-replace", key, "-string", clean_ver])
+                        .arg(&plist_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+            if let Some(app_bundle) = contents_dir.parent() {
+                let _ = Command::new("/usr/bin/codesign")
+                    .args(["--force", "--deep", "--sign", "-"])
+                    .arg(app_bundle)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
     // If running inside WSL2 and native Windows host mdv.exe is installed on /mnt/c, update it too!
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(win_exe) = crate::find_windows_native_mdv_exe() {
         if win_exe.to_string_lossy().starts_with("/mnt/") {
             let win_zip = tmp_dir.join("mdv-win.zip");

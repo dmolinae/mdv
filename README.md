@@ -1,6 +1,6 @@
 # mdv — Modern Terminal, Markdown & ClickUp Workspace (Rust)
 
-Entorno de desarrollo ultraligero escrito **100% en Rust** (un único ejecutable nativo con todos los assets embebidos, sin Node.js ni Python) para **Windows** y **WSL2 / Linux**. Combina una **Zona Principal de Terminales reales (WSL / Linux / PowerShell)** con splits infinitos y persistencia en segundo plano junto a un **Panel Lateral con pestañas para Documentación Markdown y Tareas de ClickUp + PRs de GitHub**.
+Entorno de desarrollo ultraligero escrito **100% en Rust** (un único ejecutable nativo con todos los assets embebidos, sin Node.js ni Python) para **Windows**, **macOS (Apple Silicon & Intel)** y **WSL2 / Linux**. Combina una **Zona Principal de Terminales reales (`zsh` / WSL / Linux / PowerShell)** con splits infinitos y persistencia en segundo plano junto a un **Panel Lateral con pestañas para Documentación Markdown y Tareas de ClickUp + PRs de GitHub**.
 
 ---
 
@@ -16,6 +16,24 @@ Descarga y ejecuta **[`mdv-setup-x64.exe`](https://github.com/dmolinae/mdv/relea
 ### Opción 2: Una línea en PowerShell
 ```powershell
 irm https://raw.githubusercontent.com/dmolinae/mdv/main/install.ps1 | iex
+```
+
+---
+
+## Instalación en macOS (Apple Silicon M1–M4 e Intel)
+
+### Opción 1: Instalador gráfico `.pkg` (Recomendado)
+Descarga **[`mdv-macos-universal.pkg`](https://github.com/dmolinae/mdv/releases/latest/download/mdv-macos-universal.pkg)** desde [GitHub Releases](https://github.com/dmolinae/mdv/releases/latest):
+- Instala **`/Applications/mdv.app`** (binario Universal2 con ventana nativa `WKWebView`) y configura automáticamente el comando **`mdv`** en `/usr/local/bin/mdv` y `~/.local/bin/mdv`.
+- Registra asociación *"Abrir con → mdv"* para archivos `.md` / `.markdown` y carpetas en Finder.
+- *Nota de Gatekeeper (builds sin certificado Apple Developer ID):* la primera vez haz **clic derecho → Abrir** sobre el `.pkg` (o autorízalo en *Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos*).
+
+### Opción 2: Imagen de disco `.dmg` (Arrastrar a Aplicaciones)
+Descarga **[`mdv-macos-universal.dmg`](https://github.com/dmolinae/mdv/releases/latest/download/mdv-macos-universal.dmg)**, arrastra **`mdv.app`** a **`Applications`** y, al abrirla por primera vez, también enlazará automáticamente el comando `mdv` en `~/.local/bin/mdv`.
+
+### Opción 3: Una línea en Terminal (instala `mdv.app` + CLI sin bloqueo de Gatekeeper)
+```bash
+curl -fsSL https://raw.githubusercontent.com/dmolinae/mdv/main/install.sh | bash
 ```
 
 ---

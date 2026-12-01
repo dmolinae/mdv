@@ -1,0 +1,273 @@
+use std::{
+    net::TcpStream,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    window::{Icon, Window, WindowBuilder},
+};
+use wry::{
+    http::Request, BackgroundThrottlingPolicy, NewWindowResponse, WebContext, WebView,
+    WebViewBuilder,
+};
+
+static ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
+
+enum UserEvent {
+    SetTitle(String),
+    CloseWindow,
+    ForceClose,
+}
+
+fn load_window_icon() -> Option<Icon> {
+    Icon::from_rgba(ICON_64_RGBA.to_vec(), 64, 64).ok()
+}
+
+fn wkwebview_data_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|base| base.join("mdv").join("wkwebview"))
+}
+
+fn strip_native_params(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|kv| !kv.starts_with("native_win=") && !kv.starts_with("native_mac=") && !kv.starts_with("max="))
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{}?{}", base, kept.join("&"))
+    }
+}
+
+fn notify_local_server_quit(url: &str) {
+    let stripped = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let host_port = stripped.split(['/', '?']).next().unwrap_or("");
+    if host_port.starts_with("127.0.0.1:") || host_port.starts_with("localhost:") {
+        if let Ok(mut stream) = TcpStream::connect(host_port) {
+            use std::io::Write;
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(180)));
+            let req = format!(
+                "POST /api/app-quit HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                host_port
+            );
+            let _ = stream.write_all(req.as_bytes());
+            let _ = stream.flush();
+        }
+    }
+}
+
+fn open_external_in_default_browser(url: &str) {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let _ = Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+/// When launched from inside `mdv.app/Contents/MacOS/mdv` (e.g. `.dmg` drag-and-drop into `/Applications`),
+/// automatically expose `~/.local/bin/mdv` symlink so CLI usage works out of the box too.
+pub fn ensure_app_bundle_cli_symlink() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if !exe.to_string_lossy().contains(".app/Contents/MacOS/") {
+        return;
+    }
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let bin_dir = home.join(".local").join("bin");
+    if std::fs::create_dir_all(&bin_dir).is_err() {
+        return;
+    }
+    let link_path = bin_dir.join("mdv");
+    let needs_update = match std::fs::read_link(&link_path) {
+        Ok(existing) => existing != exe,
+        Err(_) => !link_path.exists(),
+    };
+    if needs_update {
+        let _ = std::fs::remove_file(&link_path);
+        let _ = std::os::unix::fs::symlink(&exe, &link_path);
+    }
+    let zshrc = home.join(".zshrc");
+    if let Ok(raw) = std::fs::read_to_string(&zshrc) {
+        if !raw.contains(".local/bin") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&zshrc) {
+                let _ = writeln!(f, "\n# mdv CLI\nexport PATH=\"$HOME/.local/bin:$PATH\"");
+            }
+        }
+    }
+}
+
+pub fn is_macos_bundle_or_root_cwd(cwd: &Path) -> bool {
+    if cwd == Path::new("/") {
+        return true;
+    }
+    let s = cwd.to_string_lossy();
+    s == "/Applications" || s.starts_with("/Applications/") || s.contains(".app/Contents")
+}
+
+fn try_build_webview(
+    window: &Window,
+    data_dir: Option<PathBuf>,
+    target_url: &str,
+    init_script: &str,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) -> Result<WebView, wry::Error> {
+    if let Some(ref dir) = data_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut web_context = WebContext::new(data_dir);
+    let ipc_handler = move |req: Request<String>| {
+        let msg = req.body().as_str();
+        match msg {
+            "close" => {
+                let _ = proxy.send_event(UserEvent::CloseWindow);
+            }
+            "force_close" => {
+                let _ = proxy.send_event(UserEvent::ForceClose);
+            }
+            _ => {
+                if let Some(rest) = msg.strip_prefix("title:") {
+                    let _ = proxy.send_event(UserEvent::SetTitle(rest.to_string()));
+                }
+            }
+        }
+    };
+
+    WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_url(target_url)
+        .with_background_color((15, 17, 26, 255))
+        .with_clipboard(true)
+        .with_initialization_script(init_script)
+        .with_ipc_handler(ipc_handler)
+        .with_accept_first_mouse(true)
+        .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
+        .with_new_window_req_handler(|ext_url, _| {
+            open_external_in_default_browser(&ext_url);
+            NewWindowResponse::Deny
+        })
+        .build(window)
+}
+
+pub fn run_native_window(
+    url: &str,
+    initial_title: &str,
+    maximized: bool,
+    notify_remote_quit: bool,
+    stdin_cleanup: Option<PathBuf>,
+) -> ! {
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let icon = load_window_icon();
+
+    let window = match WindowBuilder::new()
+        .with_title(initial_title)
+        .with_window_icon(icon)
+        .with_inner_size(LogicalSize::new(1440.0, 900.0))
+        .with_min_inner_size(LogicalSize::new(760.0, 480.0))
+        .with_maximized(maximized)
+        .build(&event_loop)
+    {
+        Ok(w) => w,
+        Err(_) => {
+            crate::launch_browser_window(&strip_native_params(url), true, maximized);
+            std::process::exit(0);
+        }
+    };
+
+    let init_script = r#"window.__MDV_NATIVE_MAC__ = true;
+window.__MDV_CLIPBOARD_READY__ = true;"#;
+
+    let target_url = url.to_string();
+    let proxy = event_loop.create_proxy();
+    let close_proxy = proxy.clone();
+
+    let webview = match try_build_webview(
+        &window,
+        wkwebview_data_dir(),
+        &target_url,
+        init_script,
+        proxy.clone(),
+    )
+    .or_else(|_| {
+        let fallback_dir = std::env::temp_dir().join(format!("mdv-wk-{}", std::process::id()));
+        try_build_webview(&window, Some(fallback_dir), &target_url, init_script, proxy)
+    }) {
+        Ok(wv) => wv,
+        Err(_) => {
+            window.set_visible(false);
+            drop(window);
+            crate::launch_browser_window(&strip_native_params(&target_url), true, maximized);
+            std::process::exit(0);
+        }
+    };
+
+    window.set_visible(true);
+    window.set_focus();
+
+    let mut webview_opt = Some(webview);
+    let mut closing_in_progress = false;
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            }
+            | Event::UserEvent(UserEvent::CloseWindow) => {
+                if !closing_in_progress {
+                    closing_in_progress = true;
+                    window.set_visible(false);
+                    if let Some(ref wv) = webview_opt {
+                        let flush_js = "if (window.__mdvFlushBeforeNativeClose) { window.__mdvFlushBeforeNativeClose(); } else if (window.ipc && window.ipc.postMessage) { window.ipc.postMessage('force_close'); }";
+                        if wv.evaluate_script(flush_js).is_ok() {
+                            let fallback_proxy = close_proxy.clone();
+                            let _ = std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(320));
+                                let _ = fallback_proxy.send_event(UserEvent::ForceClose);
+                            });
+                            return;
+                        }
+                    }
+                }
+                let _ = webview_opt.take();
+                if let Some(ref tmp) = stdin_cleanup {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                if notify_remote_quit {
+                    notify_local_server_quit(&target_url);
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::ForceClose) => {
+                let _ = webview_opt.take();
+                if let Some(ref tmp) = stdin_cleanup {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                if notify_remote_quit {
+                    notify_local_server_quit(&target_url);
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::SetTitle(title)) => {
+                window.set_title(&title);
+            }
+            _ => {}
+        }
+    });
+}

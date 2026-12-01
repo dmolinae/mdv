@@ -1011,6 +1011,7 @@ fn detect_instabox_backend() -> CliBackend {
                 }
             }
         }
+        candidates.push(PathBuf::from("/opt/homebrew/bin/instabox"));
         candidates.push(PathBuf::from("/usr/local/bin/instabox"));
         candidates.push(PathBuf::from("/usr/bin/instabox"));
 

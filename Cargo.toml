@@ -1,9 +1,9 @@
 [package]
 name = "mdv"
-version = "2.5.8"
+version = "2.6.0"
 edition = "2021"
 authors = ["Daniel Molina <dmolinae@outlook.com>"]
-description = "Modern Markdown & WSL Terminal workspace viewer for Windows and WSL2/Linux"
+description = "Modern Markdown & Terminal workspace viewer for Windows, macOS, and WSL2/Linux"
 license = "MIT"
 repository = "https://github.com/dmolinae/mdv"
 
@@ -32,7 +32,7 @@ tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "syn
 tokio-stream = { version = "0.1", features = ["sync"] }
 urlencoding = "2.1"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tao = "0.38"
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 
