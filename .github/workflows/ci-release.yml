@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ci-build-${{ github.sha }}
+  cancel-in-progress: true
+
 jobs:
   build-windows:
     name: Windows Native WebView2 & Installer (x86_64)

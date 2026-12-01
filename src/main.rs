@@ -3043,7 +3043,7 @@ fn get_app_profile_dir(for_windows_browser: bool) -> Option<String> {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 pub(crate) fn win_path_to_wsl(win_path: &str) -> Option<PathBuf> {
     let trimmed = win_path.trim().replace('\\', "/");
     let bytes = trimmed.as_bytes();
