@@ -187,7 +187,7 @@ impl Default for UserConfig {
     }
 }
 
-static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
+static CONFIG_IO_LOCK: Mutex<Option<UserConfig>> = Mutex::new(None);
 
 fn config_file_path() -> PathBuf {
     dirs::config_dir()
@@ -212,35 +212,52 @@ fn write_user_config_disk(cfg: &UserConfig) {
 }
 
 pub(crate) fn load_user_config() -> UserConfig {
-    let _guard = CONFIG_IO_LOCK.lock().ok();
-    let p = config_file_path();
-    if let Ok(raw) = fs::read_to_string(p) {
-        if let Ok(cfg) = serde_json::from_str::<UserConfig>(&raw) {
-            return cfg;
-        }
+    let mut guard = match CONFIG_IO_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(ref cached) = *guard {
+        return cached.clone();
     }
-    UserConfig::default()
-}
-
-pub(crate) fn update_user_config<F: FnOnce(&mut UserConfig)>(f: F) -> UserConfig {
-    let _guard = CONFIG_IO_LOCK.lock().ok();
     let p = config_file_path();
-    let mut cfg = fs::read_to_string(&p)
+    let loaded = fs::read_to_string(p)
         .ok()
         .and_then(|raw| serde_json::from_str::<UserConfig>(&raw).ok())
         .unwrap_or_default();
+    *guard = Some(loaded.clone());
+    loaded
+}
+
+pub(crate) fn update_user_config<F: FnOnce(&mut UserConfig)>(f: F) -> UserConfig {
+    let mut guard = match CONFIG_IO_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut cfg = guard.clone().unwrap_or_else(|| {
+        let p = config_file_path();
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<UserConfig>(&raw).ok())
+            .unwrap_or_default()
+    });
     f(&mut cfg);
     write_user_config_disk(&cfg);
+    *guard = Some(cfg.clone());
     cfg
 }
 
 fn save_user_config(patch: serde_json::Value) -> UserConfig {
-    let _guard = CONFIG_IO_LOCK.lock().ok();
-    let p = config_file_path();
-    let existing = fs::read_to_string(&p)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<UserConfig>(&raw).ok())
-        .unwrap_or_default();
+    let mut guard = match CONFIG_IO_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let existing = guard.clone().unwrap_or_else(|| {
+        let p = config_file_path();
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<UserConfig>(&raw).ok())
+            .unwrap_or_default()
+    });
     let mut current = serde_json::to_value(&existing).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(cur_map), Some(patch_map)) = (current.as_object_mut(), patch.as_object()) {
         for (k, v) in patch_map {
@@ -253,6 +270,7 @@ fn save_user_config(patch: serde_json::Value) -> UserConfig {
     next.clickup = existing.clickup;
     next.recent_homes = existing.recent_homes;
     write_user_config_disk(&next);
+    *guard = Some(next.clone());
     next
 }
 
@@ -823,7 +841,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.26.1" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.26.2" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1183,7 +1201,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.26.1"></script>
+  <script src="/assets/app.js?v=2.26.2"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -2541,6 +2559,51 @@ async fn sse_events_handler(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
 }
 
+fn resolve_fast_pty_cwd(raw: Option<&str>, fallback: PathBuf) -> PathBuf {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    #[cfg(windows)]
+    {
+        let low = s.to_ascii_lowercase();
+        // Fast-path WSL UNC & POSIX paths without ANY Win32/Plan9/MUP/AV filesystem syscalls!
+        // `build_shell_command` extracts the Linux path purely in memory for `wsl.exe --cd`.
+        if low.starts_with(r"\\wsl.localhost\")
+            || low.starts_with(r"\\wsl$\")
+            || low.starts_with(r"//wsl.localhost/")
+            || low.starts_with(r"//wsl$/")
+            || low.starts_with(r"\\?\unc\wsl.localhost\")
+            || low.starts_with(r"\\?\unc\wsl$\")
+            || low.starts_with(r"unc\wsl.localhost\")
+            || low.starts_with(r"unc\wsl$\")
+            || s.starts_with('/')
+            || s == "~"
+            || s.starts_with("~/")
+        {
+            return PathBuf::from(s);
+        }
+        let cleaned = s.strip_prefix(r"\\?\").unwrap_or(s);
+        if cleaned.starts_with(r"\\") {
+            return fallback;
+        }
+        let p = PathBuf::from(cleaned);
+        if p.is_dir() {
+            p
+        } else {
+            fallback
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let p = PathBuf::from(s);
+        if p.is_dir() {
+            p
+        } else {
+            fallback
+        }
+    }
+}
+
 async fn pty_ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -2571,13 +2634,7 @@ async fn pty_ws_handler(
     let cwd = if explicit_ibx.is_some() {
         state.local_launch_dir.clone()
     } else {
-        q.cwd
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| workspace::clean_canonical_path(Path::new(s)))
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| state.workspace_dir())
+        resolve_fast_pty_cwd(q.cwd.as_deref(), state.workspace_dir())
     };
     let cols = q.cols.unwrap_or(90);
     let rows = q.rows.unwrap_or(26);

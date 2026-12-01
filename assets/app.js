@@ -713,6 +713,7 @@
   let currentTermFontKey =
     localStorage.getItem('mdv-term-font') || initCfg.defaultTermFont || 'iosevka';
   if (!TERM_FONTS[currentTermFontKey]) currentTermFontKey = 'iosevka';
+  const loadedTermFontKeys = new Set();
 
   function resolveTermFontStack(key = currentTermFontKey) {
     return (TERM_FONTS[key] || TERM_FONTS.iosevka).stack;
@@ -4212,12 +4213,14 @@
         connectShellFn = connectShell;
         connectShell();
 
-        if (document.fonts?.load) {
-          const activeProbes = TERM_FONTS[currentTermFontKey]?.probes || [];
+        if (document.fonts?.load && !loadedTermFontKeys.has(currentTermFontKey)) {
+          const fontKeySnapshot = currentTermFontKey;
+          const activeProbes = TERM_FONTS[fontKeySnapshot]?.probes || [];
           if (activeProbes.length) {
             Promise.allSettled(
               activeProbes.slice(0, 3).map((f) => document.fonts.load(`${termPx}px "${f}"`))
             ).then(() => {
+              loadedTermFontKeys.add(fontKeySnapshot);
               if (disposed || pane.isHidden) return;
               try {
                 term._core?._charSizeService?.measure?.();
@@ -4225,6 +4228,8 @@
                 pane.fitTerminal();
               } catch {}
             });
+          } else {
+            loadedTermFontKeys.add(fontKeySnapshot);
           }
         }
 

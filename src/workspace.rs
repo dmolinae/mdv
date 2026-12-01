@@ -170,20 +170,33 @@ fn is_ignored_dir_name(name: &str) -> bool {
 
 pub fn clean_canonical_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
-    let repaired = {
-        let raw_s = path.to_string_lossy();
-        if let Some(unc_tail) = raw_s.strip_prefix(r"UNC\") {
-            PathBuf::from(format!(r"\\{}", unc_tail))
-        } else {
-            path.to_path_buf()
-        }
-    };
-    #[cfg(not(windows))]
-    let repaired = path.to_path_buf();
-
-    let canonical = repaired.canonicalize().unwrap_or(repaired);
-    #[cfg(windows)]
     {
+        let raw_s = path.to_string_lossy();
+        let norm_s = raw_s.trim().replace('/', "\\");
+        let repaired_str = if let Some(unc_tail) = norm_s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", unc_tail)
+        } else if let Some(unc_tail) = norm_s.strip_prefix(r"UNC\") {
+            format!(r"\\{}", unc_tail)
+        } else if let Some(stripped) = norm_s.strip_prefix(r"\\?\") {
+            stripped.to_string()
+        } else {
+            norm_s
+        };
+
+        // Never call `std::fs::canonicalize()` (`GetFinalPathNameByHandleW`) on WSL Plan 9 UNC
+        // shares (`\\wsl.localhost\...` / `\\wsl$\...`) — it triggers MUP / Plan 9 / AV UNC stalls!
+        let low = repaired_str.to_ascii_lowercase();
+        if low.starts_with(r"\\wsl.localhost\") || low.starts_with(r"\\wsl$\") {
+            let trimmed_unc = if repaired_str.len() > 16 {
+                repaired_str.trim_end_matches('\\').to_string()
+            } else {
+                repaired_str
+            };
+            return PathBuf::from(trimmed_unc);
+        }
+
+        let repaired = PathBuf::from(&repaired_str);
+        let canonical = repaired.canonicalize().unwrap_or(repaired);
         let s = canonical.to_string_lossy();
         if let Some(unc_tail) = s.strip_prefix(r"\\?\UNC\") {
             return PathBuf::from(format!(r"\\{}", unc_tail));
@@ -191,8 +204,12 @@ pub fn clean_canonical_path(path: &Path) -> PathBuf {
         if let Some(stripped) = s.strip_prefix(r"\\?\") {
             return PathBuf::from(stripped);
         }
+        return canonical;
     }
-    canonical
+    #[cfg(not(windows))]
+    {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
 }
 
 pub fn escape_html_attr(s: &str) -> String {

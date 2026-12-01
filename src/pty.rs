@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 const MAX_HISTORY_BYTES: usize = 262_144; // 256 KiB scrollback ring buffer per terminal
-const WSL_DISTRO_CACHE_TTL: Duration = Duration::from_secs(15);
+const WSL_DISTRO_CACHE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -363,19 +363,30 @@ fn normalize_cwd_path(raw: &str, preferred_wsl_distro: Option<&str>) -> Option<P
                 }
             }
         }
-        if fwd.starts_with('/') && !fwd.starts_with("//") {
-            let distro_opt = preferred_wsl_distro
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(default_wsl_distro_name);
-            if let Some(distro) = distro_opt {
-                let unc = PathBuf::from(format!(
-                    r"\\wsl.localhost\{}{}",
-                    distro,
-                    fwd.replace('/', "\\")
-                ));
-                if unc.is_dir() {
+        if fwd.starts_with('/') && !fwd.starts_with("//") && !fwd.contains("..") {
+            let valid_linux_path = !fwd
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0'));
+            if valid_linux_path {
+                let distro_opt = preferred_wsl_distro
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(cached_default_wsl_distro_name);
+                if let Some(distro) = distro_opt {
+                    // Build `\\wsl.localhost\<distro>\<path>` purely in memory — NEVER call
+                    // `unc.is_dir()` here because hitting Plan 9 (`P9NP.dll` / MUP) + AV UNC
+                    // hooks on every shell prompt stalls terminal output & splits!
+                    let trimmed_fwd = if fwd.len() > 1 {
+                        fwd.trim_end_matches('/')
+                    } else {
+                        fwd.as_str()
+                    };
+                    let unc = PathBuf::from(format!(
+                        r"\\wsl.localhost\{}{}",
+                        distro,
+                        trimmed_fwd.replace('/', "\\")
+                    ));
                     return Some(unc);
                 }
             }
@@ -1843,7 +1854,6 @@ impl PtyManager {
                         Ok(0) => break,
                         Ok(n) => {
                             let chunk = buf[..n].to_vec();
-                            sess_reader.on_output_chunk(&chunk);
                             if let Ok(mut hist) = sess_reader.history.lock() {
                                 let needed_drop = (hist.len() + chunk.len()).saturating_sub(MAX_HISTORY_BYTES);
                                 if needed_drop > 0 {
@@ -1851,8 +1861,9 @@ impl PtyManager {
                                     hist.drain(..drop_n);
                                 }
                                 hist.extend(chunk.iter().copied());
-                                let _ = sess_reader.output_tx.send(PtyEvent::Output(chunk));
+                                let _ = sess_reader.output_tx.send(PtyEvent::Output(chunk.clone()));
                             }
+                            sess_reader.on_output_chunk(&chunk);
                         }
                         Err(_) => break,
                     }
@@ -2439,9 +2450,13 @@ fn enumerate_wsl_bridge_distros() -> Vec<WslDistroInfo> {
     Vec::new()
 }
 
-pub fn discover_wsl_distros(force_refresh: bool) -> Vec<WslDistroInfo> {
+fn wsl_distro_cache_cell() -> &'static Mutex<Option<(Instant, Vec<WslDistroInfo>)>> {
     static CACHE: OnceLock<Mutex<Option<(Instant, Vec<WslDistroInfo>)>>> = OnceLock::new();
-    let cache_mutex = CACHE.get_or_init(|| Mutex::new(None));
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn discover_wsl_distros(force_refresh: bool) -> Vec<WslDistroInfo> {
+    let cache_mutex = wsl_distro_cache_cell();
 
     if !force_refresh {
         if let Ok(guard) = cache_mutex.lock() {
@@ -2462,6 +2477,18 @@ pub fn discover_wsl_distros(force_refresh: bool) -> Vec<WslDistroInfo> {
         *guard = Some((Instant::now(), fresh.clone()));
     }
     fresh
+}
+
+/// Fast-path lookup for terminal creation (`build_shell_command`): once the distro list has been
+/// discovered at startup, reuse it from memory with zero TTL expiry so opening a split or new
+/// terminal NEVER blocks on `reg.exe`, `wsl.exe -l -v`, or Registry enumeration.
+fn cached_wsl_distros_for_spawn() -> Vec<WslDistroInfo> {
+    if let Ok(guard) = wsl_distro_cache_cell().lock() {
+        if let Some((_, ref cached)) = *guard {
+            return cached.clone();
+        }
+    }
+    discover_wsl_distros(false)
 }
 
 pub fn current_host_wsl_distro() -> Option<String> {
@@ -2526,6 +2553,19 @@ fn default_wsl_distro_name() -> Option<String> {
 }
 
 #[cfg(windows)]
+fn cached_default_wsl_distro_name() -> Option<String> {
+    if let Ok(guard) = wsl_distro_cache_cell().lock() {
+        if let Some((_, ref cached)) = *guard {
+            if let Some(def) = cached.iter().find(|d| d.is_default).or_else(|| cached.first()) {
+                return Some(def.name.clone());
+            }
+        }
+    }
+    static DEFAULT_CACHE: OnceLock<Option<String>> = OnceLock::new();
+    DEFAULT_CACHE.get_or_init(default_wsl_distro_name).clone()
+}
+
+#[cfg(windows)]
 fn parse_wsl_unc_path(path: &Path) -> Option<(String, String)> {
     let raw = path.to_string_lossy();
     let norm = raw.trim().replace('/', "\\");
@@ -2581,47 +2621,62 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Op
                 .map(|hd| !hd.eq_ignore_ascii_case(req))
                 .unwrap_or(true);
             if differs_from_host {
-                for wsl_cand in [
-                    "/mnt/c/Windows/System32/wsl.exe",
-                    "/mnt/c/WINDOWS/system32/wsl.exe",
-                ] {
-                    let wsl_p = Path::new(wsl_cand);
-                    if wsl_p.is_file() {
-                        let distros = discover_wsl_distros(false);
-                        if let Some(found) =
-                            distros.iter().find(|d| d.name.eq_ignore_ascii_case(req))
-                        {
-                            let mut cmd = CommandBuilder::new(wsl_p);
-                            if Path::new("/mnt/c").is_dir() {
-                                cmd.cwd("/mnt/c");
-                            }
-                            cmd.arg("-d");
-                            cmd.arg(&found.name);
-                            let cwd_str = cwd.to_string_lossy();
-                            if cwd_str.starts_with("/mnt/") {
-                                cmd.arg("--cd");
-                                cmd.arg(cwd_str.as_ref());
-                            } else {
-                                cmd.arg("--cd");
-                                cmd.arg("~");
-                            }
-                            cmd.env("TERM", "xterm-256color");
-                            cmd.env("COLORTERM", "truecolor");
-                            apply_task_env(&mut cmd, task_env);
-                            return (cmd, Some(found.name.clone()));
+                static WSL_BRIDGE_EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+                let wsl_bridge = WSL_BRIDGE_EXE.get_or_init(|| {
+                    for wsl_cand in [
+                        "/mnt/c/Windows/System32/wsl.exe",
+                        "/mnt/c/WINDOWS/system32/wsl.exe",
+                    ] {
+                        let p = Path::new(wsl_cand);
+                        if p.is_file() {
+                            return Some(p.to_path_buf());
                         }
-                        break;
+                    }
+                    None
+                });
+                if let Some(ref wsl_p) = wsl_bridge {
+                    let distros = cached_wsl_distros_for_spawn();
+                    let target_name = distros
+                        .iter()
+                        .find(|d| d.name.eq_ignore_ascii_case(req))
+                        .map(|d| d.name.clone())
+                        .or_else(|| {
+                            (!is_internal_wsl_distro(req)).then(|| req.to_string())
+                        });
+                    if let Some(distro_name) = target_name {
+                        static HAS_MNT_C: OnceLock<bool> = OnceLock::new();
+                        let mut cmd = CommandBuilder::new(wsl_p);
+                        if *HAS_MNT_C.get_or_init(|| Path::new("/mnt/c").is_dir()) {
+                            cmd.cwd("/mnt/c");
+                        }
+                        cmd.arg("-d");
+                        cmd.arg(&distro_name);
+                        let cwd_str = cwd.to_string_lossy();
+                        if cwd_str.starts_with("/mnt/") {
+                            cmd.arg("--cd");
+                            cmd.arg(cwd_str.as_ref());
+                        } else {
+                            cmd.arg("--cd");
+                            cmd.arg("~");
+                        }
+                        cmd.env("TERM", "xterm-256color");
+                        cmd.env("COLORTERM", "truecolor");
+                        apply_task_env(&mut cmd, task_env);
+                        return (cmd, Some(distro_name));
                     }
                 }
             }
         }
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-        let shell_bin = if Path::new(&shell).exists() {
-            shell
-        } else {
-            "/bin/bash".to_string()
-        };
+        static UNIX_SHELL_BIN: OnceLock<String> = OnceLock::new();
+        let shell_bin = UNIX_SHELL_BIN.get_or_init(|| {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+            if Path::new(&shell).exists() {
+                shell
+            } else {
+                "/bin/bash".to_string()
+            }
+        });
         let mut cmd = CommandBuilder::new(shell_bin);
         cmd.arg("-i");
         cmd.cwd(cwd);
@@ -2633,16 +2688,26 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Op
 
     #[cfg(windows)]
     {
-        let safe_win_cwd = dirs::home_dir()
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| PathBuf::from(r"C:\"));
+        static SAFE_WIN_CWD: OnceLock<PathBuf> = OnceLock::new();
+        static HAS_WSL_EXE: OnceLock<bool> = OnceLock::new();
+
+        let safe_win_cwd = SAFE_WIN_CWD.get_or_init(|| {
+            dirs::home_dir()
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| PathBuf::from(r"C:\"))
+        });
 
         let wsl_exe = Path::new(r"C:\Windows\System32\wsl.exe");
-        let distros = discover_wsl_distros(false);
-        if wsl_exe.exists() && (!distros.is_empty() || default_wsl_distro_name().is_some()) {
+        let has_wsl = *HAS_WSL_EXE.get_or_init(|| wsl_exe.is_file());
+        let distros = if has_wsl {
+            cached_wsl_distros_for_spawn()
+        } else {
+            Vec::new()
+        };
+        if has_wsl && (!distros.is_empty() || cached_default_wsl_distro_name().is_some()) {
             let mut cmd = CommandBuilder::new(wsl_exe);
             // Always give ConPTY CreateProcessW a local Win32 drive directory (never UNC)
-            cmd.cwd(&safe_win_cwd);
+            cmd.cwd(safe_win_cwd);
 
             let unc_parsed = parse_wsl_unc_path(cwd);
             let chosen_distro = resolve_target_wsl_distro(
@@ -2650,7 +2715,15 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Op
                 unc_parsed.as_ref().map(|(d, _)| d.as_str()),
                 &distros,
             )
-            .or_else(default_wsl_distro_name);
+            .or_else(|| {
+                task_env
+                    .wsl_distro
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_internal_wsl_distro(s))
+                    .map(str::to_string)
+            })
+            .or_else(cached_default_wsl_distro_name);
 
             if let Some(ref d_name) = chosen_distro {
                 cmd.arg("-d");
@@ -2713,7 +2786,7 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Op
         if cwd.is_dir() && !cwd.to_string_lossy().starts_with(r"\\") {
             cmd.cwd(cwd);
         } else {
-            cmd.cwd(&safe_win_cwd);
+            cmd.cwd(safe_win_cwd);
         }
         apply_task_env(&mut cmd, task_env);
         (cmd, None)
@@ -2744,9 +2817,15 @@ pub async fn handle_pty_ws(
     initial_paused: bool,
     task_env: TaskPtyEnv,
 ) {
-    let Some((session, is_reattach)) =
-        pty_mgr.get_or_create(&session_id, cwd, cols, rows, task_env, &instabox_mgr)
-    else {
+    let sid_spawn = session_id.clone();
+    let mgr_spawn = Arc::clone(&pty_mgr);
+    let ibx_spawn = Arc::clone(&instabox_mgr);
+    let Some((session, is_reattach)) = tokio::task::spawn_blocking(move || {
+        mgr_spawn.get_or_create(&sid_spawn, cwd, cols, rows, task_env, &ibx_spawn)
+    })
+    .await
+    .ok()
+    .flatten() else {
         return;
     };
 
