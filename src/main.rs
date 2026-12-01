@@ -150,6 +150,8 @@ pub(crate) struct UserConfig {
     #[serde(default)]
     pub wsl_distro: String,
     #[serde(default)]
+    pub last_home: String,
+    #[serde(default)]
     pub clickup: clickup::ClickUpConfig,
     #[serde(default)]
     pub recent_homes: Vec<RecentHomeEntry>,
@@ -181,6 +183,7 @@ impl Default for UserConfig {
             font_pt: default_font_pt(),
             term_font: default_term_font(),
             wsl_distro: String::new(),
+            last_home: String::new(),
             clickup: clickup::ClickUpConfig::default(),
             recent_homes: Vec::new(),
         }
@@ -261,7 +264,7 @@ fn save_user_config(patch: serde_json::Value) -> UserConfig {
     let mut current = serde_json::to_value(&existing).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(cur_map), Some(patch_map)) = (current.as_object_mut(), patch.as_object()) {
         for (k, v) in patch_map {
-            if k != "clickup" && k != "recent_homes" {
+            if k != "clickup" && k != "recent_homes" && k != "last_home" {
                 cur_map.insert(k.clone(), v.clone());
             }
         }
@@ -269,6 +272,7 @@ fn save_user_config(patch: serde_json::Value) -> UserConfig {
     let mut next: UserConfig = serde_json::from_value(current).unwrap_or(existing.clone());
     next.clickup = existing.clickup;
     next.recent_homes = existing.recent_homes;
+    next.last_home = existing.last_home;
     write_user_config_disk(&next);
     *guard = Some(next.clone());
     next
@@ -303,7 +307,36 @@ fn compute_file_sha1(path: &Path) -> Option<String> {
 static WORKSPACE_IO_LOCK: Mutex<()> = Mutex::new(());
 static ANON_PTY_SEQ: AtomicUsize = AtomicUsize::new(1);
 
+fn normalize_workspace_key_str(raw: &str) -> String {
+    #[cfg(windows)]
+    {
+        let norm = raw.trim().replace('/', "\\");
+        let stripped = if norm.len() > 3 {
+            norm.trim_end_matches('\\')
+        } else {
+            norm.as_str()
+        };
+        stripped.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        let norm = raw.trim();
+        if norm.len() > 1 {
+            norm.trim_end_matches('/').to_string()
+        } else {
+            norm.to_string()
+        }
+    }
+}
+
 fn compute_workspace_key(workspace_dir: &Path) -> String {
+    let norm = normalize_workspace_key_str(&workspace_dir.to_string_lossy());
+    let mut hasher = Sha1::new();
+    hasher.update(norm.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn legacy_compute_workspace_key(workspace_dir: &Path) -> String {
     let mut hasher = Sha1::new();
     hasher.update(workspace_dir.to_string_lossy().as_bytes());
     format!("{:x}", hasher.finalize())
@@ -318,11 +351,107 @@ fn workspace_state_file_path(workspace_dir: &Path) -> PathBuf {
         .join(format!("{}.json", key))
 }
 
+fn legacy_workspace_state_file_path(workspace_dir: &Path) -> PathBuf {
+    let key = legacy_compute_workspace_key(workspace_dir);
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("mdv")
+        .join("workspaces")
+        .join(format!("{}.json", key))
+}
+
 fn load_workspace_state(workspace_dir: &Path) -> Option<serde_json::Value> {
     let _guard = WORKSPACE_IO_LOCK.lock().ok();
     let p = workspace_state_file_path(workspace_dir);
-    let raw = fs::read_to_string(p).ok()?;
-    serde_json::from_str::<serde_json::Value>(&raw).ok()
+    if let Ok(raw) = fs::read_to_string(&p) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return Some(val);
+        }
+    }
+    let legacy_p = legacy_workspace_state_file_path(workspace_dir);
+    if legacy_p != p {
+        if let Ok(raw) = fs::read_to_string(&legacy_p) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn overlay_live_pty_on_pane_obj(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    live_map: &HashMap<&str, &pty::LivePtySnapshot>,
+) {
+    let Some(id_str) = obj.get("id").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(snap) = live_map.get(id_str) else {
+        return;
+    };
+    if !snap.cwd.is_empty() {
+        if let Some((box_name, rpath)) = instabox::parse_instabox_spec(&snap.cwd) {
+            obj.insert("instabox".to_string(), serde_json::Value::String(box_name));
+            obj.insert("remoteCwd".to_string(), serde_json::Value::String(rpath));
+        } else {
+            obj.insert("cwd".to_string(), serde_json::Value::String(snap.cwd.clone()));
+            obj.insert("explicitCwd".to_string(), serde_json::Value::Bool(true));
+        }
+    }
+    if let Some(ref d) = snap.wsl_distro {
+        if !d.is_empty() {
+            obj.insert("wslDistro".to_string(), serde_json::Value::String(d.clone()));
+        }
+    }
+}
+
+fn overlay_live_ptys_on_tree_node(
+    node: &mut serde_json::Value,
+    live_map: &HashMap<&str, &pty::LivePtySnapshot>,
+) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    match obj.get("type").and_then(|v| v.as_str()) {
+        Some("pane") => {
+            overlay_live_pty_on_pane_obj(obj, live_map);
+        }
+        Some("split") => {
+            if let Some(first) = obj.get_mut("first") {
+                overlay_live_ptys_on_tree_node(first, live_map);
+            }
+            if let Some(second) = obj.get_mut("second") {
+                overlay_live_ptys_on_tree_node(second, live_map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn overlay_live_ptys_onto_workspace_state(
+    mut state_val: Option<serde_json::Value>,
+    live_ptys: &[pty::LivePtySnapshot],
+) -> Option<serde_json::Value> {
+    if live_ptys.is_empty() {
+        return state_val;
+    }
+    let live_map: HashMap<&str, &pty::LivePtySnapshot> =
+        live_ptys.iter().map(|s| (s.id.as_str(), s)).collect();
+    if let Some(ref mut root) = state_val {
+        if let Some(root_obj) = root.as_object_mut() {
+            if let Some(tree) = root_obj.get_mut("termTree") {
+                overlay_live_ptys_on_tree_node(tree, &live_map);
+            }
+            if let Some(hidden_arr) = root_obj.get_mut("hiddenTerms").and_then(|v| v.as_array_mut()) {
+                for item in hidden_arr {
+                    if let Some(item_obj) = item.as_object_mut() {
+                        overlay_live_pty_on_pane_obj(item_obj, &live_map);
+                    }
+                }
+            }
+        }
+    }
+    state_val
 }
 
 fn save_workspace_state(workspace_dir: &Path, val: &serde_json::Value) {
@@ -385,7 +514,14 @@ fn probe_existing_daemon(workspace_dir: &Path) -> Option<u16> {
     use std::net::{SocketAddr, TcpStream};
 
     let p = daemon_info_file_path(workspace_dir);
-    let raw = fs::read_to_string(&p).ok()?;
+    let raw = match fs::read_to_string(&p) {
+        Ok(r) => r,
+        Err(_) => {
+            let legacy_key = legacy_compute_workspace_key(workspace_dir);
+            let legacy_p = p.with_file_name(format!("{}.json", legacy_key));
+            fs::read_to_string(&legacy_p).ok()?
+        }
+    };
     let rec: DaemonRecord = serde_json::from_str(&raw).ok()?;
     if rec.port == 0 {
         let _ = fs::remove_file(&p);
@@ -393,31 +529,30 @@ fn probe_existing_daemon(workspace_dir: &Path) -> Option<u16> {
     }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], rec.port));
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(180)) {
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
         Ok(s) => s,
         Err(_) => {
             let _ = fs::remove_file(&p);
             return None;
         }
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(180)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
     let req = format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
         rec.port
     );
     if stream.write_all(req.as_bytes()).is_err() {
-        let _ = fs::remove_file(&p);
         return None;
     }
     let mut resp = String::new();
     let _ = stream.read_to_string(&mut resp);
     let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
-        if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
-            && val.get("workspace").and_then(|v| v.as_str())
-                == Some(workspace_dir.to_string_lossy().as_ref())
-        {
+        let remote_ws = val.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+        let ws_matches = normalize_workspace_key_str(remote_ws)
+            == normalize_workspace_key_str(&workspace_dir.to_string_lossy());
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) && ws_matches {
             let remote_sig = val.get("buildSig").and_then(|v| v.as_str()).unwrap_or("");
             let remote_ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
             let active_ptys = val.get("activePtys").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -427,7 +562,7 @@ fn probe_existing_daemon(workspace_dir: &Path) -> Option<u16> {
             if remote_sig != local_sig
                 && (version_changed || active_ptys == 0 || active_clients == 0)
             {
-                if let Ok(mut stop_s) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
+                if let Ok(mut stop_s) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) {
                     let stop_req = format!(
                         "POST /api/daemon-stop HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         rec.port
@@ -441,7 +576,6 @@ fn probe_existing_daemon(workspace_dir: &Path) -> Option<u16> {
             return Some(rec.port);
         }
     }
-    let _ = fs::remove_file(&p);
     None
 }
 
@@ -766,6 +900,12 @@ fn build_html_shell(
         })
         .collect();
 
+    let live_ptys = state.pty_mgr.live_sessions_snapshot();
+    let enriched_saved_ws = overlay_live_ptys_onto_workspace_state(
+        load_workspace_state(&state.local_launch_dir),
+        &live_ptys,
+    );
+
     let cu = &user_cfg.clickup;
     let init_json = serde_json::json!({
         "appVersion": env!("CARGO_PKG_VERSION"),
@@ -787,7 +927,8 @@ fn build_html_shell(
         "defaultFontPt": user_cfg.font_pt,
         "defaultTermFont": user_cfg.term_font,
         "maximized": user_cfg.maximized,
-        "savedWorkspaceState": load_workspace_state(&state.local_launch_dir),
+        "savedWorkspaceState": enriched_saved_ws,
+        "livePtySessions": live_ptys,
         "wsl": {
             "available": wsl_available,
             "distros": wsl_distros,
@@ -841,7 +982,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.26.2" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.27.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -900,6 +1041,7 @@ fn build_html_shell(
           <div id="mdv-term-ibx-popover" class="mdv-ibx-popover" hidden></div>
         </div>
       </div>
+      <button type="button" id="mdv-bg-activity-btn" class="mdv-bg-activity-btn" hidden title="Actividad en consolas en segundo plano — clic para ir a la consola"></button>
     </div>
 
     <div class="mdv-topbar-right">
@@ -1201,7 +1343,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.26.2"></script>
+  <script src="/assets/app.js?v=2.27.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -1800,6 +1942,7 @@ async fn api_set_workspace_home_handler(
 
                 let recent_homes = record_recent_home(&new_ws_loc);
                 let ws_str = new_ws_loc.to_uri_or_path();
+                let _ = update_user_config(|c| c.last_home = ws_str.clone());
                 let ws_name = new_ws_loc.workspace_display_name();
 
                 if let Some(target) = default_md.filter(|p| p.is_file()) {
@@ -1894,6 +2037,7 @@ async fn api_set_workspace_home_handler(
 
                 let recent_homes = record_recent_home(&new_ws_loc);
                 let ws_str = new_ws_loc.to_uri_or_path();
+                let _ = update_user_config(|c| c.last_home = ws_str.clone());
                 let ws_name = new_ws_loc.workspace_display_name();
                 let root_listing = resolved.tree_listing.unwrap_or(workspace::DirectoryListing {
                     dir_count: 0,
@@ -2455,6 +2599,17 @@ async fn api_task_worktrees_handler(
 }
 
 async fn api_app_quit_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // Persist latest live PTY CWDs & WSL distros onto disk workspace state whenever a window closes
+    let live_ptys = state.pty_mgr.live_sessions_snapshot();
+    if !live_ptys.is_empty() {
+        if let Some(updated) = overlay_live_ptys_onto_workspace_state(
+            load_workspace_state(&state.local_launch_dir),
+            &live_ptys,
+        ) {
+            save_workspace_state(&state.local_launch_dir, &updated);
+        }
+    }
+
     // Only terminate automatically for ephemeral stdin sessions; workspace daemons stay alive
     // so open & background terminals persist when closing and reopening the app!
     if !state.keep_alive && state.stdin_file.is_some() {
@@ -3074,10 +3229,17 @@ fn resolve_initial_target(
     if canonical.is_dir() {
         let initial = workspace::pick_shallow_default_markdown_file(&canonical)
             .map(instabox::FsLocation::Local);
+        let launch_ws = explicit_workspace
+            .and_then(instabox::FsLocation::parse)
+            .and_then(|loc| match loc {
+                instabox::FsLocation::Local(p) => Some(p),
+                _ => None,
+            })
+            .unwrap_or_else(|| canonical.clone());
         return (
             initial,
-            instabox::FsLocation::Local(canonical.clone()),
-            canonical,
+            instabox::FsLocation::Local(canonical),
+            launch_ws,
             true,
         );
     }
@@ -3187,9 +3349,40 @@ fn main() {
     let maximized = if cli.windowed { false } else { user_cfg.maximized };
     let split_arg = cli.split.clone().or_else(|| cli.second_target.clone());
 
-    let (initial_file, workspace_loc, local_launch_dir, is_dir_target) =
+    let explicit_cli_target = cli.target.is_some();
+    let (mut initial_file, mut workspace_loc, local_launch_dir, is_dir_target) =
         resolve_initial_target(cli.target.as_deref(), cli.workspace.as_deref());
-    let effective_dir_mode = cli.dir_mode || is_dir_target;
+    let mut effective_dir_mode = cli.dir_mode || is_dir_target;
+
+    // When launched with no explicit path from user Home (e.g. Start Menu / Desktop shortcut),
+    // remember the user's last explicitly selected Home across reboots while keeping `local_launch_dir` stable!
+    if !explicit_cli_target && cli.workspace.is_none() && !cli.dir_mode && cli.stdin_file.is_none() {
+        let is_user_home_launch = dirs::home_dir()
+            .map(|h| {
+                normalize_workspace_key_str(&workspace::clean_canonical_path(&h).to_string_lossy())
+                    == normalize_workspace_key_str(&local_launch_dir.to_string_lossy())
+            })
+            .unwrap_or(false);
+        let last_h = user_cfg.last_home.trim();
+        if is_user_home_launch && !last_h.is_empty() {
+            if let Some(parsed_loc) = instabox::FsLocation::parse(last_h) {
+                match parsed_loc {
+                    instabox::FsLocation::Local(ref p) if p.is_dir() => {
+                        initial_file = workspace::pick_shallow_default_markdown_file(p)
+                            .map(instabox::FsLocation::Local);
+                        workspace_loc = parsed_loc;
+                        effective_dir_mode = true;
+                    }
+                    instabox::FsLocation::Instabox { .. } => {
+                        initial_file = None;
+                        workspace_loc = parsed_loc;
+                        effective_dir_mode = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 
     if cli.stop {
         if stop_existing_daemon(&local_launch_dir) {
@@ -3232,17 +3425,19 @@ fn main() {
         };
 
         // Reuse existing per-workspace daemon if alive so open terminals persist seamlessly!
-        if cli.port == 0 && cli.stdin_file.is_none() && !workspace_loc.is_instabox() {
+        if cli.port == 0 && cli.stdin_file.is_none() && (!explicit_cli_target || !workspace_loc.is_instabox()) {
             if let Some(existing_port) = probe_existing_daemon(&local_launch_dir) {
                 let mut q_parts: Vec<String> = Vec::new();
-                if effective_dir_mode {
-                    q_parts.push("dir=1".to_string());
-                } else if let Some(ref f) = initial_file {
-                    q_parts.push("dir=0".to_string());
-                    q_parts.push(format!(
-                        "file={}",
-                        percent_encode_query_val(&f.to_uri_or_path())
-                    ));
+                if explicit_cli_target || cli.dir_mode {
+                    if effective_dir_mode {
+                        q_parts.push("dir=1".to_string());
+                    } else if let Some(ref f) = initial_file {
+                        q_parts.push("dir=0".to_string());
+                        q_parts.push(format!(
+                            "file={}",
+                            percent_encode_query_val(&f.to_uri_or_path())
+                        ));
+                    }
                 }
                 if let Some(ref sp) = resolved_split {
                     q_parts.push(format!(

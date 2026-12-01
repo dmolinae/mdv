@@ -140,6 +140,7 @@
   const termIbxWrapEl = document.getElementById('mdv-term-ibx-wrap');
   const btnTermInstabox = document.getElementById('mdv-term-instabox-btn');
   const termIbxPopoverEl = document.getElementById('mdv-term-ibx-popover');
+  const bgActivityBtnEl = document.getElementById('mdv-bg-activity-btn');
   const topbarEl = document.getElementById('mdv-topbar');
   const workspaceCrumbEl = document.querySelector('.mdv-workspace-crumb-main');
   const explorerWorkspaceTitleEl = document.querySelector('.mdv-explorer-header .mdv-panel-title');
@@ -173,7 +174,13 @@
     }
     btnWinMin?.addEventListener('click', () => postNativeWin('minimize'));
     btnWinMax?.addEventListener('click', () => postNativeWin('toggle_maximize'));
-    btnWinClose?.addEventListener('click', () => postNativeWin('close'));
+    btnWinClose?.addEventListener('click', () => {
+      if (typeof window.__mdvFlushBeforeNativeClose === 'function') {
+        window.__mdvFlushBeforeNativeClose();
+      } else {
+        postNativeWin('close');
+      }
+    });
 
     const isInteractiveTopbarTarget = (target) =>
       Boolean(
@@ -463,6 +470,7 @@
             : 'Sin terminales abiertas';
       }
     }
+    syncBackgroundActivityUi();
     document.querySelectorAll('[data-pane-sync]').forEach((b) => b.classList.toggle('is-active', syncScroll));
   }
 
@@ -477,20 +485,31 @@
   let workspaceRestoring = false;
   let saveWsTimer = null;
 
+  function serializeTermPaneRecord(node) {
+    const savedLocalCwd =
+      node.instabox && !node.dedicatedInstabox
+        ? node.localCwd || ''
+        : parseInstaboxUri(node.cwd)
+          ? node.localCwd || ''
+          : node.cwd || node.localCwd || '';
+    return {
+      type: 'pane',
+      id: node.id,
+      cwd: savedLocalCwd,
+      explicitCwd: Boolean(node.explicitCwd || savedLocalCwd),
+      wslDistro: node.dedicatedInstabox ? '' : node.wslDistro || '',
+      dedicatedInstabox: Boolean(node.dedicatedInstabox),
+      instabox: node.dedicatedInstabox ? node.instabox || null : null,
+      remoteCwd: node.dedicatedInstabox ? node.remoteCwd || '' : '',
+      taskMeta: node.taskMeta || null,
+      worktreeMeta: node.worktreeMeta || null
+    };
+  }
+
   function serializeTermTree(node) {
     if (!node) return null;
     if (node.type === 'pane') {
-      return {
-        type: 'pane',
-        id: node.id,
-        cwd: node.cwd || '',
-        explicitCwd: Boolean(node.explicitCwd),
-        wslDistro: node.dedicatedInstabox ? '' : node.wslDistro || '',
-        instabox: node.dedicatedInstabox ? node.instabox || null : null,
-        remoteCwd: node.dedicatedInstabox ? node.remoteCwd || '' : '',
-        taskMeta: node.taskMeta || null,
-        worktreeMeta: node.worktreeMeta || null
-      };
+      return serializeTermPaneRecord(node);
     }
     return {
       type: 'split',
@@ -505,16 +524,9 @@
     const hiddenTerms = [];
     for (const p of termPanes.values()) {
       if (p.isHidden) {
-        hiddenTerms.push({
-          id: p.id,
-          cwd: p.cwd || '',
-          explicitCwd: Boolean(p.explicitCwd),
-          wslDistro: p.dedicatedInstabox ? '' : p.wslDistro || '',
-          instabox: p.dedicatedInstabox ? p.instabox || null : null,
-          remoteCwd: p.dedicatedInstabox ? p.remoteCwd || '' : '',
-          taskMeta: p.taskMeta || null,
-          worktreeMeta: p.worktreeMeta || null
-        });
+        const rec = serializeTermPaneRecord(p);
+        delete rec.type;
+        hiddenTerms.push(rec);
       }
     }
     const pinnedTasks = [];
@@ -537,6 +549,8 @@
 
   function flushWorkspaceStateBeacon() {
     if (workspaceRestoring) return;
+    clearTimeout(saveWsTimer);
+    saveWsTimer = null;
     try {
       const body = JSON.stringify(buildWorkspaceStateSnapshot());
       if (navigator.sendBeacon) {
@@ -552,10 +566,35 @@
     } catch {}
   }
 
+  async function flushWorkspaceStateAsync(timeoutMs = 260) {
+    if (workspaceRestoring) return;
+    clearTimeout(saveWsTimer);
+    saveWsTimer = null;
+    try {
+      const body = JSON.stringify(buildWorkspaceStateSnapshot());
+      const req = fetch('/api/workspace-state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        keepalive: true
+      }).catch(() => {});
+      await Promise.race([req, new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
+    } catch {}
+  }
+
+  let nativeCloseFlushing = false;
+  window.__mdvFlushBeforeNativeClose = async () => {
+    if (nativeCloseFlushing) return;
+    nativeCloseFlushing = true;
+    await flushWorkspaceStateAsync(260);
+    postNativeWin('force_close');
+  };
+
   function scheduleSaveWorkspaceState() {
     if (workspaceRestoring) return;
     clearTimeout(saveWsTimer);
     saveWsTimer = setTimeout(() => {
+      saveWsTimer = null;
       const body = JSON.stringify(buildWorkspaceStateSnapshot());
       fetch('/api/workspace-state', {
         method: 'POST',
@@ -567,6 +606,11 @@
 
   window.addEventListener('pagehide', flushWorkspaceStateBeacon);
   window.addEventListener('beforeunload', flushWorkspaceStateBeacon);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushWorkspaceStateBeacon();
+    }
+  });
 
   function showToast(msg) {
     if (!vimToastEl) return;
@@ -2553,6 +2597,7 @@
             ${wslBadge}
             ${ibxBadge}
             <span class="mdv-pane-title" data-pane-title>${escapeHtmlAttr(titleText)}</span>
+            <span class="mdv-pane-activity-pill" data-pane-activity hidden></span>
           </div>
           <div class="mdv-pane-bar-right">
             ${setHomeBtn}
@@ -2682,11 +2727,15 @@
     const nextNorm = normalizeComparablePath(cleaned);
     const prevBox = pane.instabox || null;
     pane.liveCwd = cleaned;
+    pane.explicitCwd = true;
     if (!pane.dedicatedInstabox) {
       pane.cwd = cleaned;
     }
 
     const parsedIbx = parseInstaboxUri(cleaned);
+    if (!parsedIbx) {
+      pane.localCwd = cleaned;
+    }
     const nextBox = meta.instabox !== undefined ? meta.instabox : parsedIbx?.boxName || null;
     const nextRemote = meta.remotePath !== undefined ? meta.remotePath : parsedIbx?.remotePath || '';
     pane.instabox = nextBox || null;
@@ -3636,6 +3685,7 @@
     cwd = '',
     explicitCwd = false,
     wslDistro = '',
+    dedicatedInstabox = undefined,
     instabox = null,
     remoteCwd = '',
     taskMeta = null,
@@ -3655,15 +3705,18 @@
     }
     const parsedFromCwd = parseInstaboxUri(cwd);
     const effectiveIbx = instabox || parsedFromCwd?.boxName || null;
+    const isDedicatedIbx =
+      dedicatedInstabox !== undefined ? Boolean(dedicatedInstabox && effectiveIbx) : Boolean(effectiveIbx);
     const effectiveRemoteCwd = remoteCwd || parsedFromCwd?.remotePath || (effectiveIbx ? '~' : '');
-    const effectiveWslDistro = effectiveIbx
+    const effectiveWslDistro = isDedicatedIbx
       ? ''
       : (findInstalledWslDistro(wslDistro)?.name || String(wslDistro || '').trim() || resolveCurrentWslDistro());
-    let targetCwd = effectiveIbx
+    const cleanInputCwd = parsedFromCwd ? '' : String(cwd || '').trim();
+    let targetCwd = isDedicatedIbx
       ? resolvePreferredCwd()
-      : explicitCwd && cwd
-        ? cwd
-        : resolvePreferredCwd() || cwd || '';
+      : cleanInputCwd
+        ? cleanInputCwd
+        : resolvePreferredCwd() || '';
     const shortDir = effectiveIbx
       ? effectiveRemoteCwd === '~' || effectiveRemoteCwd === '/'
         ? effectiveRemoteCwd
@@ -3700,6 +3753,7 @@
     const wrapEl = section.querySelector('.mdv-terminal-wrap');
     const mountEl = section.querySelector('.mdv-terminal-mount');
     const titleEl = section.querySelector('[data-pane-title]');
+    const activityPillEl = section.querySelector('[data-pane-activity]');
     const wslBadgeEl = section.querySelector('[data-pane-wsl-badge]');
     const ibxBadgeEl = section.querySelector('[data-pane-ibx-badge]');
     const wtSlotEl = section.querySelector('[data-pane-wt-slot]');
@@ -3842,21 +3896,25 @@
       id,
       kind: 'terminal',
       cwd: targetCwd,
+      localCwd: targetCwd,
       liveCwd: initialLiveCwd,
       wslDistro: effectiveWslDistro,
-      dedicatedInstabox: Boolean(effectiveIbx),
+      dedicatedInstabox: isDedicatedIbx,
       instabox: effectiveIbx,
       remoteCwd: effectiveRemoteCwd,
       hasCustomOscTitle: false,
-      explicitCwd: Boolean(explicitCwd && cwd),
+      explicitCwd: Boolean(explicitCwd || cleanInputCwd),
       taskMeta: taskMeta || null,
       worktreeMeta: worktreeMeta || null,
       worktrees: [],
+      activityPillEl,
       wslBadgeEl,
       ibxBadgeEl,
       wtSlotEl,
       setHomeBtnEl,
       claudeState: 'none',
+      workingSince: 0,
+      bgDone: false,
       isHidden: false,
       el: section,
       section,
@@ -4139,6 +4197,7 @@
                 const msg = JSON.parse(ev.data);
                 if (msg.type === 'ready') {
                   if (msg.wslDistro && !pane.dedicatedInstabox) {
+                    const prevWsl = pane.wslDistro;
                     pane.wslDistro = msg.wslDistro;
                     if (pane.wslBadgeEl) {
                       pane.wslBadgeEl.textContent = msg.wslDistro;
@@ -4147,6 +4206,9 @@
                     }
                     if (pane.id === focusedTermPaneId) {
                       syncWslTopbarLabel();
+                    }
+                    if (prevWsl !== msg.wslDistro) {
+                      scheduleSaveWorkspaceState();
                     }
                   }
                   if (msg.claudeState) {
@@ -5029,8 +5091,13 @@
         p.section.classList.toggle('is-focused', id === tp.id);
       }
       tp.section.classList.add('is-zone-focused');
+      if (tp.bgDone) {
+        tp.bgDone = false;
+        syncPaneActivityBadge(tp);
+      }
       refreshSetHomeButtons();
       syncWslTopbarLabel();
+      syncBackgroundActivityUi();
       syncFocusedTerminalTaskHighlight({ scrollCard: changedFocus });
       if (changedFocus) {
         scheduleSaveWorkspaceState();
@@ -5042,6 +5109,7 @@
     }
 
     refreshSetHomeButtons();
+    syncBackgroundActivityUi();
     syncFocusedTerminalTaskHighlight({ scrollCard: false });
 
     if (zone === 'clickup') {
@@ -7561,12 +7629,133 @@
     }
   }
 
+  let bgJumpTargetPaneId = null;
+
+  function isPaneFocusedInForeground(pane) {
+    return Boolean(
+      pane && !pane.isHidden && focusZone === 'terminal' && focusedTermPaneId === pane.id
+    );
+  }
+
+  function syncPaneActivityBadge(pane) {
+    if (!pane) return;
+    const pill = pane.activityPillEl;
+    pane.section.setAttribute('data-claude-state', pane.claudeState || 'none');
+    if (pane.bgDone && pane.claudeState === 'none') {
+      pane.section.setAttribute('data-bg-done', '1');
+    } else {
+      pane.section.removeAttribute('data-bg-done');
+    }
+    if (!pill) return;
+
+    pill.classList.remove('is-working', 'is-waiting', 'is-done');
+    if (pane.claudeState === 'working') {
+      pill.textContent = 'En ejecución';
+      pill.title = 'Proceso activo en esta consola';
+      pill.classList.add('is-working');
+      pill.hidden = false;
+    } else if (pane.claudeState === 'waiting') {
+      pill.textContent = 'Esperando';
+      pill.title = 'Esta consola espera confirmación o entrada tuya';
+      pill.classList.add('is-waiting');
+      pill.hidden = false;
+    } else if (pane.bgDone) {
+      pill.textContent = '✓ Listo';
+      pill.title = 'El comando en segundo plano terminó — clic en la consola para limpiar';
+      pill.classList.add('is-done');
+      pill.hidden = false;
+    } else {
+      pill.textContent = '';
+      pill.hidden = true;
+    }
+  }
+
+  function syncBackgroundActivityUi() {
+    if (!bgActivityBtnEl) return;
+    const waiting = [];
+    const working = [];
+    const done = [];
+    const hiddenAll = [];
+
+    for (const p of termPanes.values()) {
+      if (p.isHidden) hiddenAll.push(p);
+      if (isPaneFocusedInForeground(p)) continue;
+      if (p.claudeState === 'waiting') waiting.push(p);
+      else if (p.claudeState === 'working') working.push(p);
+      else if (p.bgDone) done.push(p);
+    }
+
+    bgActivityBtnEl.classList.remove('is-working', 'is-waiting', 'is-done');
+    if (waiting.length > 0) {
+      bgJumpTargetPaneId = waiting[0].id;
+      const n = waiting.length;
+      bgActivityBtnEl.classList.add('is-waiting');
+      bgActivityBtnEl.innerHTML = `<span class="mdv-bg-activity-dot"></span><span>${n} esperando</span>`;
+      bgActivityBtnEl.title = 'Consola en segundo plano esperando tu respuesta — clic para abrirla';
+      bgActivityBtnEl.hidden = false;
+    } else if (working.length > 0) {
+      bgJumpTargetPaneId = working[0].id;
+      const n = working.length;
+      bgActivityBtnEl.classList.add('is-working');
+      bgActivityBtnEl.innerHTML = `<span class="mdv-bg-activity-dot"></span><span>${n} en 2° plano</span>`;
+      bgActivityBtnEl.title = `${n} consola${n === 1 ? '' : 's'} ejecutando procesos en segundo plano — clic para ir`;
+      bgActivityBtnEl.hidden = false;
+    } else if (done.length > 0) {
+      bgJumpTargetPaneId = done[0].id;
+      const n = done.length;
+      bgActivityBtnEl.classList.add('is-done');
+      bgActivityBtnEl.innerHTML = `<span>✓ ${n} lista${n === 1 ? '' : 's'}</span>`;
+      bgActivityBtnEl.title = 'Proceso en segundo plano finalizado — clic para ver la consola';
+      bgActivityBtnEl.hidden = false;
+    } else if (hiddenAll.length > 0) {
+      bgJumpTargetPaneId = hiddenAll[0].id;
+      const n = hiddenAll.length;
+      bgActivityBtnEl.innerHTML = `<span>2° plano (${n})</span>`;
+      bgActivityBtnEl.title = `${n} terminal${n === 1 ? '' : 'es'} oculta${n === 1 ? '' : 's'} en 2° plano — clic para mostrar`;
+      bgActivityBtnEl.hidden = false;
+    } else {
+      bgJumpTargetPaneId = null;
+      bgActivityBtnEl.hidden = true;
+    }
+  }
+
+  bgActivityBtnEl?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const pane = bgJumpTargetPaneId ? termPanes.get(bgJumpTargetPaneId) : null;
+    if (!pane) return;
+    if (pane.isHidden) {
+      showTerminalPane(pane.id);
+    } else {
+      setFocusZone('terminal', pane.id, false);
+    }
+  });
+
   function setPaneClaudeState(pane, rawState) {
     if (!pane) return;
     const next = rawState === 'working' || rawState === 'waiting' ? rawState : 'none';
-    if (pane.claudeState === next) return;
+    const prev = pane.claudeState;
+    if (prev === next) return;
+
+    const now = Date.now();
+    if (next === 'working') {
+      if (prev !== 'working') {
+        pane.workingSince = now;
+      }
+      pane.bgDone = false;
+    } else if (next === 'waiting') {
+      pane.bgDone = false;
+    } else if (prev === 'working') {
+      const elapsed = pane.workingSince ? now - pane.workingSince : 0;
+      pane.workingSince = 0;
+      if (elapsed >= 2200 && !isPaneFocusedInForeground(pane)) {
+        pane.bgDone = true;
+      }
+    }
+
     pane.claudeState = next;
-    pane.section.setAttribute('data-claude-state', next);
+    syncPaneActivityBadge(pane);
+    syncBackgroundActivityUi();
     if (pane.taskMeta?.id) {
       syncSingleTaskCardTermBadge(pane.taskMeta.id);
       refreshTaskTerminalWorktrees();
@@ -8678,8 +8867,9 @@
       const pane = createTerminalPane({
         id: savedNode.id,
         cwd: savedNode.cwd || '',
-        explicitCwd: Boolean(savedNode.explicitCwd),
+        explicitCwd: Boolean(savedNode.explicitCwd || savedNode.cwd),
         wslDistro: savedNode.wslDistro || '',
+        dedicatedInstabox: savedNode.dedicatedInstabox,
         instabox: savedNode.instabox || null,
         remoteCwd: savedNode.remoteCwd || '',
         taskMeta: savedNode.taskMeta || null,
@@ -8702,16 +8892,18 @@
   }
 
   function restoreWorkspaceTerminals(saved) {
-    if (!saved || typeof saved !== 'object') return false;
-    const hasSavedTree = Boolean(saved.termTree);
-    const hasSavedHidden = Array.isArray(saved.hiddenTerms) && saved.hiddenTerms.length > 0;
-    if (!hasSavedTree && !hasSavedHidden) return false;
+    const liveList = Array.isArray(initCfg.livePtySessions) ? initCfg.livePtySessions : [];
+    const hasSavedTree = Boolean(saved && typeof saved === 'object' && saved.termTree);
+    const hasSavedHidden = Boolean(
+      saved && typeof saved === 'object' && Array.isArray(saved.hiddenTerms) && saved.hiddenTerms.length > 0
+    );
+    if (!hasSavedTree && !hasSavedHidden && liveList.length === 0) return false;
 
-    if (typeof saved.nextNodeSeq === 'number' && Number.isFinite(saved.nextNodeSeq)) {
+    if (saved && typeof saved.nextNodeSeq === 'number' && Number.isFinite(saved.nextNodeSeq)) {
       nextNodeSeq = Math.max(nextNodeSeq, Math.floor(saved.nextNodeSeq));
     }
 
-    if (Array.isArray(saved.pinnedTasks)) {
+    if (saved && Array.isArray(saved.pinnedTasks)) {
       for (const pt of saved.pinnedTasks) {
         if (pt?.id) {
           cuState.pinnedTasks.set(pt.id, pt);
@@ -8719,7 +8911,7 @@
       }
     }
 
-    const restoredRoot = saved.termTree ? restoreTermTreeNode(saved.termTree) : null;
+    const restoredRoot = hasSavedTree ? restoreTermTreeNode(saved.termTree) : null;
     if (restoredRoot) {
       termRootTree = restoredRoot;
       termRootTree.el.style.flex = '1 1 100%';
@@ -8732,8 +8924,9 @@
         const hp = createTerminalPane({
           id: ht.id,
           cwd: ht.cwd || '',
-          explicitCwd: Boolean(ht.explicitCwd),
+          explicitCwd: Boolean(ht.explicitCwd || ht.cwd),
           wslDistro: ht.wslDistro || '',
+          dedicatedInstabox: ht.dedicatedInstabox,
           instabox: ht.instabox || null,
           remoteCwd: ht.remoteCwd || '',
           taskMeta: ht.taskMeta || null,
@@ -8747,13 +8940,29 @@
       }
     }
 
+    // Reattach any active daemon PTY sessions that weren't in savedWorkspaceState yet
+    for (const live of liveList) {
+      if (!live?.id || termPanes.has(live.id)) continue;
+      const parsedLiveIbx = parseInstaboxUri(live.cwd || '');
+      const orphanPane = createTerminalPane({
+        id: live.id,
+        cwd: parsedLiveIbx ? '' : live.cwd || '',
+        explicitCwd: Boolean(live.cwd),
+        wslDistro: live.wslDistro || '',
+        dedicatedInstabox: false,
+        instabox: parsedLiveIbx?.boxName || null,
+        remoteCwd: parsedLiveIbx?.remotePath || ''
+      });
+      attachPaneToTermTree(orphanPane, 'vertical');
+    }
+
     if (termPanes.size === 0) return false;
 
     for (const tp of termPanes.values()) {
       tp.boot();
     }
 
-    const reqFocus = saved.focusedTermPaneId ? termPanes.get(saved.focusedTermPaneId) : null;
+    const reqFocus = saved?.focusedTermPaneId ? termPanes.get(saved.focusedTermPaneId) : null;
     const initialLeaf = (reqFocus && !reqFocus.isHidden ? reqFocus : null) || firstLeafPane(termRootTree);
     focusedTermPaneId = initialLeaf ? initialLeaf.id : null;
     return true;
@@ -8770,6 +8979,13 @@
 
   workspaceRestoring = true;
 
+  const explicitDocPassed = (!initCfg.dirMode && Boolean(initCfg.currentFile)) || Boolean(initCfg.splitFile);
+  const savedWs = initCfg.savedWorkspaceState || null;
+  if (!explicitDocPassed && savedWs?.sideZoneHidden) {
+    document.body.classList.add('hide-side-zone');
+    localStorage.setItem('mdv-hide-side', '1');
+  }
+
   const rootMdPane = createMarkdownPane({
     filePath: initCfg.currentFile || '',
     relPath: initCfg.initialRelPath || 'Sin .md',
@@ -8780,7 +8996,6 @@
   mdZoneEl.appendChild(rootMdPane.el);
   focusedMdPaneId = rootMdPane.id;
 
-  const savedWs = initCfg.savedWorkspaceState || null;
   const restoredTerms = restoreWorkspaceTerminals(savedWs);
   if (!restoredTerms) {
     const rootTermPane = createTerminalPane();
@@ -8797,14 +9012,9 @@
   refreshHeadings(rootMdPane);
   updateFileTreeMarkers();
 
-  const explicitDocPassed = (!initCfg.dirMode && Boolean(initCfg.currentFile)) || Boolean(initCfg.splitFile);
   const initialTab = explicitDocPassed
     ? 'markdown'
     : savedWs?.activeSideTab || localStorage.getItem('mdv-side-tab') || 'markdown';
-  if (!explicitDocPassed && savedWs?.sideZoneHidden) {
-    document.body.classList.add('hide-side-zone');
-    localStorage.setItem('mdv-hide-side', '1');
-  }
   if (initialTab === 'clickup') {
     if (savedWs?.sideZoneHidden && !explicitDocPassed) {
       activeSideTab = 'clickup';

@@ -59,10 +59,24 @@ enum VisScanState {
     SkipOne,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LivePtySnapshot {
+    pub id: String,
+    pub cwd: String,
+    pub wsl_distro: Option<String>,
+    pub claude_state: String,
+}
+
 struct ClaudeTracker {
     state: ClaudeState,
     claude_alive: bool,
     osc_hint: Option<ClaudeState>,
+    shell_cmd_running: bool,
+    cmd_started_at: Instant,
+    in_alt_screen: bool,
+    awaiting_interactive_input: bool,
+    saw_prompt_in_chunk: bool,
     pending_osc_cwd: Option<String>,
     dedicated_instabox: bool,
     active_instabox: Option<String>,
@@ -73,8 +87,12 @@ struct ClaudeTracker {
     remote_ident_seen: Option<String>,
     local_osc7_host: Option<String>,
     saw_remote_prompt: bool,
+    session_created_at: Instant,
     last_output_at: Instant,
+    last_bg_stream_at: Instant,
+    last_resize_at: Instant,
     last_enter_at: Instant,
+    last_ctrl_c_at: Instant,
     last_keystroke_at: Instant,
     first_seen_at: Option<Instant>,
     osc_scan: OscScanState,
@@ -431,6 +449,11 @@ impl ClaudeTracker {
             state: ClaudeState::None,
             claude_alive: false,
             osc_hint: None,
+            shell_cmd_running: false,
+            cmd_started_at: past,
+            in_alt_screen: false,
+            awaiting_interactive_input: false,
+            saw_prompt_in_chunk: false,
             pending_osc_cwd: None,
             dedicated_instabox: dedicated_instabox.is_some(),
             active_instabox: dedicated_instabox,
@@ -445,8 +468,12 @@ impl ClaudeTracker {
             remote_ident_seen: None,
             local_osc7_host: None,
             saw_remote_prompt: false,
+            session_created_at: Instant::now(),
             last_output_at: past,
+            last_bg_stream_at: past,
+            last_resize_at: past,
             last_enter_at: past,
+            last_ctrl_c_at: past,
             last_keystroke_at: past,
             first_seen_at: None,
             osc_scan: OscScanState::Normal,
@@ -456,6 +483,40 @@ impl ClaudeTracker {
             vis_line_buf: Vec::with_capacity(256),
             vis_line_dirty: false,
         }
+    }
+
+    fn mark_shell_prompt_seen(&mut self) {
+        self.shell_cmd_running = false;
+        self.awaiting_interactive_input = false;
+        self.saw_prompt_in_chunk = true;
+        if !self.claude_alive {
+            self.osc_hint = None;
+        }
+    }
+
+    fn note_command_submitted(&mut self, raw_cmd: &str, now: Instant) {
+        let trimmed = raw_cmd.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return;
+        }
+        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+        if matches!(first_tok, "clear" | "cls" | "exit" | "logout" | "reset") {
+            return;
+        }
+        self.shell_cmd_running = true;
+        self.awaiting_interactive_input = false;
+        self.cmd_started_at = now;
+    }
+
+    fn note_resize(&mut self, now: Instant) {
+        self.last_resize_at = now;
+    }
+
+    fn is_tracking_busy(&self) -> bool {
+        self.state != ClaudeState::None
+            || self.shell_cmd_running
+            || self.osc_hint.is_some()
+            || self.claude_alive
     }
 
     fn enter_instabox(&mut self, box_name: String, remote_home: String) {
@@ -469,11 +530,12 @@ impl ClaudeTracker {
 
     fn handle_osc_payload(&mut self) {
         if let Some(raw_cwd) = self.osc_buf.strip_prefix(b"9;9;") {
+            let text = String::from_utf8_lossy(raw_cwd).into_owned();
             if !self.dedicated_instabox {
                 self.active_instabox = None;
                 self.remote_ident_seen = None;
             }
-            let text = String::from_utf8_lossy(raw_cwd);
+            self.mark_shell_prompt_seen();
             if let Some(p) = normalize_cwd_path(&text, self.wsl_distro.as_deref()) {
                 self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
             }
@@ -481,7 +543,7 @@ impl ClaudeTracker {
         }
 
         if let Some(raw_uri) = self.osc_buf.strip_prefix(b"7;") {
-            let uri = String::from_utf8_lossy(raw_uri);
+            let uri = String::from_utf8_lossy(raw_uri).into_owned();
             if let Some(after_scheme) = uri.trim().strip_prefix("file://") {
                 if let Some(slash_idx) = after_scheme.find('/') {
                     let host_part = &after_scheme[..slash_idx];
@@ -489,6 +551,8 @@ impl ClaudeTracker {
                     let decoded = urlencoding::decode(encoded_path)
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| encoded_path.to_string());
+
+                    self.mark_shell_prompt_seen();
 
                     if !self.dedicated_instabox && self.active_instabox.is_none() {
                         if let Some(auto_box) =
@@ -550,10 +614,12 @@ impl ClaudeTracker {
             Some('\u{2733}') => {
                 // Claude Code '✳' title when idle / waiting for user response or approval
                 self.osc_hint = Some(ClaudeState::Waiting);
+                self.shell_cmd_running = false;
             }
             Some(_) => {
-                // Non-Claude title (e.g. bash/zsh prompt or preexec command title)
-                self.osc_hint = None;
+                // Do NOT blindly clear `osc_hint` on arbitrary subcommand titles (e.g. `npm` or
+                // ConPTY `~/dir` tab title while Claude runs a Bash tool!). Only clear `osc_hint`
+                // when an actual shell prompt (`parse_osc_prompt_title`) returns!
 
                 // 1. Detect Oh-My-Zsh / Bash `preexec` command title (e.g. `\e]2;instabox ssh debian\a`),
                 // catching Up-arrow history, Tab completion, Ctrl+R, and Zsh autosuggestions immediately!
@@ -568,6 +634,7 @@ impl ClaudeTracker {
 
                 // 2. Parse both `user@host: ~/dir` (Bash) and `user@host:~/dir` (Oh-My-Zsh, no space after `:`)
                 if let Some((shell_user, host, dir_part)) = parse_osc_prompt_title(&title) {
+                    self.mark_shell_prompt_seen();
                     let ident = format!("{}@{}", shell_user, host);
                     let host_ibx = extract_instabox_from_hostname(host, &self.local_hostname);
 
@@ -824,6 +891,26 @@ impl ClaudeTracker {
             }
         }
 
+        // 1b. Detect PowerShell prompt (`PS C:\...>`) even outside Instabox
+        if let Some(after_ps) = trimmed.strip_prefix("PS ") {
+            if let Some(win_dir) = after_ps.strip_suffix('>') {
+                let wd = win_dir.trim();
+                if wd.len() >= 3 && wd.as_bytes()[0].is_ascii_alphabetic() && wd.as_bytes()[1] == b':' {
+                    let wd_owned = wd.to_string();
+                    if !self.dedicated_instabox && self.active_instabox.is_some() && self.saw_remote_prompt {
+                        self.active_instabox = None;
+                        self.remote_ident_seen = None;
+                        self.saw_remote_prompt = false;
+                    }
+                    self.mark_shell_prompt_seen();
+                    if let Some(p) = normalize_cwd_path(&wd_owned, self.wsl_distro.as_deref()) {
+                        self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
+                    }
+                    return;
+                }
+            }
+        }
+
         // 2. Detect echoed `instabox ssh <box>` command line right after pressing Enter
         //    (catches Up-arrow history, Tab completion, Ctrl+R, and Zsh autosuggestions even on Windows ConPTY!)
         if is_newline
@@ -846,10 +933,42 @@ impl ClaudeTracker {
         }
 
         // 3. Detect visible shell prompt (` user@instabox-debian  ~/code  ` or `user@instabox-debian:~/code$ `)
-        if trimmed.contains('@') {
+        if !is_newline && trimmed.contains('@') {
             let owned = trimmed.to_string();
             if let Some((u, h, d_opt)) = parse_visible_prompt_line(&owned) {
+                self.mark_shell_prompt_seen();
                 self.apply_detected_prompt_host_dir(u, h, d_opt);
+                return;
+            }
+        } else if is_newline && trimmed.contains('@') {
+            let owned = trimmed.to_string();
+            if let Some((u, h, d_opt)) = parse_visible_prompt_line(&owned) {
+                // Multi-line prompt header (e.g. Starship / Oh-My-Zsh line 1 before `❯` line 2)
+                self.mark_shell_prompt_seen();
+                self.apply_detected_prompt_host_dir(u, h, d_opt);
+                return;
+            }
+        }
+
+        // 4. Detect Starship / Pure / Zsh 2nd-line bare prompt (`❯` or `➜`) at end of chunk
+        if !is_newline && (trimmed == "❯" || trimmed == "➜" || trimmed.ends_with(" ❯") || trimmed.ends_with(" ➜")) {
+            self.mark_shell_prompt_seen();
+            return;
+        }
+
+        // 5. Detect interactive confirmation / password prompts while a command is running
+        if !is_newline && self.shell_cmd_running {
+            let low = trimmed.to_ascii_lowercase();
+            if low.ends_with("[y/n]")
+                || low.ends_with("[y/n]:")
+                || low.ends_with("(y/n)")
+                || low.ends_with("(y/n)?")
+                || low.ends_with("(yes/no)?")
+                || low.ends_with("password:")
+                || low.contains("passphrase for")
+                || low.ends_with("continue?")
+            {
+                self.awaiting_interactive_input = true;
             }
         }
     }
@@ -917,6 +1036,12 @@ impl ClaudeTracker {
                                 self.vis_line_buf.push(b' ');
                             }
                         }
+                        b'h' | b'l' => {
+                            let params = String::from_utf8_lossy(&self.vis_csi_buf);
+                            if params == "?1049" || params == "?1047" || params == "?47" {
+                                self.in_alt_screen = b == b'h';
+                            }
+                        }
                         _ => {}
                     }
                     self.vis_csi_buf.clear();
@@ -942,10 +1067,12 @@ impl ClaudeTracker {
         if chunk.is_empty() {
             return;
         }
-        // Ignore tiny immediate keystroke echoes while user is typing at prompt so typing doesn't flip Waiting -> Working
-        if chunk.len() > 24 || now.duration_since(self.last_keystroke_at) > Duration::from_millis(180) {
+        let non_echo = chunk.len() > 24
+            || now.duration_since(self.last_keystroke_at) > Duration::from_millis(180);
+        if non_echo {
             self.last_output_at = now;
         }
+        self.saw_prompt_in_chunk = false;
 
         for &b in chunk {
             match self.osc_scan {
@@ -990,13 +1117,26 @@ impl ClaudeTracker {
         if self.vis_scan == VisScanState::Normal && self.vis_line_dirty && !self.vis_line_buf.is_empty() {
             self.inspect_visible_line(false, now);
         }
+
+        // Track genuine background/command output streams (ignoring shell boot rc, keystroke echoes, prompt redraws, and resize redraws)
+        let past_shell_boot = now.duration_since(self.session_created_at) > Duration::from_millis(950);
+        let not_resize_redraw = now.duration_since(self.last_resize_at) > Duration::from_millis(380);
+        let not_just_enter = now.duration_since(self.last_enter_at) > Duration::from_millis(90) || chunk.len() > 96;
+        if past_shell_boot && non_echo && not_resize_redraw && not_just_enter && !self.saw_prompt_in_chunk {
+            self.last_bg_stream_at = now;
+        }
     }
 
     fn ingest_input(&mut self, data: &[u8], now: Instant) {
+        if data.contains(&0x03) {
+            self.last_ctrl_c_at = now;
+            self.awaiting_interactive_input = false;
+        }
         if data.contains(&b'\r') || data.contains(&b'\n') {
             self.last_enter_at = now;
             self.last_output_at = now;
-            if self.claude_alive {
+            self.awaiting_interactive_input = false;
+            if self.claude_alive || self.osc_hint.is_some() {
                 self.osc_hint = Some(ClaudeState::Working);
             }
         } else if !data.is_empty() {
@@ -1005,43 +1145,86 @@ impl ClaudeTracker {
     }
 
     fn evaluate(&mut self, now: Instant) -> ClaudeState {
-        if !self.claude_alive {
-            self.first_seen_at = None;
-            return ClaudeState::None;
+        // 1. Explicit AI agent state (`osc_hint` from Claude Code spinner / '✳' or Linux `/proc` `claude` process)
+        if self.claude_alive || self.osc_hint.is_some() {
+            let first_seen = *self.first_seen_at.get_or_insert(now);
+            if now.duration_since(first_seen) < Duration::from_millis(1200)
+                || now.duration_since(self.last_enter_at) < Duration::from_millis(1100)
+            {
+                return ClaudeState::Working;
+            }
+
+            if let Some(hint) = self.osc_hint {
+                match hint {
+                    ClaudeState::Waiting => {
+                        if now.duration_since(self.last_output_at) < Duration::from_millis(350) {
+                            return ClaudeState::Working;
+                        }
+                        return ClaudeState::Waiting;
+                    }
+                    ClaudeState::Working => {
+                        // Hold `Working` for up to 45s while Claude's spinner title is active
+                        // so silent Bash tool runs (`cargo build`, `pytest`) or LLM thinking don't prematurely flip!
+                        if now.duration_since(self.last_output_at) < Duration::from_secs(45) {
+                            return ClaudeState::Working;
+                        }
+                        return ClaudeState::Waiting;
+                    }
+                    ClaudeState::None => {}
+                }
+            }
+
+            // Fallback when Linux `/proc` sees `claude` without OSC titles
+            if now.duration_since(self.last_output_at) < Duration::from_millis(1100) {
+                return ClaudeState::Working;
+            }
+            return ClaudeState::Waiting;
         }
 
-        let first_seen = *self.first_seen_at.get_or_insert(now);
+        self.first_seen_at = None;
 
-        if now.duration_since(first_seen) < Duration::from_millis(1200)
-            || now.duration_since(self.last_enter_at) < Duration::from_millis(1100)
+        // Clear stale `shell_cmd_running` if user pressed Ctrl+C and shell stayed silent
+        if self.shell_cmd_running
+            && self.last_ctrl_c_at > self.cmd_started_at
+            && now.duration_since(self.last_ctrl_c_at) > Duration::from_millis(550)
+            && now.duration_since(self.last_output_at) > Duration::from_millis(450)
+        {
+            self.shell_cmd_running = false;
+        }
+
+        // 2. Interactive confirmation / password prompt while a command is waiting on stdin
+        if self.shell_cmd_running
+            && self.awaiting_interactive_input
+            && now.duration_since(self.last_output_at) > Duration::from_millis(450)
+        {
+            return ClaudeState::Waiting;
+        }
+
+        // 3. Foreground command running in shell (`cargo build`, `npm run dev`, `pytest`, `git push`, `sleep`, etc.)
+        if self.shell_cmd_running {
+            // 320ms debounce prevents instant commands (`ls`, `cd`, `pwd`) from flickering
+            if now.duration_since(self.cmd_started_at) >= Duration::from_millis(320) {
+                if self.in_alt_screen {
+                    // Fullscreen TUI (`vim`, `less`, `htop`): only mark Working when actively streaming
+                    if now.duration_since(self.last_bg_stream_at) < Duration::from_millis(1000) {
+                        return ClaudeState::Working;
+                    }
+                } else if now.duration_since(self.last_output_at) < Duration::from_secs(90)
+                    || now.duration_since(self.cmd_started_at) < Duration::from_secs(90)
+                {
+                    return ClaudeState::Working;
+                }
+            }
+        }
+
+        // 4. Background job / watcher (`npm run dev &`, `tail -f`, `docker logs -f`) actively streaming output
+        if !self.in_alt_screen
+            && now.duration_since(self.last_bg_stream_at) < Duration::from_millis(1100)
         {
             return ClaudeState::Working;
         }
 
-        if let Some(hint) = self.osc_hint {
-            match hint {
-                ClaudeState::Waiting => {
-                    if now.duration_since(self.last_output_at) < Duration::from_millis(350) {
-                        return ClaudeState::Working;
-                    }
-                    return ClaudeState::Waiting;
-                }
-                ClaudeState::Working => {
-                    if now.duration_since(self.last_output_at) < Duration::from_millis(2500) {
-                        return ClaudeState::Working;
-                    }
-                    return ClaudeState::Waiting;
-                }
-                ClaudeState::None => {}
-            }
-        }
-
-        // Fallback when OSC titles are disabled: Claude's spinner writes every ~80-150ms while working
-        if now.duration_since(self.last_output_at) < Duration::from_millis(950) {
-            ClaudeState::Working
-        } else {
-            ClaudeState::Waiting
-        }
+        ClaudeState::None
     }
 }
 
@@ -1291,6 +1474,7 @@ pub struct PtySession {
     pending_remote_cd: Mutex<Option<String>>,
     in_instabox_fast: AtomicBool,
     claude_alive_fast: AtomicBool,
+    busy_fast: AtomicBool,
     osc_in_progress: AtomicBool,
     current_cwd: Mutex<String>,
     last_dims: Mutex<(u16, u16)>,
@@ -1354,7 +1538,8 @@ impl PtySession {
     }
 
     fn on_output_chunk(&self, chunk: &[u8]) {
-        // Only skip giant plain-ASCII dumps (>4 KiB with no ESC, `@`, or newlines) when neither Claude nor Instabox is active
+        // Fast path for giant plain-ASCII dumps (>4 KiB with no ESC or `@`): mark output stream active
+        // without scanning every byte for OSC sequences when neither Claude nor Instabox is active!
         if chunk.len() > 4096
             && !self.claude_alive_fast.load(Ordering::Relaxed)
             && !self.osc_in_progress.load(Ordering::Relaxed)
@@ -1362,6 +1547,24 @@ impl PtySession {
             && !chunk.contains(&0x1b)
             && !chunk.contains(&b'@')
         {
+            let mut changed = None;
+            if let Ok(mut tr) = self.claude_tracker.lock() {
+                let now = Instant::now();
+                tr.last_output_at = now;
+                if now.duration_since(tr.last_resize_at) > Duration::from_millis(380) {
+                    tr.last_bg_stream_at = now;
+                }
+                let next = tr.evaluate(now);
+                if next != tr.state {
+                    tr.state = next;
+                    changed = Some(next);
+                }
+                self.busy_fast
+                    .store(tr.is_tracking_busy(), Ordering::Relaxed);
+            }
+            if let Some(next) = changed {
+                let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
+            }
             return;
         }
         let mut changed = None;
@@ -1401,6 +1604,8 @@ impl PtySession {
                 tr.state = next;
                 changed = Some(next);
             }
+            self.busy_fast
+                .store(tr.is_tracking_busy(), Ordering::Relaxed);
         }
         if ready_for_remote_cd {
             if let Ok(mut cd_guard) = self.pending_remote_cd.lock() {
@@ -1429,6 +1634,7 @@ impl PtySession {
 
     fn on_user_input(&self, data: &[u8], instabox_mgr: &InstaboxManager) {
         let mut submitted_ibx: Option<String> = None;
+        let mut submitted_cmd_line: Option<String> = None;
         if let Ok(mut buf) = self.input_line_buf.lock() {
             let mut in_esc = false;
             for &b in data {
@@ -1444,9 +1650,11 @@ impl PtySession {
                     }
                     b'\r' | b'\n' => {
                         if !buf.is_empty() {
-                            let line = String::from_utf8_lossy(&buf);
+                            let line = String::from_utf8_lossy(&buf).into_owned();
                             if let Some(box_name) = parse_instabox_ssh_command(&line) {
                                 submitted_ibx = Some(box_name);
+                            } else {
+                                submitted_cmd_line = Some(line);
                             }
                             buf.clear();
                         }
@@ -1466,27 +1674,37 @@ impl PtySession {
         }
 
         let has_enter = data.contains(&b'\r') || data.contains(&b'\n');
-        // Fast path: if Claude is not running in this PTY and user didn't press Enter,
+        let has_ctrl_c = data.contains(&0x03);
+        // Fast path: if idle at prompt and user didn't press Enter or Ctrl+C,
         // avoid locking claude_tracker on normal typing keystrokes (e.g. Vim, bash, zsh)!
-        if !has_enter && submitted_ibx.is_none() && !self.claude_alive_fast.load(Ordering::Relaxed) {
+        if !has_enter
+            && !has_ctrl_c
+            && submitted_ibx.is_none()
+            && !self.busy_fast.load(Ordering::Relaxed)
+            && !self.claude_alive_fast.load(Ordering::Relaxed)
+        {
             return;
         }
         let mut changed = None;
         let mut immediate_cwd = None;
         if let Ok(mut tr) = self.claude_tracker.lock() {
+            let now = Instant::now();
             if let Some(box_name) = submitted_ibx {
                 let home = instabox_mgr.known_home_for_box(&box_name);
                 immediate_cwd = Some(format_instabox_uri(&box_name, &home));
                 tr.enter_instabox(box_name, home);
                 self.in_instabox_fast.store(true, Ordering::Relaxed);
+            } else if let Some(ref cmd_line) = submitted_cmd_line {
+                tr.note_command_submitted(cmd_line, now);
             }
-            let now = Instant::now();
             tr.ingest_input(data, now);
             let next = tr.evaluate(now);
             if next != tr.state {
                 tr.state = next;
                 changed = Some(next);
             }
+            self.busy_fast
+                .store(tr.is_tracking_busy(), Ordering::Relaxed);
         }
         if let Some(cwd_val) = immediate_cwd {
             self.update_cwd_str(cwd_val);
@@ -1508,6 +1726,7 @@ impl PtySession {
                 .unwrap_or((false, None, false))
         });
         if scan_res.is_none()
+            && !self.busy_fast.load(Ordering::Relaxed)
             && !self.claude_alive_fast.load(Ordering::Relaxed)
             && !self.in_instabox_fast.load(Ordering::Relaxed)
         {
@@ -1517,7 +1736,8 @@ impl PtySession {
         let mut entered_cwd = None;
         let mut exited_ibx = false;
         if let Ok(mut tr) = self.claude_tracker.lock() {
-            if let Some((local_claude, proc_ibx, has_remote_client)) = scan_res {
+            let now = Instant::now();
+            if let Some((local_claude, proc_ibx, has_any_child)) = scan_res {
                 if !tr.dedicated_instabox {
                     match (&tr.active_instabox, proc_ibx) {
                         (None, Some(b)) => {
@@ -1527,7 +1747,7 @@ impl PtySession {
                         }
                         // Only treat Instabox SSH as exited via /proc when NO `ssh` or `instabox`
                         // child process remains alive under `shell_pid` (because `instabox ssh` often `exec`s `ssh`!).
-                        (Some(_), None) if !has_remote_client => {
+                        (Some(_), None) if !has_any_child => {
                             tr.active_instabox = None;
                             tr.remote_ident_seen = None;
                             tr.saw_remote_prompt = false;
@@ -1538,22 +1758,41 @@ impl PtySession {
                     self.in_instabox_fast
                         .store(tr.active_instabox.is_some(), Ordering::Relaxed);
                 }
-                let alive = if tr.active_instabox.is_some() {
+                // On local Linux shells (outside SSH/WSL bridge), `/proc` gives exact ground truth
+                // on whether ANY child process (`cargo`, `npm`, `sleep`, `python`, etc.) is running!
+                if tr.active_instabox.is_none() && self.wsl_distro.is_none() {
+                    let past_boot = now.duration_since(tr.session_created_at) > Duration::from_millis(950);
+                    if past_boot && has_any_child && !tr.shell_cmd_running && !tr.in_alt_screen {
+                        tr.shell_cmd_running = true;
+                        tr.cmd_started_at = now
+                            .checked_sub(Duration::from_millis(400))
+                            .unwrap_or(now);
+                    } else if !has_any_child
+                        && tr.shell_cmd_running
+                        && now.duration_since(tr.cmd_started_at) > Duration::from_millis(250)
+                    {
+                        tr.shell_cmd_running = false;
+                        tr.awaiting_interactive_input = false;
+                    }
+                }
+                let alive = if tr.active_instabox.is_some() || self.wsl_distro.is_some() {
                     local_claude || tr.osc_hint.is_some()
                 } else {
                     local_claude
                 };
                 tr.claude_alive = alive;
                 self.claude_alive_fast.store(alive, Ordering::Relaxed);
-                if !alive {
+                if !alive && tr.active_instabox.is_none() && self.wsl_distro.is_none() {
                     tr.osc_hint = None;
                 }
             }
-            let next = tr.evaluate(Instant::now());
+            let next = tr.evaluate(now);
             if next != tr.state {
                 tr.state = next;
                 changed = Some(next);
             }
+            self.busy_fast
+                .store(tr.is_tracking_busy(), Ordering::Relaxed);
         }
         if let Some(cwd_val) = entered_cwd {
             self.update_cwd_str(cwd_val);
@@ -1567,6 +1806,11 @@ impl PtySession {
 
     #[cfg(not(target_os = "linux"))]
     fn refresh_non_linux(&self) {
+        if !self.busy_fast.load(Ordering::Relaxed)
+            && !self.claude_alive_fast.load(Ordering::Relaxed)
+        {
+            return;
+        }
         let mut changed = None;
         if let Ok(mut tr) = self.claude_tracker.lock() {
             let _ = self.shell_pid;
@@ -1578,6 +1822,8 @@ impl PtySession {
                 tr.state = next;
                 changed = Some(next);
             }
+            self.busy_fast
+                .store(tr.is_tracking_busy(), Ordering::Relaxed);
         }
         if let Some(next) = changed {
             let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
@@ -1585,6 +1831,9 @@ impl PtySession {
     }
 
     fn nudge_sigwinch(&self) {
+        if let Ok(mut tr) = self.claude_tracker.lock() {
+            tr.note_resize(Instant::now());
+        }
         let (cols, rows) = self
             .last_dims
             .lock()
@@ -1635,6 +1884,24 @@ impl PtyManager {
                 }
             }
         }
+        out
+    }
+
+    pub fn live_sessions_snapshot(&self) -> Vec<LivePtySnapshot> {
+        let mut out = Vec::new();
+        if let Ok(map) = self.sessions.lock() {
+            for sess in map.values() {
+                if !sess.exited.load(Ordering::Relaxed) {
+                    out.push(LivePtySnapshot {
+                        id: sess.id.clone(),
+                        cwd: sess.current_cwd_string(),
+                        wsl_distro: sess.wsl_distro(),
+                        claude_state: sess.current_claude_state().as_str().to_string(),
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
 
@@ -1776,6 +2043,7 @@ impl PtyManager {
             pending_remote_cd: Mutex::new(pending_cd),
             in_instabox_fast: AtomicBool::new(is_ded_ibx),
             claude_alive_fast: AtomicBool::new(false),
+            busy_fast: AtomicBool::new(false),
             osc_in_progress: AtomicBool::new(false),
             current_cwd: Mutex::new(initial_cwd_str),
             last_dims: Mutex::new((size.cols, size.rows)),
@@ -2829,9 +3097,15 @@ pub async fn handle_pty_ws(
         return;
     };
 
-    if let Ok(mut d) = session.last_dims.lock() {
-        *d = (cols.max(4), rows.max(2));
-    }
+    let safe_init_cols = cols.max(4);
+    let safe_init_rows = rows.max(2);
+    let dims_changed_on_reattach = if let Ok(mut d) = session.last_dims.lock() {
+        let prev = *d;
+        *d = (safe_init_cols, safe_init_rows);
+        prev != (safe_init_cols, safe_init_rows)
+    } else {
+        false
+    };
 
     // Snapshot buffered history and subscribe atomically under history lock so zero bytes are missed/duplicated
     let (history_snapshot, mut out_rx) = {
@@ -2875,8 +3149,18 @@ pub async fn handle_pty_ws(
         }
     }
 
-    if is_reattach && !initial_paused {
-        session.nudge_sigwinch();
+    if is_reattach && !initial_paused && dims_changed_on_reattach {
+        if let Ok(mut tr) = session.claude_tracker.lock() {
+            tr.note_resize(Instant::now());
+        }
+        if let Ok(m) = session.master.lock() {
+            let _ = m.resize(PtySize {
+                rows: safe_init_rows,
+                cols: safe_init_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
     }
 
     let (pause_tx, mut pause_rx) = tokio::sync::watch::channel::<bool>(initial_paused);
@@ -3065,6 +3349,9 @@ pub async fn handle_pty_ws(
                                 true
                             };
                             if changed {
+                                if let Ok(mut tr) = session.claude_tracker.lock() {
+                                    tr.note_resize(Instant::now());
+                                }
                                 if let Ok(m) = session.master.lock() {
                                     let _ = m.resize(PtySize {
                                         rows: safe_rows,
@@ -3285,5 +3572,51 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
         let decoded = decode_wsl_output(&utf16_bytes);
         let parsed_verbose = parse_wsl_list_verbose(&decoded);
         assert_eq!(parsed_verbose, distros);
+    }
+
+    #[test]
+    fn tracks_background_shell_commands_and_claude_subcommands() {
+        let t0 = Instant::now();
+        let mut tr = ClaudeTracker::new(None, "/data/home".to_string(), Some("Ubuntu-22.04".to_string()));
+        tr.local_hostname = "DESKTOP-WIN".to_string();
+
+        // 1. Initial prompt -> idle
+        tr.ingest_output(b"\x1b]0;daniel@DESKTOP-WIN: ~/code\x07daniel@DESKTOP-WIN:~/code$ ", t0);
+        assert_eq!(tr.evaluate(t0), ClaudeState::None);
+
+        // 2. Submit long-running command (`cargo build --release`) -> silent after 450ms still Working!
+        let t1 = t0 + Duration::from_millis(500);
+        tr.note_command_submitted("cargo build --release", t1);
+        tr.ingest_input(b"\r", t1);
+        assert_eq!(tr.evaluate(t1 + Duration::from_millis(100)), ClaudeState::None); // <320ms debounce
+        assert_eq!(tr.evaluate(t1 + Duration::from_millis(450)), ClaudeState::Working);
+        // Still working after 8 seconds of silent linking!
+        assert_eq!(tr.evaluate(t1 + Duration::from_secs(8)), ClaudeState::Working);
+
+        // 3. Command finishes and shell prompt returns -> immediately back to None!
+        let t2 = t1 + Duration::from_secs(9);
+        tr.ingest_output(b"\r\nFinished release\r\n\x1b]0;daniel@DESKTOP-WIN: ~/code\x07daniel@DESKTOP-WIN:~/code$ ", t2);
+        assert_eq!(tr.evaluate(t2), ClaudeState::None);
+
+        // 4. Claude Code spinner active -> subcommand emits ConPTY tab title `\x1b]0;~/code\x07` -> stays Working!
+        let t3 = t2 + Duration::from_secs(1);
+        tr.ingest_output("\x1b]0;\u{280b} Claude working\x07".as_bytes(), t3);
+        assert_eq!(tr.evaluate(t3 + Duration::from_secs(2)), ClaudeState::Working);
+        tr.ingest_output(b"\x1b]0;~/code\x07Running tests...\r\n", t3 + Duration::from_secs(4));
+        assert_eq!(tr.evaluate(t3 + Duration::from_secs(10)), ClaudeState::Working);
+
+        // 5. Claude finishes turn -> '✳' -> Waiting; then exits back to prompt -> None!
+        let t4 = t3 + Duration::from_secs(12);
+        tr.ingest_output("\x1b]0;\u{2733} Claude Code\x07".as_bytes(), t4);
+        assert_eq!(tr.evaluate(t4 + Duration::from_secs(1)), ClaudeState::Waiting);
+        tr.ingest_output(b"\x1b]0;daniel@DESKTOP-WIN: ~/code\x07daniel@DESKTOP-WIN:~/code$ ", t4 + Duration::from_secs(2));
+        assert_eq!(tr.evaluate(t4 + Duration::from_secs(2)), ClaudeState::None);
+
+        // 6. Interactive `[y/N]` prompt while command is running -> Waiting!
+        let t5 = t4 + Duration::from_secs(3);
+        tr.note_command_submitted("sudo apt upgrade", t5);
+        tr.ingest_input(b"\r", t5);
+        tr.ingest_output(b"Do you want to continue? [Y/n] ", t5 + Duration::from_millis(200));
+        assert_eq!(tr.evaluate(t5 + Duration::from_millis(900)), ClaudeState::Waiting);
     }
 }

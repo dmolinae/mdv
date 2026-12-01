@@ -107,6 +107,7 @@ enum UserEvent {
     DragResize(ResizeDirection),
     SetTitle(String),
     CloseWindow,
+    ForceClose,
 }
 
 fn load_window_icon() -> Option<Icon> {
@@ -208,6 +209,9 @@ fn try_build_webview(
             "close" => {
                 let _ = proxy.send_event(UserEvent::CloseWindow);
             }
+            "force_close" => {
+                let _ = proxy.send_event(UserEvent::ForceClose);
+            }
             _ => {
                 if let Some(rest) = msg.strip_prefix("title:") {
                     let _ = proxy.send_event(UserEvent::SetTitle(rest.to_string()));
@@ -280,6 +284,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
 
     let target_url = url.to_string();
     let proxy = event_loop.create_proxy();
+    let close_proxy = proxy.clone();
 
     let webview = match try_build_webview(
         &window,
@@ -307,6 +312,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
 
     let mut webview_opt = Some(webview);
     let mut last_max = window.is_maximized();
+    let mut closing_in_progress = false;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -334,6 +340,31 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                 ..
             }
             | Event::UserEvent(UserEvent::CloseWindow) => {
+                if !closing_in_progress {
+                    closing_in_progress = true;
+                    window.set_visible(false);
+                    if let Some(ref wv) = webview_opt {
+                        let flush_js = "if (window.__mdvFlushBeforeNativeClose) { window.__mdvFlushBeforeNativeClose(); } else if (window.ipc && window.ipc.postMessage) { window.ipc.postMessage('force_close'); }";
+                        if wv.evaluate_script(flush_js).is_ok() {
+                            let fallback_proxy = close_proxy.clone();
+                            let _ = std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(320));
+                                let _ = fallback_proxy.send_event(UserEvent::ForceClose);
+                            });
+                            return;
+                        }
+                    }
+                }
+                let _ = webview_opt.take();
+                if let Some(ref tmp) = stdin_cleanup {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                if notify_remote_quit {
+                    notify_local_server_quit(&target_url);
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::ForceClose) => {
                 let _ = webview_opt.take();
                 if let Some(ref tmp) = stdin_cleanup {
                     let _ = std::fs::remove_file(tmp);
@@ -358,7 +389,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                 UserEvent::SetTitle(title) => {
                     window.set_title(&title);
                 }
-                UserEvent::CloseWindow => {}
+                UserEvent::CloseWindow | UserEvent::ForceClose => {}
             },
             _ => {}
         }
