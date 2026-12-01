@@ -985,7 +985,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.30.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.31.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1294,7 +1294,10 @@ fn build_html_shell(
               <div id="mdv-cu-assignee-tabs" class="mdv-cu-assignee-tabs" role="tablist" aria-label="Responsables"></div>
             </div>
             <div class="mdv-cu-search-row">
-              <input id="mdv-cu-search" type="text" placeholder="Filtrar o pegar ID / URL de tarea (Enter busca en ClickUp)..." autocomplete="off" spellcheck="false" />
+              <div class="mdv-cu-search-field">
+                <input id="mdv-cu-search" type="text" placeholder="Filtrar o pegar ID / URL de tarea (Enter busca en ClickUp)..." autocomplete="off" spellcheck="false" />
+                <button type="button" id="mdv-cu-search-clear" class="mdv-cu-search-clear" title="Borrar búsqueda" aria-label="Borrar búsqueda" hidden>✕</button>
+              </div>
               <button type="button" id="mdv-cu-lookup-btn" class="mdv-pane-btn mdv-cu-lookup-btn" title="Buscar tarea por ID o URL directamente en ClickUp">Buscar ID</button>
             </div>
           </div>
@@ -1346,7 +1349,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.30.0"></script>
+  <script src="/assets/app.js?v=2.31.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),

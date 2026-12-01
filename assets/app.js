@@ -266,6 +266,7 @@
   const cuAssigneeScrollEl = document.getElementById('mdv-cu-assignee-scroll');
   const cuAssigneeTabsEl = document.getElementById('mdv-cu-assignee-tabs');
   const cuSearchInput = document.getElementById('mdv-cu-search');
+  const cuSearchClearBtn = document.getElementById('mdv-cu-search-clear');
   const cuLookupBtn = document.getElementById('mdv-cu-lookup-btn');
   const cuTasksErrorEl = document.getElementById('mdv-cu-tasks-error');
   const cuLoadingEl = document.getElementById('mdv-cu-loading');
@@ -8102,7 +8103,26 @@
     }
   }
 
+  function syncClickUpSearchClearBtn() {
+    if (!cuSearchClearBtn) return;
+    cuSearchClearBtn.hidden = !(cuSearchInput && cuSearchInput.value.length > 0);
+  }
+
+  function clearClickUpSearch({ focusInput = true } = {}) {
+    if (!cuSearchInput) return;
+    clearTimeout(cuLookupTimer);
+    cuSearchInput.value = '';
+    cuState.lastLookupKey = '';
+    cuState.selectedIdx = -1;
+    syncClickUpSearchClearBtn();
+    renderClickUpTasksList();
+    if (focusInput) {
+      cuSearchInput.focus();
+    }
+  }
+
   function renderClickUpTasksList() {
+    syncClickUpSearchClearBtn();
     syncAllTerminalTaskStatusColors();
     if (!cuTaskListEl) return;
     syncClickUpAreaSelectOptions();
@@ -8638,6 +8658,7 @@
   cuSearchInput?.addEventListener('input', () => {
     clearTimeout(cuLookupTimer);
     cuState.selectedIdx = -1;
+    syncClickUpSearchClearBtn();
     renderClickUpTasksList();
 
     const val = (cuSearchInput.value || '').trim();
@@ -8651,6 +8672,15 @@
     } else if (!val) {
       cuState.lastLookupKey = '';
     }
+  });
+
+  cuSearchClearBtn?.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+  });
+
+  cuSearchClearBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    clearClickUpSearch({ focusInput: true });
   });
 
   cuSearchInput?.addEventListener('keydown', (e) => {
