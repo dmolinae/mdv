@@ -1288,6 +1288,10 @@ fn build_html_shell(
                 <option value="Infraestructura y seguridad">Infraestructura y seguridad</option>
                 <option value="Automatizaciones Operativas">Automatizaciones Operativas</option>
               </select>
+              <select id="mdv-cu-group-select" class="mdv-theme-select mdv-cu-group-select" aria-label="Agrupar tareas" title="Agrupar tareas por estado o creador (g)">
+                <option value="status" selected>Por estado</option>
+                <option value="creator">Por creador</option>
+              </select>
               <span id="mdv-cu-user-badge" class="mdv-cu-user-badge" title="Usuario conectado"></span>
             </div>
             <div id="mdv-cu-assignee-scroll" class="mdv-cu-assignee-scroll" data-overlayscrollbars-initialize>

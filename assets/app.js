@@ -262,6 +262,7 @@
   const cuDisconnectBtn = document.getElementById('mdv-cu-disconnect-btn');
   const cuTeamSelect = document.getElementById('mdv-cu-team-select');
   const cuAreaSelect = document.getElementById('mdv-cu-area-select');
+  const cuGroupSelect = document.getElementById('mdv-cu-group-select');
   const cuUserBadgeEl = document.getElementById('mdv-cu-user-badge');
   const cuAssigneeScrollEl = document.getElementById('mdv-cu-assignee-scroll');
   const cuAssigneeTabsEl = document.getElementById('mdv-cu-assignee-tabs');
@@ -434,6 +435,7 @@
     currentUserId: null,
     areaFilter: localStorage.getItem('mdv-cu-area') || 'all',
     assigneeFilter: localStorage.getItem('mdv-cu-assignee') || 'all', // 'all' | 'unassigned' | String(userId)
+    groupBy: localStorage.getItem('mdv-cu-group-by') === 'creator' ? 'creator' : 'status', // 'status' | 'creator'
     onlyWithTerminal: localStorage.getItem('mdv-cu-only-terms') === '1',
     page: 0,
     hasMore: false,
@@ -852,6 +854,9 @@
         const col = CU_AREA_META[val]?.color || '#64748b';
         return `<span class="mdv-combobox-area-dot" style="background:${col}"></span>`;
       }
+      if (kind === 'groupby') {
+        return `<span class="mdv-combobox-group-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h7.5M2.5 12h9.5"/></svg></span>`;
+      }
       const ch = String(text || 'W').trim().charAt(0).toUpperCase() || 'W';
       return `<span class="mdv-combobox-ws-icon">${escapeHtmlAttr(ch)}</span>`;
     };
@@ -894,7 +899,17 @@
     const positionPopover = () => {
       const rect = trigger.getBoundingClientRect();
       const minW =
-        kind === 'fontsize' ? 128 : kind === 'theme' ? 204 : kind === 'font' ? 236 : kind === 'area' ? 256 : 228;
+        kind === 'fontsize'
+          ? 128
+          : kind === 'groupby'
+            ? 180
+            : kind === 'theme'
+              ? 204
+              : kind === 'font'
+                ? 236
+                : kind === 'area'
+                  ? 256
+                  : 228;
       const popWidth = Math.max(rect.width, minW);
       popover.style.width = `${Math.round(popWidth)}px`;
 
@@ -2300,6 +2315,7 @@
   let themeCombobox = null;
   let cuTeamCombobox = null;
   let cuAreaCombobox = null;
+  let cuGroupCombobox = null;
 
   function applyTermFont(fontKey, persist = true) {
     const validKey = TERM_FONTS[fontKey] ? fontKey : 'iosevka';
@@ -5525,6 +5541,20 @@
       return String(base.filter((t) => Array.isArray(t.areas) && t.areas.includes(val)).length);
     }
   });
+  if (cuGroupSelect) cuGroupSelect.value = cuState.groupBy || 'status';
+  cuGroupCombobox = createMdvCombobox(cuGroupSelect, {
+    kind: 'groupby',
+    searchable: false,
+    getDynamicHint(val) {
+      if (val === 'status') return 'Defecto';
+      if (val === 'creator') {
+        const scoped = getScopedPipelineTasks();
+        const creators = new Set(scoped.map((t) => getClickUpTaskCreatorInfo(t).key));
+        return creators.size > 0 ? String(creators.size) : '';
+      }
+      return '';
+    }
+  });
   fontPtSelect?.addEventListener('change', (e) => applyFontPt(Number(e.target.value), true));
   termFontSelect?.addEventListener('change', (e) => applyTermFont(e.target.value, true));
   themeSelect?.addEventListener('change', (e) => applyTheme(e.target.value, true));
@@ -6081,6 +6111,7 @@
             <h4>Tab Clickup</h4>
             <div class="mdv-help-row"><span>Subir / bajar entre tareas</span><span><kbd class="mdv-kbd">j</kbd> / <kbd class="mdv-kbd">k</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar sub-tab de responsable</span><span><kbd class="mdv-kbd">h</kbd> / <kbd class="mdv-kbd">l</kbd></span></div>
+            <div class="mdv-help-row"><span>Agrupar por estado / creador</span><span><kbd class="mdv-kbd">g</kbd></span></div>
             <div class="mdv-help-row"><span>Abrir / Toggle terminal de tarea</span><span><kbd class="mdv-kbd">Clic</kbd> o <kbd class="mdv-kbd">Enter</kbd></span></div>
             <div class="mdv-help-row"><span>Abrir tarea en navegador ClickUp</span><span><kbd class="mdv-kbd">o</kbd> o <kbd class="mdv-kbd">↗</kbd></span></div>
             <div class="mdv-help-row"><span>Filtrar tareas / Recargar</span><span><kbd class="mdv-kbd">/</kbd> · <kbd class="mdv-kbd">r</kbd></span></div>
@@ -6793,6 +6824,10 @@
           case 'ArrowRight':
             e.preventDefault();
             cycleClickUpAssigneeTab(1);
+            return;
+          case 'g':
+            e.preventDefault();
+            toggleClickUpGroupBy();
             return;
           case 'Enter':
           case ' ':
@@ -7516,16 +7551,77 @@
     return 4;
   }
 
+  function compareClickUpTasksByStatus(a, b) {
+    const ra = getClickUpStatusRank(a.status);
+    const rb = getClickUpStatusRank(b.status);
+    if (ra !== rb) return ra - rb;
+    const sa = cleanStatusCore(a.status);
+    const sb = cleanStatusCore(b.status);
+    if (sa !== sb) return sa.localeCompare(sb);
+    return Number(b.dateUpdated || 0) - Number(a.dateUpdated || 0);
+  }
+
   function sortClickUpTasksByStatus(list) {
+    return [...list].sort(compareClickUpTasksByStatus);
+  }
+
+  function getClickUpTaskCreatorInfo(task) {
+    const c = task?.creator;
+    const rawName = String(c?.name || '').trim();
+    if (!c || !rawName) {
+      return {
+        key: '__unknown__',
+        id: null,
+        name: 'Sin creador',
+        initials: '?',
+        color: '',
+        isCurrentUser: false,
+        isUnknown: true
+      };
+    }
+    const idStr = c.id != null && c.id !== 0 ? String(c.id) : '';
+    const key = idStr ? `id:${idStr}` : `name:${rawName.toLowerCase()}`;
+    const isCurrentUser =
+      cuState.currentUserId != null && idStr !== '' && idStr === String(cuState.currentUserId);
+    const initials =
+      String(c.initials || '').trim() ||
+      rawName
+        .split(/\s+/)
+        .slice(0, 2)
+        .map((p) => p[0] || '')
+        .join('')
+        .toUpperCase() ||
+      '?';
+    return {
+      key,
+      id: c.id ?? null,
+      name: rawName,
+      initials,
+      color: sanitizeCssColor(c.color),
+      isCurrentUser,
+      isUnknown: false
+    };
+  }
+
+  function sortClickUpTasksByCreator(list) {
     return [...list].sort((a, b) => {
-      const ra = getClickUpStatusRank(a.status);
-      const rb = getClickUpStatusRank(b.status);
-      if (ra !== rb) return ra - rb;
-      const sa = cleanStatusCore(a.status);
-      const sb = cleanStatusCore(b.status);
-      if (sa !== sb) return sa.localeCompare(sb);
-      return Number(b.dateUpdated || 0) - Number(a.dateUpdated || 0);
+      const ca = getClickUpTaskCreatorInfo(a);
+      const cb = getClickUpTaskCreatorInfo(b);
+      if (ca.key !== cb.key) {
+        if (ca.isUnknown !== cb.isUnknown) return ca.isUnknown ? 1 : -1;
+        if (ca.isCurrentUser !== cb.isCurrentUser) return ca.isCurrentUser ? -1 : 1;
+        const nameCmp = ca.name.localeCompare(cb.name, 'es', { sensitivity: 'base' });
+        if (nameCmp !== 0) return nameCmp;
+        return ca.key.localeCompare(cb.key);
+      }
+      return compareClickUpTasksByStatus(a, b);
     });
+  }
+
+  function sortClickUpTasksForView(list) {
+    return cuState.groupBy === 'creator'
+      ? sortClickUpTasksByCreator(list)
+      : sortClickUpTasksByStatus(list);
   }
 
   function getMergedAllKnownTasks() {
@@ -7755,7 +7851,7 @@
         if (af !== 'all') return assignees.some((a) => String(a.id) === af);
         return true;
       });
-      return sortClickUpTasksByStatus(subset);
+      return sortClickUpTasksForView(subset);
     }
 
     // When searching, search across ALL known + looked-up tasks, and bypass assignee tab filter on exact ID/URL match
@@ -7782,6 +7878,7 @@
         t.status || '',
         t.listName || '',
         t.folderName || '',
+        t.creator?.name || '',
         ...assignees.map((a) => a.name || '')
       ]
         .join(' ')
@@ -7789,7 +7886,7 @@
       return hay.includes(q);
     });
 
-    return sortClickUpTasksByStatus(subset);
+    return sortClickUpTasksForView(subset);
   }
 
   function getTaskTermVisualSpec(termPane) {
@@ -8237,6 +8334,8 @@
     syncAllTerminalTaskStatusColors();
     if (!cuTaskListEl) return;
     syncClickUpAreaSelectOptions();
+    if (cuGroupSelect) cuGroupSelect.value = cuState.groupBy || 'status';
+    cuGroupCombobox?.syncFromSelect();
     renderClickUpAssigneeTabs();
     const activeTasks = getActivePipelineTasks();
     const withTermCount = activeTasks.filter(taskHasOpenTerminal).length;
@@ -8277,28 +8376,45 @@
       cuState.selectedIdx = filtered.length - 1;
     }
 
-    // Count tasks per normalized status in current filtered view for group headers
-    const statusGroupCounts = new Map();
+    // Count tasks per active grouping (status by default, or creator) for group headers
+    const groupByCreator = cuState.groupBy === 'creator';
+    const groupCounts = new Map();
     for (const t of filtered) {
-      const sk = cleanStatusCore(t.status);
-      statusGroupCounts.set(sk, (statusGroupCounts.get(sk) || 0) + 1);
+      const gk = groupByCreator ? getClickUpTaskCreatorInfo(t).key : cleanStatusCore(t.status);
+      groupCounts.set(gk, (groupCounts.get(gk) || 0) + 1);
     }
 
-    let lastStatusKey = null;
+    let lastGroupKey = null;
     const focusedTaskId = getActiveTerminalTaskId();
     const zoneIsTerm = focusZone === 'terminal';
     const htmlParts = [];
 
     filtered.forEach((t, idx) => {
-      const sKey = cleanStatusCore(t.status);
-      if (sKey !== lastStatusKey) {
-        lastStatusKey = sKey;
-        htmlParts.push(`
+      if (groupByCreator) {
+        const cInfo = getClickUpTaskCreatorInfo(t);
+        if (cInfo.key !== lastGroupKey) {
+          lastGroupKey = cInfo.key;
+          const avatarStyle = cInfo.color
+            ? ` style="--creator-color:${escapeHtmlAttr(cInfo.color)}" data-has-creator-color="1"`
+            : '';
+          htmlParts.push(`
+          <li class="mdv-cu-status-group is-creator-group" aria-hidden="true">
+            <span class="mdv-cu-creator-group-avatar"${avatarStyle}>${escapeHtmlText(cInfo.initials)}</span>
+            <span>${escapeHtmlText(cInfo.name)}</span>
+            <span class="mdv-cu-status-group-count">${groupCounts.get(cInfo.key) || 0}</span>
+          </li>`);
+        }
+      } else {
+        const sKey = cleanStatusCore(t.status);
+        if (sKey !== lastGroupKey) {
+          lastGroupKey = sKey;
+          htmlParts.push(`
           <li class="mdv-cu-status-group" aria-hidden="true">
             <span class="mdv-cu-status-dot" style="background:${escapeHtmlText(t.statusColor || '#64748b')}"></span>
             <span>${escapeHtmlText(t.status)}</span>
-            <span class="mdv-cu-status-group-count">${statusGroupCounts.get(sKey) || 0}</span>
+            <span class="mdv-cu-status-group-count">${groupCounts.get(sKey) || 0}</span>
           </li>`);
+        }
       }
 
       const badgeCode = t.customId || `#${t.id}`;
@@ -8693,12 +8809,39 @@
     loadClickUpTasks({ reset: true });
   });
 
+  function setClickUpGroupBy(mode, { announce = false } = {}) {
+    const normalized = mode === 'creator' ? 'creator' : 'status';
+    if (cuState.groupBy === normalized) {
+      if (cuGroupSelect) cuGroupSelect.value = normalized;
+      cuGroupCombobox?.syncFromSelect();
+      return;
+    }
+    cuState.groupBy = normalized;
+    localStorage.setItem('mdv-cu-group-by', normalized);
+    if (cuGroupSelect) cuGroupSelect.value = normalized;
+    cuGroupCombobox?.syncFromSelect();
+    cuState.selectedIdx = -1;
+    renderClickUpTasksList();
+    if (announce) {
+      showToast(normalized === 'creator' ? 'Agrupado por: Creador' : 'Agrupado por: Estado');
+    }
+  }
+
+  function toggleClickUpGroupBy() {
+    const next = cuState.groupBy === 'creator' ? 'status' : 'creator';
+    setClickUpGroupBy(next, { announce: true });
+  }
+
   cuAreaSelect?.addEventListener('change', () => {
     cuState.areaFilter = cuAreaSelect.value || 'all';
     localStorage.setItem('mdv-cu-area', cuState.areaFilter);
     cuState.selectedIdx = -1;
     renderClickUpAssigneeTabs();
     renderClickUpTasksList();
+  });
+
+  cuGroupSelect?.addEventListener('change', () => {
+    setClickUpGroupBy(cuGroupSelect.value, { announce: true });
   });
 
   cuAssigneeTabsEl?.addEventListener('click', (e) => {

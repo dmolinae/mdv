@@ -86,6 +86,7 @@ pub struct ClickUpTaskSummary {
     pub list_name: Option<String>,
     pub folder_name: Option<String>,
     pub areas: Vec<String>,
+    pub creator: Option<ClickUpAssigneeSummary>,
     pub assignees: Vec<ClickUpAssigneeSummary>,
     pub url: String,
     pub date_updated: Option<String>,
@@ -1146,6 +1147,47 @@ fn parse_task_item(t: &serde_json::Value) -> Option<ClickUpTaskSummary> {
         .filter(|s| !s.is_empty() && *s != "hidden")
         .map(|s| s.to_string());
 
+    let creator = t
+        .get("creator")
+        .filter(|v| v.is_object())
+        .and_then(|c| {
+            let uid = c
+                .get("id")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+                .unwrap_or(0);
+            let uname = c
+                .get("username")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    c.get("email")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })?
+                .to_string();
+            let initials = c
+                .get("initials")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| initials_from_name(&uname));
+            let color = c
+                .get("color")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            Some(ClickUpAssigneeSummary {
+                id: uid,
+                name: uname,
+                initials,
+                color,
+            })
+        });
+
     let assignees = t
         .get("assignees")
         .and_then(|v| v.as_array())
@@ -1209,6 +1251,7 @@ fn parse_task_item(t: &serde_json::Value) -> Option<ClickUpTaskSummary> {
         list_name,
         folder_name,
         areas,
+        creator,
         assignees,
         url,
         date_updated,
@@ -1366,4 +1409,50 @@ pub async fn api_clickup_tasks_handler(
         "tasks": all_tasks,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_task_creator_and_defaults_initials() {
+        let raw = serde_json::json!({
+            "id": "86a123",
+            "custom_id": "FIN-42",
+            "name": "Agrupar tareas por creador",
+            "status": {
+                "status": "3. in progress",
+                "type": "custom",
+                "color": "#3b82f6"
+            },
+            "creator": {
+                "id": 98765,
+                "username": "Daniel Molina",
+                "email": "daniel@example.com",
+                "color": "#7c3aed"
+            },
+            "assignees": []
+        });
+
+        let parsed = parse_task_item(&raw).expect("task should parse");
+        let creator = parsed.creator.expect("creator should be present");
+        assert_eq!(creator.id, 98765);
+        assert_eq!(creator.name, "Daniel Molina");
+        assert_eq!(creator.initials, "DM");
+        assert_eq!(creator.color.as_deref(), Some("#7c3aed"));
+    }
+
+    #[test]
+    fn handles_missing_or_empty_creator() {
+        let raw = serde_json::json!({
+            "id": "86a999",
+            "name": "Tarea sin creador",
+            "status": { "status": "open" },
+            "creator": null
+        });
+
+        let parsed = parse_task_item(&raw).expect("task should parse");
+        assert!(parsed.creator.is_none());
+    }
 }

@@ -151,6 +151,7 @@ mdv --update
 | :--- | :--- |
 | Moverse entre tareas | `j` / `k` |
 | Cambiar sub-pestaña de responsable | `h` / `l` |
+| Agrupar por estado / creador | `g` |
 | Abrir o alternar terminal asociada a la tarea | `Enter` o `Clic` |
 | Abrir tarea en el navegador (ClickUp) | `o` |
 | Buscar / filtrar por ID o URL · Actualizar tareas | `/` · `r` |

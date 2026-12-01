@@ -370,6 +370,19 @@ html.is-native-win .mdv-topbar {
   max-width: 224px;
 }
 
+.mdv-combobox.is-groupby .mdv-combobox-trigger {
+  min-width: 120px;
+  max-width: 156px;
+}
+
+.mdv-combobox-group-icon {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .mdv-combobox-area-dot {
   width: 8px;
   height: 8px;
@@ -3344,6 +3357,33 @@ body.hide-toc #mdv-tab-markdown > .mdv-sidebar-toc {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--text-muted);
+}
+
+.mdv-cu-creator-group-avatar {
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  font-size: 0.58rem;
+  font-weight: 750;
+  letter-spacing: 0;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border-subtle));
+}
+
+.mdv-cu-creator-group-avatar[data-has-creator-color="1"] {
+  background: color-mix(in srgb, var(--creator-color) 20%, var(--bg-elevated));
+  color: color-mix(in srgb, var(--creator-color) 85%, #ffffff);
+  border-color: color-mix(in srgb, var(--creator-color) 48%, transparent);
+}
+
+[data-theme="light"] .mdv-cu-creator-group-avatar[data-has-creator-color="1"] {
+  background: color-mix(in srgb, var(--creator-color) 16%, #ffffff);
+  color: color-mix(in srgb, var(--creator-color) 82%, #0f172a);
+  border-color: color-mix(in srgb, var(--creator-color) 42%, transparent);
 }
 
 .mdv-cu-task-item {
