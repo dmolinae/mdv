@@ -934,27 +934,61 @@ fn inspect_git_worktrees_dir(
     }
 }
 
+fn is_shallow_wsl_unc_parent(p: &Path) -> bool {
+    let norm = p.to_string_lossy().replace('\\', "/");
+    let Some(rest) = norm
+        .strip_prefix("//wsl.localhost/")
+        .or_else(|| norm.strip_prefix("//wsl$/"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    // `<distro>` (len 1) or `<distro>/home` (len 2 when second is "home") — never scan 60 subdirs over Plan 9!
+    parts.len() <= 1 || (parts.len() == 2 && parts[1].eq_ignore_ascii_case("home"))
+}
+
 pub fn discover_worktrees_for_codes(
     workspace_dir: &Path,
     raw_codes: &[String],
 ) -> HashMap<String, Vec<TaskWorktreeInfo>> {
-    let codes_upper: Vec<String> = raw_codes
+    static WORKTREE_CACHE: std::sync::OnceLock<
+         std::sync::Mutex< Option<(String, std::time::Instant, HashMap<String, Vec<TaskWorktreeInfo>>)>>,
+    > = std::sync::OnceLock::new();
+
+    let mut codes_upper: Vec<String> = raw_codes
         .iter()
         .map(|c| c.trim().trim_start_matches('#').to_ascii_uppercase())
         .filter(|c| c.len() >= 3 && c.len() <= 48)
         .collect();
+    codes_upper.sort();
+    codes_upper.dedup();
 
     if codes_upper.is_empty() {
         return HashMap::new();
     }
 
+    let cache_key = format!(
+        "{}||{}",
+        workspace_dir.to_string_lossy(),
+        codes_upper.join(",")
+    );
+    let cache_mtx = WORKTREE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache_mtx.lock() {
+        if let Some((ref k, ts, ref cached)) = *guard {
+            if k == &cache_key && ts.elapsed() < std::time::Duration::from_secs(4) {
+                return cached.clone();
+            }
+        }
+    }
+
     let mut base_roots: Vec<PathBuf> = Vec::new();
     let mut push_root = |p: PathBuf| {
-        if p.is_dir() {
-            let canon = p.canonicalize().unwrap_or(p);
-            if !base_roots.contains(&canon) {
-                base_roots.push(canon);
-            }
+        if is_shallow_wsl_unc_parent(&p) {
+            return;
+        }
+        let canon = clean_canonical_path(&p);
+        if canon.is_dir() && !base_roots.contains(&canon) {
+            base_roots.push(canon);
         }
     };
 
@@ -1062,6 +1096,10 @@ pub fn discover_worktrees_for_codes(
             list.sort_by(|a, b| a.repo.to_lowercase().cmp(&b.repo.to_lowercase()));
             result.insert(code, list);
         }
+    }
+
+    if let Ok(mut guard) = cache_mtx.lock() {
+        *guard = Some((cache_key, std::time::Instant::now(), result.clone()));
     }
 
     result

@@ -985,7 +985,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.32.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.33.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1349,7 +1349,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.32.0"></script>
+  <script src="/assets/app.js?v=2.33.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -1950,6 +1950,14 @@ async fn api_set_workspace_home_handler(
                 let ws_str = new_ws_loc.to_uri_or_path();
                 let _ = update_user_config(|c| c.last_home = ws_str.clone());
                 let ws_name = new_ws_loc.workspace_display_name();
+                state.pty_mgr.schedule_prewarm(
+                    canonical.clone(),
+                    Some(load_user_config().wsl_distro).filter(|s| !s.is_empty()),
+                    90,
+                    26,
+                    Arc::clone(&state.instabox_mgr),
+                    Duration::from_millis(40),
+                );
 
                 if let Some(target) = default_md.filter(|p| p.is_file()) {
                     let raw = fs::read_to_string(&target).unwrap_or_default();
@@ -3740,6 +3748,15 @@ fn main() {
             pty_mgr: Arc::new(pty::PtyManager::default()),
             instabox_mgr,
         });
+
+        state.pty_mgr.schedule_prewarm(
+            state.workspace_dir(),
+            Some(load_user_config().wsl_distro).filter(|s| !s.is_empty()),
+            90,
+            26,
+            Arc::clone(&state.instabox_mgr),
+            Duration::from_millis(60),
+        );
 
         // Run blocking filesystem live-reload watchers on a dedicated OS thread (never on Tokio async workers!)
         // so PTY WebSocket keystrokes and output stay 100% jitter-free.

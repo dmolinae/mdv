@@ -2044,6 +2044,50 @@ fn normalize_standby_cwd_key(raw: &str) -> String {
     s
 }
 
+fn standby_equiv_wsl_mount_key(norm_key: &str) -> Option<String> {
+    let bytes = norm_key.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let tail = norm_key[2..].trim_matches('/');
+        return if tail.is_empty() {
+            Some(format!("mnt:{}", drive))
+        } else {
+            Some(format!("mnt:{}/{}", drive, tail))
+        };
+    }
+    if let Some(after_mnt) = norm_key.strip_prefix("/mnt/") {
+        let ab = after_mnt.as_bytes();
+        if !ab.is_empty() && ab[0].is_ascii_alphabetic() && (ab.len() == 1 || ab[1] == b'/') {
+            return Some(format!("mnt:{}", after_mnt.trim_end_matches('/')));
+        }
+    }
+    let unc_rest = norm_key
+        .strip_prefix("//wsl.localhost/")
+        .or_else(|| norm_key.strip_prefix("//wsl$/"));
+    if let Some(rest) = unc_rest {
+        if let Some((_, sub)) = rest.split_once('/') {
+            if let Some(after_mnt) = sub.strip_prefix("mnt/") {
+                let ab = after_mnt.as_bytes();
+                if !ab.is_empty() && ab[0].is_ascii_alphabetic() && (ab.len() == 1 || ab[1] == b'/')
+                {
+                    return Some(format!("mnt:{}", after_mnt.trim_end_matches('/')));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn standby_cwd_keys_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(ka), Some(kb)) = (standby_equiv_wsl_mount_key(a), standby_equiv_wsl_mount_key(b)) {
+        return ka == kb;
+    }
+    false
+}
+
 fn predict_standby_distro_key(cwd: &Path, requested_wsl: Option<&str>) -> String {
     #[cfg(windows)]
     {
@@ -2412,8 +2456,11 @@ impl PtyManager {
             pool.retain(|e| !e.session.exited.load(Ordering::Relaxed));
             let already_ready = pool.iter().any(|e| {
                 e.distro_key == distro_key
-                    && (e.spawn_cwd_key == cwd_key
-                        || normalize_standby_cwd_key(&e.session.current_cwd_string()) == cwd_key)
+                    && (standby_cwd_keys_match(&e.spawn_cwd_key, &cwd_key)
+                        || standby_cwd_keys_match(
+                            &normalize_standby_cwd_key(&e.session.current_cwd_string()),
+                            &cwd_key,
+                        ))
             });
             if already_ready {
                 return;
@@ -2442,9 +2489,11 @@ impl PtyManager {
                         !pool.iter().any(|e| {
                             !e.session.exited.load(Ordering::Relaxed)
                                 && e.distro_key == distro_key
-                                && (e.spawn_cwd_key == cwd_key
-                                    || normalize_standby_cwd_key(&e.session.current_cwd_string())
-                                        == cwd_key)
+                                && (standby_cwd_keys_match(&e.spawn_cwd_key, &cwd_key)
+                                    || standby_cwd_keys_match(
+                                        &normalize_standby_cwd_key(&e.session.current_cwd_string()),
+                                        &cwd_key,
+                                    ))
                         })
                     })
                     .unwrap_or(false);
@@ -2474,7 +2523,7 @@ impl PtyManager {
                         let mut evicted: Vec<Arc<PtySession>> = Vec::new();
                         if let Ok(mut pool) = mgr.standby_pool.lock() {
                             pool.retain(|e| !e.session.exited.load(Ordering::Relaxed));
-                            while pool.len() >= 2 {
+                            while pool.len() >= 4 {
                                 let oldest = pool.remove(0);
                                 evicted.push(oldest.session);
                             }
@@ -2514,22 +2563,33 @@ impl PtyManager {
         task_env: TaskPtyEnv,
         instabox_mgr: &Arc<InstaboxManager>,
     ) -> Option<(Arc<PtySession>, bool, bool)> {
-        if let Ok(map) = self.sessions.lock() {
-            if let Some(existing) = map.get(session_id) {
-                if !existing.exited.load(Ordering::SeqCst) {
-                    return Some((Arc::clone(existing), true, true));
-                }
-            }
-        }
-
         let dedicated_box = task_env
             .instabox
             .as_deref()
             .map(str::trim)
             .filter(|b| is_valid_box_name(b))
             .map(str::to_string);
-        let eligible_for_standby =
-            dedicated_box.is_none() && task_env.id.is_none() && task_env.code.is_none();
+        let eligible_for_standby = dedicated_box.is_none();
+
+        if let Ok(map) = self.sessions.lock() {
+            if let Some(existing) = map.get(session_id) {
+                if !existing.exited.load(Ordering::SeqCst) {
+                    let cloned = Arc::clone(existing);
+                    drop(map);
+                    if eligible_for_standby {
+                        self.schedule_prewarm(
+                            cwd,
+                            task_env.wsl_distro,
+                            cols,
+                            rows,
+                            Arc::clone(instabox_mgr),
+                            Duration::from_millis(80),
+                        );
+                    }
+                    return Some((cloned, true, true));
+                }
+            }
+        }
 
         if eligible_for_standby {
             let req_cwd_key = normalize_standby_cwd_key(&cwd.to_string_lossy());
@@ -2542,9 +2602,11 @@ impl PtyManager {
                 });
                 if let Some(pos) = pool.iter().position(|e| {
                     e.distro_key == req_distro_key
-                        && (e.spawn_cwd_key == req_cwd_key
-                            || normalize_standby_cwd_key(&e.session.current_cwd_string())
-                                == req_cwd_key)
+                        && (standby_cwd_keys_match(&e.spawn_cwd_key, &req_cwd_key)
+                            || standby_cwd_keys_match(
+                                &normalize_standby_cwd_key(&e.session.current_cwd_string()),
+                                &req_cwd_key,
+                            ))
                 }) {
                     claimed = Some(pool.remove(pos).session);
                 }
@@ -4343,7 +4405,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
         // 2. Second terminal (split) claims the pre-warmed standby shell in < 5ms!
         let split_start = Instant::now();
         let (sess_2, reattached_2, send_hist_2) = pty_mgr
-            .get_or_create("term-test-2", cwd, 90, 26, TaskPtyEnv::default(), &ibx_mgr)
+            .get_or_create("term-test-2", cwd.clone(), 90, 26, TaskPtyEnv::default(), &ibx_mgr)
             .expect("split terminal should claim standby");
         let split_elapsed = split_start.elapsed();
 
@@ -4355,6 +4417,53 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
             "expected instant standby claim (<25ms), got {:?}",
             split_elapsed
         );
+
+        // Wait for background replenishment so a ClickUp task terminal can also claim instantly!
+        let deadline_task = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline_task {
+            if pty_mgr
+                .standby_pool
+                .lock()
+                .map(|p| !p.is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let task_start = Instant::now();
+        let (sess_task, reattached_task, send_hist_task) = pty_mgr
+            .get_or_create(
+                "term-task-1",
+                cwd,
+                90,
+                26,
+                TaskPtyEnv {
+                    id: Some("868test".into()),
+                    code: Some("DEV-101".into()),
+                    name: Some("Optimize task terminal".into()),
+                    url: Some("https://app.clickup.com/t/868test".into()),
+                    ..Default::default()
+                },
+                &ibx_mgr,
+            )
+            .expect("ClickUp task terminal should claim standby");
+        let task_elapsed = task_start.elapsed();
+
+        assert!(!reattached_task);
+        assert!(send_hist_task, "ClickUp task terminal must claim pre-warmed standby session");
+        assert_eq!(sess_task.session_id(), "term-task-1");
+        assert!(
+            task_elapsed < Duration::from_millis(25),
+            "expected instant ClickUp task terminal claim (<25ms), got {:?}",
+            task_elapsed
+        );
+
+        assert!(standby_cwd_keys_match(
+            &normalize_standby_cwd_key(r"C:\Users\Daniel\code"),
+            &normalize_standby_cwd_key(r"\\wsl.localhost\Ubuntu-22.04\mnt\c\Users\Daniel\code")
+        ));
 
         pty_mgr.kill_all();
     }

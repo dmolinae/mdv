@@ -4629,7 +4629,7 @@
     refreshSetHomeButtons();
     updateZoneCounts();
     requestAnimationFrame(() => fitAllTerminals());
-    renderClickUpTasksList();
+    syncTaskCardAfterTermChange(pane.taskMeta?.id);
     scheduleSaveWorkspaceState();
     showToast(pane.taskMeta ? `Oculta en 2° plano: ${pane.taskMeta.code}` : 'Terminal oculta en 2° plano');
   }
@@ -4654,7 +4654,7 @@
         pane.setOutputPaused?.(false);
       }
     });
-    renderClickUpTasksList();
+    syncTaskCardAfterTermChange(pane.taskMeta?.id);
     scheduleSaveWorkspaceState();
     showToast(pane.taskMeta ? `Terminal activa: ${pane.taskMeta.code}` : 'Terminal activa');
   }
@@ -4774,6 +4774,39 @@
     return String(task?.id || '').trim();
   }
 
+  let wtDeferredTimer = 0;
+  function scheduleRefreshTaskWorktrees(delayMs = 240) {
+    clearTimeout(wtDeferredTimer);
+    wtDeferredTimer = setTimeout(() => {
+      wtDeferredTimer = 0;
+      refreshTaskTerminalWorktrees();
+    }, delayMs);
+  }
+
+  function resolveTaskTerminalSpawnSpec() {
+    const active = activeTermPane();
+    const wslDistro =
+      (!active?.instabox && active?.wslDistro) || resolveCurrentWslDistro() || '';
+    let cwd = resolvePreferredCwd();
+    if (wslDistro) {
+      const uncM = String(cwd || '')
+        .replace(/\//g, '\\')
+        .match(/^\\\\wsl(?:\.localhost|\$)\\([^\\]+)(?:\\|$)/i);
+      if (uncM && uncM[1].toLowerCase() !== wslDistro.toLowerCase()) {
+        const activeLocal =
+          active && !active.instabox && !parseInstaboxUri(active.liveCwd) ? active.liveCwd : '';
+        const activeUnc = String(activeLocal || '')
+          .replace(/\//g, '\\')
+          .match(/^\\\\wsl(?:\.localhost|\$)\\([^\\]+)(?:\\|$)/i);
+        cwd =
+          activeLocal && (!activeUnc || activeUnc[1].toLowerCase() === wslDistro.toLowerCase())
+            ? activeLocal
+            : initCfg.localLaunchDir || '';
+      }
+    }
+    return { cwd, wslDistro };
+  }
+
   function launchClaudeCloseTask(task) {
     if (!task?.id) return;
     const closeCode = resolveTaskCloseCode(task);
@@ -4787,7 +4820,10 @@
     if (!existingPane) {
       if (existingPaneId) taskTerminals.delete(task.id);
       const code = task.customId || `#${task.id}`;
+      const spec = resolveTaskTerminalSpawnSpec();
       const newPane = createTerminalPane({
+        cwd: spec.cwd,
+        wslDistro: spec.wslDistro,
         taskMeta: {
           id: task.id,
           code,
@@ -4804,10 +4840,9 @@
       newPane.boot();
       newPane.runShellCommand(claudeCmd);
       setFocusZone('terminal', newPane.id, false);
-      requestAnimationFrame(() => fitAllTerminals());
-      renderClickUpTasksList();
+      syncTaskCardAfterTermChange(task.id);
       scheduleSaveWorkspaceState();
-      refreshTaskTerminalWorktrees();
+      scheduleRefreshTaskWorktrees(250);
       showToast(`Claude: /close-task ${closeCode}`);
       return;
     }
@@ -4829,7 +4864,10 @@
     if (!existingPane) {
       if (existingPaneId) taskTerminals.delete(task.id);
       const code = task.customId || `#${task.id}`;
+      const spec = resolveTaskTerminalSpawnSpec();
       const newPane = createTerminalPane({
+        cwd: spec.cwd,
+        wslDistro: spec.wslDistro,
         taskMeta: {
           id: task.id,
           code,
@@ -4845,10 +4883,9 @@
       updateZoneCounts();
       newPane.boot();
       setFocusZone('terminal', newPane.id, false);
-      requestAnimationFrame(() => fitAllTerminals());
-      renderClickUpTasksList();
+      syncTaskCardAfterTermChange(task.id);
       scheduleSaveWorkspaceState();
-      refreshTaskTerminalWorktrees();
+      scheduleRefreshTaskWorktrees(250);
       showToast(`Terminal creada: ${code}`);
       return;
     }
@@ -5014,7 +5051,7 @@
     refreshSetHomeButtons();
     updateZoneCounts();
     requestAnimationFrame(() => fitAllTerminals());
-    renderClickUpTasksList();
+    syncTaskCardAfterTermChange(pane.taskMeta?.id);
     scheduleSaveWorkspaceState();
     showToast('Terminal cerrada');
   }
@@ -7805,9 +7842,9 @@
   }
 
   function syncSingleTaskCardTermBadge(taskId) {
-    if (!cuTaskListEl || !taskId) return;
+    if (!cuTaskListEl || !taskId) return false;
     const cardEl = cuTaskListEl.querySelector(`.mdv-cu-task-item[data-cu-task-id="${CSS.escape(taskId)}"]`);
-    if (!cardEl) return;
+    if (!cardEl) return false;
     const paneId = taskTerminals.get(taskId);
     const termPane = paneId ? termPanes.get(paneId) : null;
     const spec = getTaskTermVisualSpec(termPane);
@@ -7828,6 +7865,50 @@
         ? `<span class="mdv-cu-term-dot"></span><span>${escapeHtmlText(spec.label)}</span>`
         : escapeHtmlText(spec.label);
     }
+
+    const wrapEl = cardEl.querySelector('.mdv-cu-term-wrap');
+    if (wrapEl) {
+      let killBtn = wrapEl.querySelector('[data-cu-kill-term]');
+      if (termPane) {
+        if (!killBtn) {
+          killBtn = document.createElement('button');
+          killBtn.type = 'button';
+          killBtn.className = 'mdv-cu-term-kill';
+          killBtn.setAttribute('data-cu-kill-term', taskId);
+          killBtn.title = 'Cerrar y terminar proceso del terminal';
+          killBtn.textContent = '✕';
+          if (badgeEl && badgeEl.nextSibling) {
+            wrapEl.insertBefore(killBtn, badgeEl.nextSibling);
+          } else {
+            wrapEl.appendChild(killBtn);
+          }
+        }
+      } else if (killBtn) {
+        killBtn.remove();
+      }
+    }
+    return true;
+  }
+
+  function syncClickUpOpenTermsChip() {
+    if (!cuTermsChipEl) return;
+    const withTermCount = getActivePipelineTasks().filter(taskHasOpenTerminal).length;
+    cuTermsChipEl.textContent = String(withTermCount);
+    cuTermsChipEl.hidden = !cuState.connected || withTermCount === 0;
+  }
+
+  function syncTaskCardAfterTermChange(taskId) {
+    if (!taskId) return;
+    if (cuState.onlyWithTerminal) {
+      renderClickUpTasksList();
+      return;
+    }
+    const updatedInPlace = syncSingleTaskCardTermBadge(taskId);
+    if (!updatedInPlace) {
+      renderClickUpTasksList();
+      return;
+    }
+    syncClickUpOpenTermsChip();
   }
 
   let bgJumpTargetPaneId = null;
