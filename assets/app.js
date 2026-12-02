@@ -9007,13 +9007,34 @@
     }
   }
 
+  const NOISE_TASK_CODE_PREFIXES = new Set([
+    'UTF', 'SHA', 'AES', 'RSA', 'ISO', 'RFC', 'HTTP', 'HTTPS', 'IPV', 'TLS', 'SSL',
+    'SSH', 'WSL', 'WIN', 'MACOS', 'UBUNTU', 'DEBIAN', 'LINUX', 'NODE', 'RUST',
+    'GPT', 'CLAUDE', 'SONNET', 'OPUS', 'HAIKU', 'ARM', 'X86', 'AMD', 'BASE',
+    'CSS', 'HTML', 'JSON', 'PORT', 'LINE', 'STEP', 'FASE', 'PHASE'
+  ]);
+
+  function resolveStrictTaskCodeForSessions(task) {
+    if (task?.customId) {
+      const cleanCustom = String(task.customId).trim().replace(/^#/, '');
+      if (cleanCustom.length >= 3) return cleanCustom;
+    }
+    // Only fall back to task title when it contains an explicit ALL-CAPS ticket key (`DEV-404`),
+    // avoiding false matches on lowercase/technical words like `utf-8`, `node-20` or `Fase-2`!
+    const m = String(task?.name || '').match(/\b([A-Z]{2,10})-(\d{1,8})\b/);
+    if (m && !NOISE_TASK_CODE_PREFIXES.has(m[1])) {
+      return `${m[1]}-${m[2]}`;
+    }
+    return undefined;
+  }
+
   async function fetchTaskClaudeSessions(tasksList) {
     if (!Array.isArray(tasksList) || !tasksList.length) return;
     const payloadTasks = tasksList
       .filter((t) => t?.id)
       .map((t) => ({
         id: t.id,
-        code: resolveTaskCloseCode(t)
+        code: resolveStrictTaskCodeForSessions(t)
       }));
     if (!payloadTasks.length) return;
 

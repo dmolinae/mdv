@@ -43,6 +43,80 @@ pub struct ClaudeTaskSessionSummary {
     pub message_count: u32,
 }
 
+#[derive(Clone, Debug, Default)]
+struct SessionMatchSignals {
+    /// Explicit ClickUp task URLs (`clickup.com/t/...`) or single-task ClickUp MCP tool inputs
+    explicit_tokens: HashSet<String>,
+    /// Explicit custom session titles (`custom-title` / `ai-title`)
+    title_tokens: HashSet<String>,
+    /// Task codes / IDs present in the session's dedicated working directory (`cwd`)
+    cwd_tokens: HashSet<String>,
+    /// Task codes / IDs present in the session's active/final non-generic git branch
+    branch_tokens: HashSet<String>,
+    /// Task codes (`PREFIX-DIGITS`) written directly by the human user (non-bulk prompts)
+    user_code_tokens: HashSet<String>,
+    /// Standalone ClickUp task IDs written directly by the human user (non-bulk prompts)
+    user_id_tokens: HashSet<String>,
+}
+
+impl SessionMatchSignals {
+    fn merge_from(&mut self, other: &SessionMatchSignals) {
+        self.explicit_tokens
+            .extend(other.explicit_tokens.iter().cloned());
+        self.title_tokens.extend(other.title_tokens.iter().cloned());
+        self.cwd_tokens.extend(other.cwd_tokens.iter().cloned());
+        self.branch_tokens
+            .extend(other.branch_tokens.iter().cloned());
+        self.user_code_tokens
+            .extend(other.user_code_tokens.iter().cloned());
+        self.user_id_tokens
+            .extend(other.user_id_tokens.iter().cloned());
+    }
+
+    fn matches_task(&self, id_up: &str, code_up: Option<&str>) -> bool {
+        // 1. Explicit ClickUp task URL (`app.clickup.com/t/...`) or single-task ClickUp MCP call
+        if let Some(c) = code_up {
+            if self.explicit_tokens.contains(c)
+                || self.title_tokens.contains(c)
+                || self.cwd_tokens.contains(c)
+                || self.user_code_tokens.contains(c)
+            {
+                return true;
+            }
+        }
+
+        if id_up.len() >= 6
+            && (self.explicit_tokens.contains(id_up)
+                || self.title_tokens.contains(id_up)
+                || self.cwd_tokens.contains(id_up))
+        {
+            return true;
+        }
+
+        if id_up.len() >= 7 && self.user_id_tokens.contains(id_up) {
+            return true;
+        }
+
+        // 2. Active Git branch (`feat/DEV-404`), ONLY if the user didn't explicitly converse
+        //    about a *different* task code while merely standing on an old branch in the repo!
+        let branch_hit = code_up
+            .map(|c| self.branch_tokens.contains(c))
+            .unwrap_or(false)
+            || (id_up.len() >= 7 && self.branch_tokens.contains(id_up));
+        if branch_hit {
+            let conflicting_user_code = !self.user_code_tokens.is_empty()
+                && code_up
+                    .map(|c| !self.user_code_tokens.contains(c))
+                    .unwrap_or(true);
+            if !conflicting_user_code {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
 #[derive(Clone, Debug)]
 struct IndexedClaudeSession {
     session_id: String,
@@ -53,7 +127,7 @@ struct IndexedClaudeSession {
     git_branch: Option<String>,
     updated_at: u64,
     message_count: u32,
-    tokens_upper: HashSet<String>,
+    signals: SessionMatchSignals,
 }
 
 #[derive(Clone, Debug)]
@@ -77,7 +151,7 @@ struct HistorySessionHint {
     last_display: String,
     updated_at: u64,
     count: u32,
-    tokens_upper: HashSet<String>,
+    signals: SessionMatchSignals,
 }
 
 #[derive(Default)]
@@ -92,9 +166,138 @@ fn system_time_to_ms(st: Option<SystemTime>) -> u64 {
         .unwrap_or(0)
 }
 
-/// Extracts uppercase task-code tokens (`DEV-4789`) and alphanumeric ClickUp IDs (`86E42FRJP`)
-/// in a single O(N) pass over ASCII bytes with zero regex allocations.
-fn collect_task_tokens(text: &str, out: &mut HashSet<String>) {
+/// Returns true when `start..end` lies inside a hex+hyphen UUID (`8-4-4-4-12` such as
+/// `af25739e-8572-472d-8423-a1bdff2b1130`) so UUID segments like `abcd-4721` never collide with task codes.
+fn is_inside_uuid_span(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut left = start;
+    while left > 0 && (bytes[left - 1].is_ascii_hexdigit() || bytes[left - 1] == b'-') {
+        left -= 1;
+    }
+    let mut right = end;
+    while right < bytes.len() && (bytes[right].is_ascii_hexdigit() || bytes[right] == b'-') {
+        right += 1;
+    }
+    let span = &bytes[left..right];
+    if span.len() >= 32 {
+        let hyphens = span.iter().filter(|&&b| b == b'-').count();
+        if hyphens >= 3 && span.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_generic_git_branch(branch: &str) -> bool {
+    matches!(
+        branch.trim().to_ascii_lowercase().as_str(),
+        "" | "head"
+            | "main"
+            | "master"
+            | "develop"
+            | "development"
+            | "dev"
+            | "staging"
+            | "stage"
+            | "prod"
+            | "production"
+            | "trunk"
+            | "release"
+    )
+}
+
+fn is_noise_code_prefix(prefix_upper: &str) -> bool {
+    matches!(
+        prefix_upper,
+        "UTF"
+            | "SHA"
+            | "AES"
+            | "RSA"
+            | "ISO"
+            | "RFC"
+            | "HTTP"
+            | "HTTPS"
+            | "IPV"
+            | "TLS"
+            | "SSL"
+            | "SSH"
+            | "WSL"
+            | "WIN"
+            | "MACOS"
+            | "UBUNTU"
+            | "DEBIAN"
+            | "LINUX"
+            | "NODE"
+            | "RUST"
+            | "CARGO"
+            | "GPT"
+            | "CLAUDE"
+            | "SONNET"
+            | "OPUS"
+            | "HAIKU"
+            | "LLAMA"
+            | "ARM"
+            | "X86"
+            | "AMD"
+            | "BASE"
+            | "CSS"
+            | "HTML"
+            | "JSON"
+            | "YAML"
+            | "TOML"
+            | "PORT"
+            | "LINE"
+            | "STEP"
+            | "FASE"
+            | "PHASE"
+    )
+}
+
+/// Extracts explicit ClickUp task identifiers from `clickup.com/t/...` URLs:
+/// - `https://app.clickup.com/t/86e99abcd` -> `86E99ABCD`
+/// - `https://app.clickup.com/t/9012345/DEV-404` -> `DEV-404` (skips numeric workspace `team_id`)
+fn collect_clickup_url_tokens(text: &str, out: &mut HashSet<String>) {
+    let low = text.to_ascii_lowercase();
+    let needle = "clickup.com/t/";
+    let mut search_from = 0;
+    while let Some(rel_idx) = low[search_from..].find(needle) {
+        let after_start = search_from + rel_idx + needle.len();
+        search_from = after_start;
+        let tail = &text[after_start..];
+        let end_url = tail
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | ')' | ']' | '>' | '?' | '#' | ',' | ';')
+            })
+            .unwrap_or(tail.len());
+        let path_part = tail[..end_url].trim_matches('/');
+        if path_part.is_empty() {
+            continue;
+        }
+        let segs: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+        let target_seg = if segs.len() >= 2 && segs[0].bytes().all(|b| b.is_ascii_digit()) {
+            segs[1]
+        } else {
+            segs[0]
+        };
+        let clean = target_seg.trim().trim_start_matches('#');
+        if clean.len() >= 4
+            && clean.len() <= 24
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            out.insert(clean.to_ascii_uppercase());
+        }
+    }
+}
+
+/// Extracts uppercase task-code tokens (`DEV-4789`) and plausible ClickUp task IDs (`86E42FRJP`)
+/// into separate sets, ignoring UUIDs, 40-char git SHAs, and pure-hex short hashes unless prefixed `86`.
+fn collect_structured_tokens(
+    text: &str,
+    codes_out: &mut HashSet<String>,
+    ids_out: &mut HashSet<String>,
+) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -105,7 +308,6 @@ fn collect_task_tokens(text: &str, out: &mut HashSet<String>) {
             continue;
         }
 
-        // Check `PREFIX-DIGITS` (`[A-Za-z]{2,12}-\d+`)
         if bytes[i].is_ascii_alphabetic() {
             let start = i;
             while i < len && bytes[i].is_ascii_alphabetic() {
@@ -124,12 +326,16 @@ fn collect_task_tokens(text: &str, out: &mut HashSet<String>) {
                 }
                 let dig_len = i - dig_start;
                 let after_ok = i == len || !bytes[i].is_ascii_alphanumeric();
-                if (1..=10).contains(&dig_len) && after_ok {
-                    out.insert(text[start..i].to_ascii_uppercase());
+                if (1..=10).contains(&dig_len) && after_ok && !is_inside_uuid_span(bytes, start, i)
+                {
+                    let prefix_up = text[start..dig_start - 1].to_ascii_uppercase();
+                    if !is_noise_code_prefix(&prefix_up) {
+                        codes_out.insert(format!("{}-{}", prefix_up, &text[dig_start..i]));
+                    }
                 }
                 continue;
             }
-            // Otherwise continue consuming rest of alphanumeric word (`86e42frjp`, etc.)
+
             let mut has_digit = false;
             while i < len && bytes[i].is_ascii_alphanumeric() {
                 if bytes[i].is_ascii_digit() {
@@ -138,11 +344,14 @@ fn collect_task_tokens(text: &str, out: &mut HashSet<String>) {
                 i += 1;
             }
             let word_len = i - start;
-            if has_digit && (6..=16).contains(&word_len) {
-                out.insert(text[start..i].to_ascii_uppercase());
+            if has_digit && (7..=14).contains(&word_len) && !is_inside_uuid_span(bytes, start, i) {
+                let candidate = text[start..i].to_ascii_uppercase();
+                let is_pure_hex = candidate.bytes().all(|b| b.is_ascii_hexdigit());
+                if !is_pure_hex {
+                    ids_out.insert(candidate);
+                }
             }
         } else {
-            // Starts with digit (e.g. ClickUp ID `86e42frjp` or numeric custom ID)
             let start = i;
             let mut has_alpha = false;
             while i < len && bytes[i].is_ascii_alphanumeric() {
@@ -152,27 +361,63 @@ fn collect_task_tokens(text: &str, out: &mut HashSet<String>) {
                 i += 1;
             }
             let word_len = i - start;
-            if has_alpha && (6..=16).contains(&word_len) {
-                out.insert(text[start..i].to_ascii_uppercase());
+            if has_alpha && (7..=14).contains(&word_len) && !is_inside_uuid_span(bytes, start, i) {
+                let candidate = text[start..i].to_ascii_uppercase();
+                let is_pure_hex = candidate.bytes().all(|b| b.is_ascii_hexdigit());
+                // Allow ClickUp's standard `86...` base-36 IDs even when all chars happen to fall in 0-9A-F,
+                // while rejecting arbitrary git commit short SHAs (`5109c3c4`, `a42baec1`).
+                if !is_pure_hex || (candidate.starts_with("86") && (8..=11).contains(&word_len)) {
+                    ids_out.insert(candidate);
+                }
             }
         }
     }
 }
 
-fn clean_prompt_snippet(raw: &str) -> Option<String> {
+fn strip_tagged_sections(input: &str, tag_name: &str) -> String {
+    let open_pat = format!("<{}", tag_name);
+    if !input.contains(&open_pat) {
+        return input.to_string();
+    }
+    let close_pat = format!("</{}>", tag_name);
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(&open_pat) {
+        let after_open = &rest[start + open_pat.len()..];
+        let is_boundary = after_open
+            .as_bytes()
+            .first()
+            .map(|b| *b == b'>' || *b == b'/' || b.is_ascii_whitespace())
+            .unwrap_or(false);
+        if !is_boundary {
+            out.push_str(&rest[..start + open_pat.len()]);
+            rest = after_open;
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        if let Some(end_rel) = after_open.find(&close_pat) {
+            rest = &after_open[end_rel + close_pat.len()..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Cleans a human user message for task-token indexing (without truncating to 96 chars),
+/// stripping IDE / gitStatus `<system-reminder>` and `<local-command-*>` noise blocks.
+fn sanitize_human_text_for_indexing(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if trimmed.starts_with("<local-command-")
-        || trimmed.starts_with("<command-name>/clear")
-        || trimmed.starts_with("<command-name>/exit")
-        || trimmed.starts_with("<command-name>/quit")
         || trimmed.starts_with("[Request interrupted")
+        || trimmed.starts_with("<task-notification>")
     {
         return None;
     }
-    // Unwrap slash-command display tags like `<command-message>close-task</command-message> ... <command-args>DEV-123</command-args>`
     if trimmed.contains("<command-name>") {
         let mut cmd_name = "";
         let mut cmd_args = "";
@@ -186,26 +431,76 @@ fn clean_prompt_snippet(raw: &str) -> Option<String> {
                 cmd_args = a.trim();
             }
         }
-        if !cmd_name.is_empty() {
-            let combined = if cmd_args.is_empty() {
-                cmd_name.to_string()
-            } else {
-                format!("{} {}", cmd_name, cmd_args)
-            };
-            if combined == "/clear" || combined == "/quit" || combined == "/exit" {
-                return None;
-            }
-            return Some(truncate_chars(&combined, 96));
+        if matches!(
+            cmd_name,
+            "/clear" | "/exit" | "/quit" | "/compact" | "/login" | "/logout" | "/cost" | "/status"
+        ) {
+            return None;
         }
+        let combined = if cmd_args.is_empty() {
+            cmd_name.to_string()
+        } else {
+            format!("{} {}", cmd_name, cmd_args)
+        };
+        let cleaned = combined.trim();
+        return (!cleaned.is_empty()).then(|| cleaned.to_string());
     }
 
-    let single_line: String = trimmed
+    let mut cleaned = trimmed.to_string();
+    for noisy_tag in [
+        "system-reminder",
+        "local-command-stdout",
+        "local-command-stderr",
+        "local-command-caveat",
+        "ide_opened_file",
+        "ide_selection",
+        "ide_diagnostics",
+        "user-prompt-submit-hook",
+        "fast_mode_info",
+    ] {
+        cleaned = strip_tagged_sections(&cleaned, noisy_tag);
+    }
+    let final_trim = cleaned.trim();
+    if final_trim.is_empty()
+        || matches!(final_trim, "/quit" | "/exit" | "/clear" | "/compact")
+    {
+        None
+    } else {
+        Some(final_trim.to_string())
+    }
+}
+
+fn ingest_human_prompt_signals(human_text: &str, signals: &mut SessionMatchSignals) {
+    collect_clickup_url_tokens(human_text, &mut signals.explicit_tokens);
+    let mut prompt_codes = HashSet::new();
+    let mut prompt_ids = HashSet::new();
+    collect_structured_tokens(human_text, &mut prompt_codes, &mut prompt_ids);
+    // Ignore pasted sprint tables / changelogs containing > 5 distinct task codes in one message
+    if prompt_codes.len() <= 5 {
+        signals.user_code_tokens.extend(prompt_codes);
+    }
+    if prompt_ids.len() <= 5 {
+        signals.user_id_tokens.extend(prompt_ids);
+    }
+}
+
+fn ingest_path_or_branch_tokens(raw: &str, out: &mut HashSet<String>) {
+    let mut codes = HashSet::new();
+    let mut ids = HashSet::new();
+    collect_structured_tokens(raw, &mut codes, &mut ids);
+    out.extend(codes);
+    out.extend(ids);
+}
+
+fn clean_prompt_snippet(raw: &str) -> Option<String> {
+    let sanitized = sanitize_human_text_for_indexing(raw)?;
+    let single_line: String = sanitized
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    if single_line.is_empty() || single_line == "/quit" || single_line == "/exit" || single_line == "/clear" {
+    if single_line.is_empty() {
         return None;
     }
     Some(truncate_chars(&single_line, 96))
@@ -221,27 +516,115 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn extract_user_message_text(val: &serde_json::Value) -> Option<String> {
-    let content = val.get("message")?.get("content")?;
+/// Extracts `(display_snippet, full_sanitized_human_text)` from a `type == "user"` JSONL entry,
+/// strictly ignoring `tool_result` blocks so command/MCP outputs never pollute task matching!
+fn extract_user_message_parts(val: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let Some(content) = val.get("message").and_then(|m| m.get("content")) else {
+        return (None, None);
+    };
     if let Some(s) = content.as_str() {
-        return clean_prompt_snippet(s);
+        let full = sanitize_human_text_for_indexing(s);
+        let snippet = full.as_deref().and_then(clean_prompt_snippet);
+        return (snippet, full);
     }
     if let Some(arr) = content.as_array() {
-        let mut parts = Vec::new();
+        let mut snippet_parts = Vec::new();
+        let mut full_parts = Vec::new();
         for item in arr {
             if item.get("type").and_then(|t| t.as_str()) == Some("text") {
                 if let Some(txt) = item.get("text").and_then(|t| t.as_str()) {
-                    if let Some(cleaned) = clean_prompt_snippet(txt) {
-                        parts.push(cleaned);
+                    if let Some(full) = sanitize_human_text_for_indexing(txt) {
+                        if let Some(sn) = clean_prompt_snippet(&full) {
+                            snippet_parts.push(sn);
+                        }
+                        full_parts.push(full);
                     }
                 }
             }
         }
-        if !parts.is_empty() {
-            return Some(truncate_chars(&parts.join(" "), 96));
+        let snippet = (!snippet_parts.is_empty())
+            .then(|| truncate_chars(&snippet_parts.join(" "), 96));
+        let full = (!full_parts.is_empty()).then(|| full_parts.join("\n"));
+        return (snippet, full);
+    }
+    (None, None)
+}
+
+/// Inspects ONLY targeted single-task tool invocations inside `assistant` messages:
+/// 1) Single-task ClickUp MCP tools (`get_task`, `update_task`, etc. — NEVER `get_tasks`/`search`/`list`)
+/// 2) Targeted branch/worktree/PR creation commands (`git checkout -b`, `git switch -c`, `git worktree add`, `gh pr create`)
+fn ingest_assistant_targeted_tool_uses(val: &serde_json::Value, signals: &mut SessionMatchSignals) {
+    let Some(arr) = val
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+    else {
+        return;
+    };
+
+    for item in arr {
+        if item.get("type").and_then(|t| t.as_str()) != Some("tool_use") {
+            continue;
+        }
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(input) = item.get("input") else {
+            continue;
+        };
+        let name_low = name.to_ascii_lowercase();
+
+        // Single-task ClickUp MCP tool (exclude list/search/workspace bulk endpoints!)
+        if name_low.contains("clickup")
+            && name_low.contains("task")
+            && !name_low.contains("tasks")
+            && !name_low.contains("list")
+            && !name_low.contains("search")
+        {
+            for key in [
+                "task_id",
+                "taskId",
+                "id",
+                "custom_task_id",
+                "customTaskId",
+                "task_url",
+                "url",
+            ] {
+                if let Some(s) = input.get(key).and_then(|v| v.as_str()).map(str::trim) {
+                    if !s.is_empty() {
+                        collect_clickup_url_tokens(s, &mut signals.explicit_tokens);
+                        let clean = s.trim_start_matches('#');
+                        if (4..=24).contains(&clean.len())
+                            && clean
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        {
+                            signals.explicit_tokens.insert(clean.to_ascii_uppercase());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Targeted branch / worktree / PR creation command
+        if name_low == "bash" {
+            if let Some(cmd) = input.get("command").and_then(|v| v.as_str()) {
+                if cmd.contains("git checkout -b ")
+                    || cmd.contains("git switch -c ")
+                    || cmd.contains("git worktree add ")
+                    || cmd.contains("gh pr create")
+                {
+                    let mut codes = HashSet::new();
+                    let mut _ids = HashSet::new();
+                    collect_structured_tokens(cmd, &mut codes, &mut _ids);
+                    if codes.len() <= 2 {
+                        signals.branch_tokens.extend(codes);
+                    }
+                }
+            }
         }
     }
-    None
 }
 
 fn parse_session_jsonl_file(
@@ -258,7 +641,8 @@ fn parse_session_jsonl_file(
     let reader = BufReader::with_capacity(32 * 1024, file);
 
     let mut session_id = stem;
-    let mut raw_cwd = String::new();
+    let mut first_cwd = String::new();
+    let mut last_cwd = String::new();
     let mut git_branch: Option<String> = None;
     let mut custom_title: Option<String> = None;
     let mut summary_title: Option<String> = None;
@@ -267,9 +651,7 @@ fn parse_session_jsonl_file(
     let mut message_count: u32 = 0;
     let mut saw_non_sidechain = false;
     let mut saw_any_sidechain = false;
-    let mut tokens_upper = HashSet::new();
-
-    collect_task_tokens(&path.to_string_lossy(), &mut tokens_upper);
+    let mut signals = SessionMatchSignals::default();
 
     for line_res in reader.lines() {
         let Ok(line) = line_res else {
@@ -279,12 +661,12 @@ fn parse_session_jsonl_file(
         if trimmed.is_empty() {
             continue;
         }
-        collect_task_tokens(trimmed, &mut tokens_upper);
 
-        // Only parse JSON metadata on lines that can affect title / cwd / branch / user count
+        // Fast skip for non-message / snapshot / progress JSONL lines
         if !(trimmed.contains("\"type\"")
             || trimmed.contains("\"cwd\"")
             || trimmed.contains("\"customTitle\"")
+            || trimmed.contains("\"aiTitle\"")
             || trimmed.contains("\"summary\""))
         {
             continue;
@@ -293,6 +675,16 @@ fn parse_session_jsonl_file(
         let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
+
+        let is_sidechain = val
+            .get("isSidechain")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_sidechain {
+            saw_any_sidechain = true;
+            continue;
+        }
+        saw_non_sidechain = true;
 
         if let Some(sid) = val
             .get("sessionId")
@@ -303,16 +695,16 @@ fn parse_session_jsonl_file(
             session_id = sid.to_string();
         }
 
-        if raw_cwd.is_empty() {
-            if let Some(c) = val
-                .get("cwd")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                raw_cwd = c.to_string();
-                collect_task_tokens(&raw_cwd, &mut tokens_upper);
+        if let Some(c) = val
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if first_cwd.is_empty() {
+                first_cwd = c.to_string();
             }
+            last_cwd = c.to_string();
         }
 
         if let Some(br) = val
@@ -321,19 +713,14 @@ fn parse_session_jsonl_file(
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "HEAD")
         {
-            collect_task_tokens(br, &mut tokens_upper);
             git_branch = Some(br.to_string());
         }
 
-        let is_sidechain = val
-            .get("isSidechain")
+        // Ignore synthetic skill-template / local-command caveat expansions (`"isMeta": true`)
+        let is_meta = val
+            .get("isMeta")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if is_sidechain {
-            saw_any_sidechain = true;
-        } else {
-            saw_non_sidechain = true;
-        }
 
         match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
             "custom-title" => {
@@ -343,7 +730,27 @@ fn parse_session_jsonl_file(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    collect_clickup_url_tokens(ct, &mut signals.explicit_tokens);
+                    ingest_path_or_branch_tokens(ct, &mut signals.title_tokens);
                     custom_title = Some(truncate_chars(ct, 96));
+                }
+            }
+            "ai-title" => {
+                if let Some(at) = val
+                    .get("aiTitle")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut codes = HashSet::new();
+                    let mut _ids = HashSet::new();
+                    collect_structured_tokens(at, &mut codes, &mut _ids);
+                    if codes.len() <= 2 {
+                        signals.title_tokens.extend(codes);
+                    }
+                    if custom_title.is_none() {
+                        custom_title = Some(truncate_chars(at, 96));
+                    }
                 }
             }
             "summary" => {
@@ -356,14 +763,21 @@ fn parse_session_jsonl_file(
                     summary_title = Some(truncate_chars(sm, 96));
                 }
             }
-            "user" if !is_sidechain => {
-                if let Some(prompt_txt) = extract_user_message_text(&val) {
+            "user" if !is_meta => {
+                let (snippet_opt, full_human_opt) = extract_user_message_parts(&val);
+                if let Some(ref full_txt) = full_human_opt {
+                    ingest_human_prompt_signals(full_txt, &mut signals);
+                }
+                if let Some(prompt_txt) = snippet_opt {
                     message_count = message_count.saturating_add(1);
                     if first_prompt.is_none() {
                         first_prompt = Some(prompt_txt.clone());
                     }
                     last_prompt = Some(prompt_txt);
                 }
+            }
+            "assistant" => {
+                ingest_assistant_targeted_tool_uses(&val, &mut signals);
             }
             _ => {}
         }
@@ -373,14 +787,32 @@ fn parse_session_jsonl_file(
         return None;
     }
 
+    // Require at least 1 real user message or an explicit custom title (skip empty aborted shells)
+    if message_count == 0 && custom_title.is_none() {
+        return None;
+    }
+
+    let raw_cwd = if !last_cwd.is_empty() {
+        last_cwd
+    } else {
+        first_cwd
+    };
+    if !raw_cwd.is_empty() {
+        ingest_path_or_branch_tokens(&raw_cwd, &mut signals.cwd_tokens);
+    }
+
+    // Only index the session's final/current non-generic branch so starting on an old branch
+    // before switching to `main` or another task's branch never pollutes the old task!
+    if let Some(ref final_br) = git_branch {
+        if !is_generic_git_branch(final_br) {
+            ingest_path_or_branch_tokens(final_br, &mut signals.branch_tokens);
+        }
+    }
+
     let title = custom_title
         .or(summary_title)
         .or_else(|| first_prompt.clone())
         .unwrap_or_default();
-
-    if title.is_empty() && message_count == 0 {
-        return None;
-    }
 
     let distinct_last = last_prompt.filter(|lp| lp != &title);
 
@@ -397,7 +829,7 @@ fn parse_session_jsonl_file(
         git_branch,
         updated_at: fallback_mtime_ms,
         message_count,
-        tokens_upper,
+        signals,
     })
 }
 
@@ -440,7 +872,6 @@ fn load_history_hints(
                 continue;
             };
             let entry = by_session.entry(sid.to_string()).or_default();
-            collect_task_tokens(trimmed, &mut entry.tokens_upper);
 
             if let Some(proj) = val
                 .get("project")
@@ -448,26 +879,25 @@ fn load_history_hints(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if entry.project.is_empty() {
-                    entry.project = proj.to_string();
-                }
-                collect_task_tokens(proj, &mut entry.tokens_upper);
+                entry.project = proj.to_string();
+                ingest_path_or_branch_tokens(proj, &mut entry.signals.cwd_tokens);
             }
             if let Some(ts) = val.get("timestamp").and_then(|v| v.as_u64()) {
                 if ts > entry.updated_at {
                     entry.updated_at = ts;
                 }
             }
-            if let Some(disp) = val
-                .get("display")
-                .and_then(|v| v.as_str())
-                .and_then(clean_prompt_snippet)
-            {
-                entry.count = entry.count.saturating_add(1);
-                if entry.first_display.is_empty() {
-                    entry.first_display = disp.clone();
+            if let Some(raw_disp) = val.get("display").and_then(|v| v.as_str()) {
+                if let Some(full_human) = sanitize_human_text_for_indexing(raw_disp) {
+                    ingest_human_prompt_signals(&full_human, &mut entry.signals);
                 }
-                entry.last_display = disp;
+                if let Some(disp) = clean_prompt_snippet(raw_disp) {
+                    entry.count = entry.count.saturating_add(1);
+                    if entry.first_display.is_empty() {
+                        entry.first_display = disp.clone();
+                    }
+                    entry.last_display = disp;
+                }
             }
         }
     }
@@ -556,7 +986,7 @@ fn scan_claude_dir_sessions(
                         if sess.message_count == 0 && hint.count > 0 {
                             sess.message_count = hint.count;
                         }
-                        sess.tokens_upper.extend(hint.tokens_upper.iter().cloned());
+                        sess.signals.merge_from(&hint.signals);
                     }
 
                     let replace = sessions_by_id
@@ -573,7 +1003,7 @@ fn scan_claude_dir_sessions(
 
     // Also surface history-only sessions if not found under `projects/` yet
     for (sid, hint) in history_hints {
-        if sessions_by_id.contains_key(&sid) || hint.first_display.is_empty() {
+        if sessions_by_id.contains_key(&sid) || hint.first_display.is_empty() || hint.count == 0 {
             continue;
         }
         sessions_by_id.insert(
@@ -593,7 +1023,7 @@ fn scan_claude_dir_sessions(
                 git_branch: None,
                 updated_at: hint.updated_at,
                 message_count: hint.count.max(1),
-                tokens_upper: hint.tokens_upper,
+                signals: hint.signals,
             },
         );
     }
@@ -767,18 +1197,11 @@ fn match_sessions_for_tasks(
             .code
             .as_deref()
             .map(|c| c.trim().trim_start_matches('#').to_ascii_uppercase())
-            .filter(|c| c.len() >= 3);
+            .filter(|c| c.len() >= 3 && c != &id_up);
 
         let mut matched: Vec<&IndexedClaudeSession> = all_sessions
             .iter()
-            .filter(|sess| {
-                let by_code = code_up
-                    .as_ref()
-                    .map(|c| sess.tokens_upper.contains(c))
-                    .unwrap_or(false);
-                let by_id = id_up.len() >= 5 && sess.tokens_upper.contains(&id_up);
-                by_code || by_id
-            })
+            .filter(|sess| sess.signals.matches_task(&id_up, code_up.as_deref()))
             .collect();
 
         if matched.is_empty() {
@@ -948,6 +1371,130 @@ mod tests {
             m2[0].cwd.is_empty(),
             "deleted cwd should safely fall back to empty"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_unrelated_chats_from_tool_results_system_reminders_meta_skills_and_old_branches() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdv-claude-fp-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let proj_dir = tmp.join("projects").join("-home-dev-code-fintree");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        // 1. General chat on `main` where:
+        //    - filename UUID has `-de-4040-` segment
+        //    - turn 1 has `<system-reminder>` gitStatus mentioning recent commits `DEV-101` & `DEV-102`
+        //    - user runs `/close-task DEV-500`, and `"isMeta": true` skill template mentions example `DEV-999`
+        //    - `tool_result` from `git log` / ClickUp MCP lists `DEV-101`, `DEV-102`, `DEV-103`, `86e111111`
+        //    - assistant prose summarizes `DEV-101` and `DEV-102`
+        let noisy_sess = proj_dir.join("12345678-de-4040-9999-abcdef012345.jsonl");
+        let noisy_lines = [
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "12345678-ab12-4040-9999-abcdef012345",
+                "cwd": "/home/dev/code/fintree",
+                "gitBranch": "feat/DEV-100",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\ngitStatus:\nRecent commits:\n5109c3c feat(DEV-101): add auth\na42baec fix(DEV-102): fix token\n</system-reminder>\n<command-name>/close-task</command-name>\n<command-args>DEV-500</command-args>"
+                        }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "isMeta": true,
+                "sessionId": "12345678-ab12-4040-9999-abcdef012345",
+                "message": {
+                    "role": "user",
+                    "content": [{ "type": "text", "text": "Skill instructions. Example usage: /close-task DEV-999 or https://app.clickup.com/t/86e999999" }]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "12345678-ab12-4040-9999-abcdef012345",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_01",
+                            "content": "Tasks: DEV-101, DEV-102, DEV-103, https://app.clickup.com/t/86e111111"
+                        }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "12345678-ab12-4040-9999-abcdef012345",
+                "gitBranch": "feat/DEV-100",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "Veo en git log los commits de DEV-101 y DEV-102. Procedo con DEV-500." }]
+                }
+            }),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(&noisy_sess, noisy_lines).unwrap();
+
+        // 2. Bulk backlog paste chat (mentions 8 tasks in one message on `main`) -> must NOT spam all 8 tasks
+        let bulk_sess = proj_dir.join("22222222-3333-4444-5555-666666666666.jsonl");
+        fs::write(
+            &bulk_sess,
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "22222222-3333-4444-5555-666666666666",
+                "cwd": "/home/dev/code/fintree",
+                "gitBranch": "main",
+                "message": {
+                    "role": "user",
+                    "content": "Ordena este sprint: DEV-201, DEV-202, DEV-203, DEV-204, DEV-205, DEV-206, DEV-207"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let runtime = ClaudeSessionsRuntime::default();
+        let all = scan_claude_dir_sessions(&runtime, &tmp, None);
+        assert_eq!(all.len(), 2);
+
+        let matched = match_sessions_for_tasks(
+            &all,
+            &[
+                TaskClaudeQueryItem { id: "id100".into(), code: Some("DEV-100".into()) },
+                TaskClaudeQueryItem { id: "id101".into(), code: Some("DEV-101".into()) },
+                TaskClaudeQueryItem { id: "id102".into(), code: Some("DEV-102".into()) },
+                TaskClaudeQueryItem { id: "86e111111".into(), code: Some("DEV-103".into()) },
+                TaskClaudeQueryItem { id: "86e999999".into(), code: Some("DEV-999".into()) },
+                TaskClaudeQueryItem { id: "id201".into(), code: Some("DEV-201".into()) },
+                TaskClaudeQueryItem { id: "id500".into(), code: Some("DEV-500".into()) },
+            ],
+        );
+
+        assert!(!matched.contains_key("id100"), "leftover gitBranch DEV-100 must not match when user talked about DEV-500");
+        assert!(!matched.contains_key("id101"), "<system-reminder> and assistant prose must not cause false match");
+        assert!(!matched.contains_key("id102"), "gitStatus recent commits must not cause false match");
+        assert!(!matched.contains_key("86e111111"), "tool_result output must never match unrelated tasks");
+        assert!(!matched.contains_key("86e999999"), "isMeta skill template examples must never match");
+        assert!(!matched.contains_key("id201"), "bulk sprint table paste (>5 tasks) must not spam individual cards");
+
+        let m500 = matched.get("id500").expect("explicit /close-task DEV-500 must match");
+        assert_eq!(m500.len(), 1);
+        assert_eq!(m500[0].session_id, "12345678-ab12-4040-9999-abcdef012345");
 
         let _ = fs::remove_dir_all(&tmp);
     }
