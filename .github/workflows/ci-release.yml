@@ -42,7 +42,7 @@ jobs:
 
   build-macos:
     name: macOS Native WKWebView & Installers (Universal2)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -78,6 +78,47 @@ jobs:
             mdv-macos-universal.dmg
             mdv-macos-universal.tar.gz
 
+  build-macos-fallback:
+    name: macOS Universal2 Fallback (Apple Silicon Pool)
+    needs: [build-macos]
+    if: failure()
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build mdv Universal2 (Apple Silicon + Intel)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          cargo build --release --target aarch64-apple-darwin --bin mdv
+          cargo build --release --target x86_64-apple-darwin --bin mdv
+          lipo -create -output mdv-universal \
+            target/aarch64-apple-darwin/release/mdv \
+            target/x86_64-apple-darwin/release/mdv
+          chmod +x mdv-universal
+          file mdv-universal
+      - name: Build macOS Installers (.pkg, .dmg, .tar.gz)
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VER="$(grep -E '^version\s*=\s*"' Cargo.toml | head -n 1 | cut -d'"' -f2)"
+          fi
+          bash installer/macos/build-macos-installer.sh \
+            --bin ./mdv-universal \
+            --version "$VER" \
+            --out-dir .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-assets
+          overwrite: true
+          path: |
+            mdv-macos-universal.pkg
+            mdv-macos-universal.dmg
+            mdv-macos-universal.tar.gz
+
   build-linux:
     name: Linux / WSL2 Native (x86_64)
     runs-on: ubuntu-latest
@@ -95,58 +136,45 @@ jobs:
           path: mdv-linux-x86_64.tar.gz
 
   publish-release:
-    name: Publish Windows & Linux Release Assets
-    needs: [build-windows, build-linux]
+    name: Publish Complete Release (Windows + macOS + Linux)
+    needs: [build-windows, build-macos, build-macos-fallback, build-linux]
+    if: >-
+      always() &&
+      needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
     runs-on: ubuntu-latest
     concurrency:
       group: publish-release-assets
       cancel-in-progress: false
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-release-assets
-          path: release-assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: linux-release-assets
-          path: release-assets
-      - name: Upload Windows & Linux binaries to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd release-assets
-          sha256sum \
-            mdv-setup-x64.exe \
-            mdv-windows-x86_64.zip \
-            mdv-linux-x86_64.tar.gz > checksums.txt
-          ls -lh
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v2.6.7"; fi
-          gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --latest --title "mdv $TAG" --notes "Automated native Windows (WebView2 + GUI Installer), macOS Universal2 (.pkg + .dmg + WKWebView), & Linux/WSL2 release binaries."
-          gh release upload "$TAG" \
-            mdv-setup-x64.exe \
-            mdv-windows-x86_64.zip \
-            mdv-linux-x86_64.tar.gz \
-            checksums.txt \
-            -R "${GITHUB_REPOSITORY}" --clobber
-
-  publish-macos-release:
-    name: Attach macOS Universal2 Release Assets
-    needs: [build-macos, publish-release]
-    runs-on: ubuntu-latest
-    concurrency:
-      group: publish-release-assets
-      cancel-in-progress: false
-    steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
-      - name: Upload macOS installers & full SHA256 checksums to GitHub Release
+      - name: Verify mandatory Windows + macOS + Linux binaries & upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          CARGO_VER="$(grep -E '^version\s*=\s*"' Cargo.toml | head -n 1 | cut -d'"' -f2)"
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG="v${CARGO_VER}"
+          fi
           cd release-assets
+          for required in \
+            mdv-setup-x64.exe \
+            mdv-windows-x86_64.zip \
+            mdv-macos-universal.pkg \
+            mdv-macos-universal.dmg \
+            mdv-macos-universal.tar.gz \
+            mdv-linux-x86_64.tar.gz; do
+            if [ ! -s "$required" ]; then
+              echo "ERROR: Falta artefacto obligatorio para release: $required" >&2
+              exit 1
+            fi
+          done
           sha256sum \
             mdv-setup-x64.exe \
             mdv-windows-x86_64.zip \
@@ -155,11 +183,13 @@ jobs:
             mdv-macos-universal.tar.gz \
             mdv-linux-x86_64.tar.gz > checksums.txt
           ls -lh
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v2.6.7"; fi
+          gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --latest --title "mdv $TAG" --notes "Automated native Windows (WebView2 + GUI Installer), macOS Universal2 (.pkg + .dmg + WKWebView), & Linux/WSL2 release binaries."
           gh release upload "$TAG" \
+            mdv-setup-x64.exe \
+            mdv-windows-x86_64.zip \
             mdv-macos-universal.pkg \
             mdv-macos-universal.dmg \
             mdv-macos-universal.tar.gz \
+            mdv-linux-x86_64.tar.gz \
             checksums.txt \
             -R "${GITHUB_REPOSITORY}" --clobber
