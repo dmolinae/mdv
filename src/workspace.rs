@@ -13,6 +13,23 @@ use std::time::{Duration, Instant};
 pub struct TaskWorktreeInfo {
     pub repo: String,
     pub path: String,
+    pub repo_path: String,
+    pub exists: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct EnsureTaskWorktreeOutcome {
+    pub repo: String,
+    pub path: String,
+    pub created: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DiscoveredWorkspaceRepo {
+    name: String,
+    repo_dir: PathBuf,
+    tasks_base_root: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -888,6 +905,20 @@ fn contains_exact_task_code(haystack: &str, code_upper: &str) -> bool {
     false
 }
 
+fn resolve_wt_root_from_gitdir(git_worktrees_dir: &Path, gitdir_trimmed: &str) -> PathBuf {
+    if gitdir_trimmed.starts_with('/') {
+        if let Some((distro, _)) = crate::pty::parse_wsl_unc_path(git_worktrees_dir) {
+            let trimmed_rel = gitdir_trimmed.trim_start_matches('/').replace('/', "\\");
+            let unc_git = PathBuf::from(format!(r"\\wsl.localhost\{}\{}", distro, trimmed_rel));
+            return unc_git.parent().map(Path::to_path_buf).unwrap_or(unc_git);
+        }
+    }
+    Path::new(gitdir_trimmed)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(gitdir_trimmed))
+}
+
 fn inspect_git_worktrees_dir(
     git_worktrees_dir: &Path,
     repo_fallback: &str,
@@ -903,10 +934,7 @@ fn inspect_git_worktrees_dir(
             continue;
         };
         let trimmed = gitdir_raw.trim();
-        let wt_root = Path::new(trimmed)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(trimmed));
+        let wt_root = resolve_wt_root_from_gitdir(git_worktrees_dir, trimmed);
         if !wt_root.is_dir() {
             continue;
         }
@@ -947,18 +975,178 @@ fn is_shallow_wsl_unc_parent(p: &Path) -> bool {
     parts.len() <= 1 || (parts.len() == 2 && parts[1].eq_ignore_ascii_case("home"))
 }
 
-pub fn discover_worktrees_for_codes(
-    workspace_dir: &Path,
-    raw_codes: &[String],
-) -> HashMap<String, Vec<TaskWorktreeInfo>> {
-    static WORKTREE_CACHE: std::sync::OnceLock<
-         std::sync::Mutex< Option<(String, std::time::Instant, HashMap<String, Vec<TaskWorktreeInfo>>)>>,
-    > = std::sync::OnceLock::new();
+fn is_user_home_root(p: &Path) -> bool {
+    let canon = clean_canonical_path(p);
+    if let Some(h) = dirs::home_dir() {
+        if clean_canonical_path(&h) == canon {
+            return true;
+        }
+    }
+    let norm = canon.to_string_lossy().replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if let Some(rest) = trimmed
+        .strip_prefix("//wsl.localhost/")
+        .or_else(|| trimmed.strip_prefix("//wsl$/"))
+    {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if (parts.len() == 3 && parts[1].eq_ignore_ascii_case("home"))
+            || (parts.len() == 2 && parts[1].eq_ignore_ascii_case("root"))
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/home/")
+        .or_else(|| trimmed.strip_prefix("/Users/"))
+    {
+        if !rest.is_empty() && !rest.contains('/') {
+            return true;
+        }
+    }
+    if trimmed.len() >= 9 && trimmed.as_bytes()[1] == b':' {
+        let after_drive = &trimmed[2..];
+        if let Some(u) = after_drive
+            .strip_prefix("/Users/")
+            .or_else(|| after_drive.strip_prefix("/users/"))
+        {
+            if !u.is_empty() && !u.contains('/') {
+                return true;
+            }
+        }
+    }
+    false
+}
 
+fn scan_main_repos_at_root(root: &Path) -> Vec<DiscoveredWorkspaceRepo> {
+    if is_shallow_wsl_unc_parent(root) || is_user_home_root(root) || !root.is_dir() {
+        return Vec::new();
+    }
+    let canon_root = clean_canonical_path(root);
+    if canon_root.join(".git").is_dir() {
+        let Some(name) = canon_root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return Vec::new();
+        };
+        let tasks_base_root = canon_root
+            .parent()
+            .filter(|par| !is_shallow_wsl_unc_parent(par) && par.parent().is_some())
+            .map(clean_canonical_path)
+            .unwrap_or_else(|| canon_root.clone());
+        return vec![DiscoveredWorkspaceRepo {
+            name,
+            repo_dir: canon_root,
+            tasks_base_root,
+        }];
+    }
+
+    let mut repos = Vec::new();
+    if let Ok(entries) = fs::read_dir(&canon_root) {
+        for entry in entries.flatten().take(60) {
+            if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let child_name = entry.file_name().to_string_lossy().to_string();
+            if child_name.starts_with('.')
+                || child_name.eq_ignore_ascii_case("work")
+                || is_ignored_dir_name(&child_name)
+            {
+                continue;
+            }
+            let child_path = clean_canonical_path(&entry.path());
+            if child_path.join(".git").is_dir() {
+                repos.push(DiscoveredWorkspaceRepo {
+                    name: child_name,
+                    repo_dir: child_path,
+                    tasks_base_root: canon_root.clone(),
+                });
+            }
+        }
+    }
+    repos.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    repos
+}
+
+fn discover_workspace_git_repos(
+    workspace_dir: &Path,
+    hint_cwd: Option<&Path>,
+) -> Vec<DiscoveredWorkspaceRepo> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_cand = |p: PathBuf| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        if is_user_home_root(&p) {
+            let ft = p.join("Fintree");
+            if !candidates.contains(&ft) {
+                candidates.push(ft);
+            }
+            return;
+        }
+        if !is_shallow_wsl_unc_parent(&p) && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
+    if let Some(hc) = hint_cwd {
+        let s = hc.to_string_lossy();
+        if !s.starts_with("instabox://") {
+            push_cand(hc.to_path_buf());
+            if !is_user_home_root(hc) {
+                if let Some(par) = hc.parent() {
+                    push_cand(par.to_path_buf());
+                }
+            }
+        }
+    }
+
+    push_cand(workspace_dir.to_path_buf());
+    if !is_user_home_root(workspace_dir) {
+        if let Some(par) = workspace_dir.parent() {
+            push_cand(par.to_path_buf());
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let ft = home.join("Fintree");
+        if !candidates.contains(&ft) {
+            candidates.push(ft);
+        }
+    }
+
+    for cand in candidates {
+        let found = scan_main_repos_at_root(&cand);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+type WorktreeCacheSlot = Option<(String, Instant, HashMap<String, Vec<TaskWorktreeInfo>>)>;
+
+fn worktree_cache_mutex() -> &'static Mutex<WorktreeCacheSlot> {
+    static WORKTREE_CACHE: OnceLock<Mutex<WorktreeCacheSlot>> = OnceLock::new();
+    WORKTREE_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_worktree_cache() {
+    if let Ok(mut g) = worktree_cache_mutex().lock() {
+        *g = None;
+    }
+}
+
+pub fn discover_worktrees_for_codes_opts(
+    workspace_dir: &Path,
+    hint_cwd: Option<&Path>,
+    raw_codes: &[String],
+    force_refresh: bool,
+) -> HashMap<String, Vec<TaskWorktreeInfo>> {
     let mut codes_upper: Vec<String> = raw_codes
         .iter()
         .map(|c| c.trim().trim_start_matches('#').to_ascii_uppercase())
-        .filter(|c| c.len() >= 3 && c.len() <= 48)
+        .filter(|c| c.len() >= 2 && c.len() <= 48)
         .collect();
     codes_upper.sort();
     codes_upper.dedup();
@@ -967,23 +1155,35 @@ pub fn discover_worktrees_for_codes(
         return HashMap::new();
     }
 
+    let hint_str = hint_cwd
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
     let cache_key = format!(
-        "{}||{}",
+        "{}|{}||{}",
         workspace_dir.to_string_lossy(),
+        hint_str,
         codes_upper.join(",")
     );
-    let cache_mtx = WORKTREE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache_mtx.lock() {
-        if let Some((ref k, ts, ref cached)) = *guard {
-            if k == &cache_key && ts.elapsed() < std::time::Duration::from_secs(4) {
-                return cached.clone();
+    let cache_mtx = worktree_cache_mutex();
+    if !force_refresh {
+        if let Ok(guard) = cache_mtx.lock() {
+            if let Some((ref k, ts, ref cached)) = *guard {
+                if k == &cache_key && ts.elapsed() < Duration::from_secs(4) {
+                    return cached.clone();
+                }
             }
         }
     }
 
+    let workspace_repos = discover_workspace_git_repos(workspace_dir, hint_cwd);
+    let repo_dir_by_lower: HashMap<String, PathBuf> = workspace_repos
+        .iter()
+        .map(|r| (r.name.to_lowercase(), r.repo_dir.clone()))
+        .collect();
+
     let mut base_roots: Vec<PathBuf> = Vec::new();
     let mut push_root = |p: PathBuf| {
-        if is_shallow_wsl_unc_parent(&p) {
+        if is_shallow_wsl_unc_parent(&p) || is_user_home_root(&p) {
             return;
         }
         let canon = clean_canonical_path(&p);
@@ -992,9 +1192,20 @@ pub fn discover_worktrees_for_codes(
         }
     };
 
+    if let Some(hc) = hint_cwd {
+        if !hc.to_string_lossy().starts_with("instabox://") {
+            push_root(hc.to_path_buf());
+            if let Some(par) = hc.parent() {
+                push_root(par.to_path_buf());
+            }
+        }
+    }
     push_root(workspace_dir.to_path_buf());
     if let Some(parent) = workspace_dir.parent() {
         push_root(parent.to_path_buf());
+    }
+    for r in &workspace_repos {
+        push_root(r.tasks_base_root.clone());
     }
     if let Some(home) = dirs::home_dir() {
         push_root(home.join("Fintree"));
@@ -1079,28 +1290,495 @@ pub fn discover_worktrees_for_codes(
     }
 
     let mut result: HashMap<String, Vec<TaskWorktreeInfo>> = HashMap::new();
-    for (code, items) in raw_matches {
+    for code in &codes_upper {
         let mut seen_paths = HashSet::new();
+        let mut seen_repos_lower = HashSet::new();
         let mut list = Vec::new();
-        for (repo, path) in items {
-            let canon = clean_canonical_path(&path);
-            let path_str = canon.to_string_lossy().to_string();
-            if seen_paths.insert(path_str.clone()) {
+
+        if let Some(items) = raw_matches.remove(code) {
+            for (repo, path) in items {
+                let canon = clean_canonical_path(&path);
+                let path_str = canon.to_string_lossy().to_string();
+                if seen_paths.insert(path_str.clone()) {
+                    seen_repos_lower.insert(repo.to_lowercase());
+                    let repo_path_str = repo_dir_by_lower
+                        .get(&repo.to_lowercase())
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    list.push(TaskWorktreeInfo {
+                        repo,
+                        path: path_str,
+                        repo_path: repo_path_str,
+                        exists: true,
+                    });
+                }
+            }
+        }
+
+        // Include candidate workspace repos that don't yet have a worktree for this task code
+        for ws_repo in &workspace_repos {
+            if seen_repos_lower.insert(ws_repo.name.to_lowercase()) {
+                let planned = ws_repo
+                    .tasks_base_root
+                    .join("work")
+                    .join("tasks")
+                    .join(code)
+                    .join("worktrees")
+                    .join(&ws_repo.name);
+                let already_exists = planned.join(".git").exists();
                 list.push(TaskWorktreeInfo {
-                    repo,
-                    path: path_str,
+                    repo: ws_repo.name.clone(),
+                    path: planned.to_string_lossy().to_string(),
+                    repo_path: ws_repo.repo_dir.to_string_lossy().to_string(),
+                    exists: already_exists,
                 });
             }
         }
+
         if !list.is_empty() {
             list.sort_by(|a, b| a.repo.to_lowercase().cmp(&b.repo.to_lowercase()));
-            result.insert(code, list);
+            result.insert(code.clone(), list);
         }
     }
 
     if let Ok(mut guard) = cache_mtx.lock() {
-        *guard = Some((cache_key, std::time::Instant::now(), result.clone()));
+        *guard = Some((cache_key, Instant::now(), result.clone()));
     }
 
     result
+}
+
+fn new_git_cmd(repo_dir: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+fn create_worktree_native_git(
+    repo_dir: &Path,
+    target_wt_dir: &Path,
+    code: &str,
+) -> Result<(), String> {
+    if target_wt_dir.join(".git").exists() {
+        return Ok(());
+    }
+    if let Some(parent) = target_wt_dir.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("No se pudo crear directorio padre del worktree: {}", e))?;
+    }
+
+    let _ = new_git_cmd(repo_dir).args(["worktree", "prune"]).output();
+
+    // 1. Exact local branch `refs/heads/<CODE>`
+    let exact_local_ok = new_git_cmd(repo_dir)
+        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{}", code)])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if exact_local_ok {
+        let out = new_git_cmd(repo_dir)
+            .arg("worktree")
+            .arg("add")
+            .arg(target_wt_dir)
+            .arg(code)
+            .output()
+            .map_err(|e| format!("No se pudo ejecutar git worktree add: {}", e))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    // 2. Existing local branch ending with `/<CODE>` or matching `<CODE>` case-insensitively
+    if let Ok(out) = new_git_cmd(repo_dir)
+        .args(["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        .output()
+    {
+        if out.status.success() {
+            let code_low = code.to_ascii_lowercase();
+            let suffix = format!("/{}", code_low);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(existing_branch) = stdout.lines().map(str::trim).find(|b| {
+                let bl = b.to_ascii_lowercase();
+                bl == code_low || bl.ends_with(&suffix)
+            }) {
+                let add_out = new_git_cmd(repo_dir)
+                    .arg("worktree")
+                    .arg("add")
+                    .arg(target_wt_dir)
+                    .arg(existing_branch)
+                    .output()
+                    .map_err(|e| format!("No se pudo ejecutar git worktree add: {}", e))?;
+                if add_out.status.success() {
+                    return Ok(());
+                }
+                return Err(String::from_utf8_lossy(&add_out.stderr).trim().to_string());
+            }
+        }
+    }
+
+    // 3. Remote branch `origin/<CODE>`
+    let remote_exact_ok = new_git_cmd(repo_dir)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/origin/{}", code),
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if remote_exact_ok {
+        let out = new_git_cmd(repo_dir)
+            .arg("worktree")
+            .arg("add")
+            .arg("-b")
+            .arg(code)
+            .arg(target_wt_dir)
+            .arg(format!("origin/{}", code))
+            .output()
+            .map_err(|e| format!("No se pudo ejecutar git worktree add: {}", e))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    // 4. Create new branch `<CODE>` from default base ref
+    let mut base_ref = String::new();
+    if let Ok(sym) = new_git_cmd(repo_dir)
+        .args(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+        .output()
+    {
+        if sym.status.success() {
+            base_ref = String::from_utf8_lossy(&sym.stdout).trim().to_string();
+        }
+    }
+    if base_ref.is_empty() {
+        for cand in [
+            "origin/main",
+            "origin/master",
+            "origin/develop",
+            "main",
+            "master",
+            "HEAD",
+        ] {
+            let ok = new_git_cmd(repo_dir)
+                .args(["rev-parse", "--verify", "--quiet", cand])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                base_ref = cand.to_string();
+                break;
+            }
+        }
+    }
+    if base_ref.is_empty() {
+        base_ref = "HEAD".to_string();
+    }
+
+    let out = new_git_cmd(repo_dir)
+        .arg("worktree")
+        .arg("add")
+        .arg("-b")
+        .arg(code)
+        .arg(target_wt_dir)
+        .arg(&base_ref)
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar git worktree add: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+#[cfg(windows)]
+fn create_worktree_wsl_git(
+    distro: &str,
+    linux_repo_dir: &str,
+    linux_target_wt: &str,
+    code: &str,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const WSL_SCRIPT: &str = r#"set -e
+code="$1"
+target="$2"
+if [ -e "$target/.git" ]; then
+  exit 0
+fi
+mkdir -p "$(dirname "$target")"
+git worktree prune >/dev/null 2>&1 || true
+if git show-ref --verify --quiet "refs/heads/$code"; then
+  git worktree add "$target" "$code"
+  exit 0
+fi
+existing_local="$(git for-each-ref --format='%(refname:short)' refs/heads | grep -i -E "(^|/)${code}$" | head -n 1 || true)"
+if [ -n "$existing_local" ]; then
+  git worktree add "$target" "$existing_local"
+  exit 0
+fi
+if git show-ref --verify --quiet "refs/remotes/origin/$code"; then
+  git worktree add -b "$code" "$target" "origin/$code"
+  exit 0
+fi
+base_ref="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+if [ -z "$base_ref" ]; then
+  for cand in origin/main origin/master origin/develop main master HEAD; do
+    if git rev-parse --verify --quiet "$cand" >/dev/null 2>&1; then
+      base_ref="$cand"
+      break
+    fi
+  done
+fi
+git worktree add -b "$code" "$target" "${base_ref:-HEAD}"
+"#;
+
+    let wsl_exe = if Path::new(r"C:\Windows\System32\wsl.exe").is_file() {
+        r"C:\Windows\System32\wsl.exe"
+    } else {
+        "wsl.exe"
+    };
+    let out = std::process::Command::new(wsl_exe)
+        .args([
+            "-d",
+            distro,
+            "--cd",
+            linux_repo_dir,
+            "--",
+            "sh",
+            "-c",
+            WSL_SCRIPT,
+            "--",
+            code,
+            linux_target_wt,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar git en WSL ({}): {}", distro, e))?;
+
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(if !stderr.is_empty() { stderr } else { stdout })
+    }
+}
+
+pub fn ensure_task_worktree(
+    workspace_dir: &Path,
+    hint_cwd: Option<&Path>,
+    raw_code: &str,
+    raw_repo: &str,
+    hint_repo_path: Option<&Path>,
+) -> Result<EnsureTaskWorktreeOutcome, String> {
+    let code = raw_code.trim().trim_start_matches('#').to_ascii_uppercase();
+    if code.len() < 2
+        || code.len() > 48
+        || !code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Código de tarea inválido para crear worktree".to_string());
+    }
+
+    let repo_req = raw_repo.trim();
+    if repo_req.is_empty()
+        || repo_req.len() > 80
+        || repo_req.contains('/')
+        || repo_req.contains('\\')
+        || repo_req == "."
+        || repo_req == ".."
+    {
+        return Err("Nombre de repositorio inválido".to_string());
+    }
+
+    // 1. Idempotency check: if worktree for (code, repo) already exists, do nothing!
+    let fresh = discover_worktrees_for_codes_opts(
+        workspace_dir,
+        hint_cwd,
+        std::slice::from_ref(&code),
+        true,
+    );
+    if let Some(items) = fresh.get(&code) {
+        if let Some(existing) = items
+            .iter()
+            .find(|it| it.exists && it.repo.eq_ignore_ascii_case(repo_req))
+        {
+            if Path::new(&existing.path).is_dir() {
+                return Ok(EnsureTaskWorktreeOutcome {
+                    repo: existing.repo.clone(),
+                    path: existing.path.clone(),
+                    created: false,
+                });
+            }
+        }
+    }
+
+    // 2. Resolve source git repository and target `<base>/work/tasks/<CODE>/worktrees/<repo>`
+    let discovered = discover_workspace_git_repos(workspace_dir, hint_cwd);
+    let resolved_repo = discovered
+        .into_iter()
+        .find(|r| r.name.eq_ignore_ascii_case(repo_req))
+        .or_else(|| {
+            let hp = hint_repo_path?;
+            let canon_hp = clean_canonical_path(hp);
+            if !canon_hp.join(".git").is_dir() {
+                return None;
+            }
+            let name = canon_hp
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| repo_req.to_string());
+            let tasks_base_root = canon_hp
+                .parent()
+                .filter(|par| !is_shallow_wsl_unc_parent(par) && par.parent().is_some())
+                .map(clean_canonical_path)
+                .unwrap_or_else(|| canon_hp.clone());
+            Some(DiscoveredWorkspaceRepo {
+                name,
+                repo_dir: canon_hp,
+                tasks_base_root,
+            })
+        })
+        .ok_or_else(|| {
+            format!(
+                "No se encontró el repositorio Git '{}' en el workspace actual",
+                repo_req
+            )
+        })?;
+
+    let target_wt_dir = resolved_repo
+        .tasks_base_root
+        .join("work")
+        .join("tasks")
+        .join(&code)
+        .join("worktrees")
+        .join(&resolved_repo.name);
+
+    if target_wt_dir.join(".git").exists() {
+        return Ok(EnsureTaskWorktreeOutcome {
+            repo: resolved_repo.name,
+            path: clean_canonical_path(&target_wt_dir)
+                .to_string_lossy()
+                .to_string(),
+            created: false,
+        });
+    }
+
+    #[cfg(windows)]
+    let add_res = if let Some((distro, linux_repo_dir)) =
+        crate::pty::parse_wsl_unc_path(&resolved_repo.repo_dir)
+    {
+        let (_, linux_target_wt) = crate::pty::parse_wsl_unc_path(&target_wt_dir)
+            .ok_or_else(|| "Ruta destino UNC inválida para worktree WSL".to_string())?;
+        create_worktree_wsl_git(&distro, &linux_repo_dir, &linux_target_wt, &code)
+    } else {
+        create_worktree_native_git(&resolved_repo.repo_dir, &target_wt_dir, &code)
+    };
+
+    #[cfg(not(windows))]
+    let add_res = create_worktree_native_git(&resolved_repo.repo_dir, &target_wt_dir, &code);
+
+    if let Err(err_msg) = add_res {
+        // In case the branch was already checked out in a differently named worktree directory,
+        // re-check fresh worktrees before failing!
+        let retry = discover_worktrees_for_codes_opts(
+            workspace_dir,
+            hint_cwd,
+            std::slice::from_ref(&code),
+            true,
+        );
+        if let Some(existing) = retry
+            .get(&code)
+            .and_then(|v| v.iter().find(|it| it.exists && it.repo.eq_ignore_ascii_case(&resolved_repo.name)))
+        {
+            return Ok(EnsureTaskWorktreeOutcome {
+                repo: existing.repo.clone(),
+                path: existing.path.clone(),
+                created: false,
+            });
+        }
+        return Err(err_msg);
+    }
+
+    invalidate_worktree_cache();
+    Ok(EnsureTaskWorktreeOutcome {
+        repo: resolved_repo.name,
+        path: clean_canonical_path(&target_wt_dir)
+            .to_string_lossy()
+            .to_string(),
+        created: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_repos_and_creates_task_worktree_idempotently() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "mdv-wt-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let repo_a = tmp_base.join("repo-alpha");
+        let repo_b = tmp_base.join("repo-beta");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+
+        for r in [&repo_a, &repo_b] {
+            assert!(new_git_cmd(r).arg("init").status().unwrap().success());
+            let _ = new_git_cmd(r).args(["config", "user.email", "test@example.com"]).status();
+            let _ = new_git_cmd(r).args(["config", "user.name", "Test"]).status();
+            fs::write(r.join("README.md"), "# Test\n").unwrap();
+            assert!(new_git_cmd(r).args(["add", "."]).status().unwrap().success());
+            assert!(new_git_cmd(r)
+                .args(["commit", "-m", "init"])
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        // 1. Both workspace repos appear immediately with `exists == false`
+        let codes = vec!["DEV-777".to_string()];
+        let initial = discover_worktrees_for_codes_opts(&tmp_base, None, &codes, true);
+        let items = initial.get("DEV-777").expect("should return candidate repos");
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|it| !it.exists));
+
+        // 2. First ensure creates the worktree (`created == true`)
+        let first = ensure_task_worktree(&tmp_base, None, "DEV-777", "repo-alpha", None)
+            .expect("first ensure should create worktree");
+        assert!(first.created);
+        assert!(Path::new(&first.path).join(".git").exists());
+
+        // 3. Second ensure does nothing (`created == false`) and returns the exact same path
+        let second = ensure_task_worktree(&tmp_base, None, "DEV-777", "repo-alpha", None)
+            .expect("second ensure should be a no-op");
+        assert!(!second.created);
+        assert_eq!(second.path, first.path);
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
 }

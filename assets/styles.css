@@ -2769,6 +2769,17 @@ html, body {
   color: #581c87;
 }
 
+.mdv-wt-btn.is-pending {
+  border-style: dashed;
+  background: rgba(168, 85, 247, 0.08);
+  opacity: 0.92;
+}
+
+.mdv-wt-btn.is-loading {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
 .mdv-zone-resizer {
   flex: 0 0 5px;
   width: 5px;
@@ -3558,6 +3569,168 @@ body.hide-toc #mdv-tab-markdown > .mdv-sidebar-toc {
 
 [data-theme="light"] .mdv-cu-claude-btn:hover {
   color: #9a3b1e;
+}
+
+.mdv-cu-sessions-btn {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.68rem;
+  font-weight: 650;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.mdv-cu-sessions-btn.has-sessions {
+  border-color: rgba(217, 119, 87, 0.45);
+  background: rgba(217, 119, 87, 0.12);
+  color: #e89275;
+}
+
+[data-theme="light"] .mdv-cu-sessions-btn.has-sessions {
+  color: #c25533;
+  background: rgba(217, 119, 87, 0.11);
+}
+
+.mdv-cu-sessions-btn:hover,
+.mdv-cu-sessions-btn.is-open {
+  border-color: #d97757;
+  background: rgba(217, 119, 87, 0.22);
+  color: #ffb49a;
+}
+
+[data-theme="light"] .mdv-cu-sessions-btn:hover,
+[data-theme="light"] .mdv-cu-sessions-btn.is-open {
+  color: #9a3b1e;
+}
+
+.mdv-cu-sessions-icon {
+  font-size: 0.7rem;
+  line-height: 1;
+}
+
+.mdv-cu-sessions-count[hidden] {
+  display: none !important;
+}
+
+.mdv-cu-sessions-caret {
+  font-size: 0.62rem;
+  opacity: 0.8;
+}
+
+.mdv-cu-sessions-popover {
+  position: fixed;
+  z-index: 1400;
+  width: min(390px, calc(100vw - 20px));
+  max-height: min(360px, calc(100vh - 24px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.42);
+  overflow: hidden;
+}
+
+.mdv-cu-sessions-popover[hidden] {
+  display: none !important;
+}
+
+.mdv-cu-sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  overflow-y: auto;
+}
+
+.mdv-cu-sessions-empty {
+  padding: 16px 14px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  text-align: center;
+  line-height: 1.45;
+}
+
+.mdv-cu-sess-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-body);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-family: inherit;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.mdv-cu-sess-item:hover {
+  background: var(--bg-elevated);
+  border-color: rgba(217, 119, 87, 0.42);
+}
+
+.mdv-cu-sess-title {
+  font-size: 0.8rem;
+  font-weight: 650;
+  color: var(--text-heading);
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.mdv-cu-sess-sub {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mdv-cu-sess-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+}
+
+.mdv-cu-sess-pill.is-branch {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(168, 85, 247, 0.14);
+  color: #c084fc;
+}
+
+[data-theme="light"] .mdv-cu-sess-pill.is-branch {
+  color: #7e22ce;
+}
+
+.mdv-cu-sess-cwd {
+  max-width: 165px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mdv-cu-sess-id {
+  margin-left: auto;
+  opacity: 0.72;
 }
 
 .mdv-cu-term-badge {

@@ -3338,8 +3338,7 @@ fn cached_default_wsl_distro_name() -> Option<String> {
     DEFAULT_CACHE.get_or_init(default_wsl_distro_name).clone()
 }
 
-#[cfg(windows)]
-fn parse_wsl_unc_path(path: &Path) -> Option<(String, String)> {
+pub(crate) fn parse_wsl_unc_path(path: &Path) -> Option<(String, String)> {
     let raw = path.to_string_lossy();
     let norm = raw.trim().replace('/', "\\");
     let stripped = norm

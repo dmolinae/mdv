@@ -2,6 +2,7 @@
 
 mod assets;
 mod browsers;
+mod claude_sessions;
 mod clickup;
 mod github;
 mod instabox;
@@ -635,6 +636,7 @@ pub(crate) struct AppState {
     active_clients: AtomicUsize,
     had_client: AtomicBool,
     pub(crate) clickup: clickup::ClickUpRuntime,
+    pub(crate) claude_sessions: claude_sessions::ClaudeSessionsRuntime,
     pub(crate) github: github::GitHubRuntime,
     pub(crate) updater: updater::UpdaterRuntime,
     pub(crate) browsers: browsers::BrowserRuntime,
@@ -735,6 +737,18 @@ struct KillPtyPayload {
 #[derive(Deserialize, Default)]
 struct TaskWorktreesQuery {
     codes: Option<String>,
+    cwd: Option<String>,
+    refresh: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnsureTaskWorktreePayload {
+    code: String,
+    repo: String,
+    repo_path: Option<String>,
+    cwd: Option<String>,
+    wsl_distro: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -985,7 +999,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.33.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.34.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1374,7 +1388,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.33.0"></script>
+  <script src="/assets/app.js?v=2.34.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -2684,12 +2698,91 @@ async fn api_task_worktrees_handler(
         return Json(serde_json::json!({ "worktreesByCode": {} }));
     }
     let ws_dir = state.workspace_dir();
+    let hint_cwd = q
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let force_refresh = q.refresh == Some(1);
     let map = tokio::task::spawn_blocking(move || {
-        workspace::discover_worktrees_for_codes(&ws_dir, &codes)
+        workspace::discover_worktrees_for_codes_opts(
+            &ws_dir,
+            hint_cwd.as_deref(),
+            &codes,
+            force_refresh,
+        )
     })
     .await
     .unwrap_or_default();
     Json(serde_json::json!({ "worktreesByCode": map }))
+}
+
+async fn api_ensure_task_worktree_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<EnsureTaskWorktreePayload>,
+) -> Response {
+    let ws_dir = state.workspace_dir();
+    let hint_cwd = payload
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let hint_repo = payload
+        .repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let code = payload.code;
+    let repo = payload.repo;
+
+    let res = tokio::task::spawn_blocking(move || {
+        workspace::ensure_task_worktree(
+            &ws_dir,
+            hint_cwd.as_deref(),
+            &code,
+            &repo,
+            hint_repo.as_deref(),
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(outcome)) => {
+            let wsl_pref = payload
+                .wsl_distro
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some(load_user_config().wsl_distro).filter(|s| !s.is_empty()));
+            state.pty_mgr.schedule_prewarm(
+                PathBuf::from(&outcome.path),
+                wsl_pref,
+                90,
+                26,
+                Arc::clone(&state.instabox_mgr),
+                Duration::from_millis(10),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "repo": outcome.repo,
+                "path": outcome.path,
+                "created": outcome.created,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "Error interno al gestionar worktree" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_app_quit_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -3767,6 +3860,7 @@ fn main() {
             active_clients: AtomicUsize::new(0),
             had_client: AtomicBool::new(false),
             clickup: clickup::ClickUpRuntime::default(),
+            claude_sessions: claude_sessions::ClaudeSessionsRuntime::default(),
             github: github::GitHubRuntime::default(),
             updater: updater::UpdaterRuntime::default(),
             browsers: browsers::BrowserRuntime::default(),
@@ -3884,6 +3978,10 @@ fn main() {
                 get(api_get_clipboard_handler).post(api_set_clipboard_handler),
             )
             .route("/api/task-worktrees", get(api_task_worktrees_handler))
+            .route(
+                "/api/task-worktrees/ensure",
+                post(api_ensure_task_worktree_handler),
+            )
             .route("/api/tree", get(api_tree_handler))
             .route("/api/tree-search", get(api_tree_search_handler))
             .route("/api/doc", get(api_doc_handler))
@@ -3897,6 +3995,10 @@ fn main() {
             .route("/api/clickup/disconnect", post(clickup::api_clickup_disconnect_handler))
             .route("/api/clickup/tasks", get(clickup::api_clickup_tasks_handler))
             .route("/api/clickup/task-lookup", get(clickup::api_clickup_task_lookup_handler))
+            .route(
+                "/api/clickup/task-claude-sessions",
+                post(claude_sessions::api_task_claude_sessions_handler),
+            )
             .route("/api/github/task-prs", post(github::api_github_task_prs_handler))
             .route("/api/update/check", get(updater::api_update_check_handler))
             .route("/api/update/install", post(updater::api_update_install_handler))

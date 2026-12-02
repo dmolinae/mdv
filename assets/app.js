@@ -448,6 +448,7 @@
     tasks: [],
     pinnedTasks: new Map(), // taskId -> task (looked up by ID)
     prsByTask: new Map(), // taskId -> GitHubPrSummary[]
+    claudeSessionsByTask: new Map(), // taskId -> ClaudeTaskSessionSummary[]
     lookupLoading: false,
     lastLookupKey: '',
     selectedIdx: -1,
@@ -4850,9 +4851,17 @@
     return rawCode.toUpperCase();
   }
 
+  function normalizeLocalPathCompareKey(raw) {
+    return String(raw || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/\/+$/, '')
+      .toLowerCase();
+  }
+
   function renderPaneWorktreeButtons(pane, worktrees) {
     if (!pane?.wtSlotEl) return;
-    const list = Array.isArray(worktrees) ? worktrees.slice(0, 3) : [];
+    const list = Array.isArray(worktrees) ? worktrees.slice(0, 6) : [];
     const prevKey = JSON.stringify(pane.worktrees || []);
     const nextKey = JSON.stringify(list);
     if (prevKey === nextKey) return;
@@ -4862,19 +4871,27 @@
       pane.wtSlotEl.hidden = true;
       return;
     }
+    const taskCode = extractCleanTaskCodeForPane(pane) || pane.taskMeta?.code || '';
     pane.wtSlotEl.innerHTML = list
       .map((wt) => {
+        const exists = wt.exists !== false;
         const label = list.length === 1 ? `Worktree (${wt.repo})` : wt.repo;
-        return `<button type="button" class="mdv-pane-btn mdv-wt-btn" data-open-worktree="${escapeHtmlAttr(wt.path)}" data-wt-repo="${escapeHtmlAttr(wt.repo)}" data-source-pane="${pane.id}" title="Abrir nueva terminal en el worktree local: ${escapeHtmlAttr(wt.path)}">⎇ ${escapeHtmlAttr(label)}</button>`;
+        const cls = exists ? 'mdv-pane-btn mdv-wt-btn is-exists' : 'mdv-pane-btn mdv-wt-btn is-pending';
+        const prefix = exists ? '⎇' : '+⎇';
+        const tip = exists
+          ? `Abrir terminal en worktree existente: ${wt.path}`
+          : `Clonar en worktree (${wt.repo}) para ${taskCode} y abrir terminal`;
+        return `<button type="button" class="${cls}" data-open-worktree="${escapeHtmlAttr(wt.path)}" data-wt-repo="${escapeHtmlAttr(wt.repo)}" data-wt-repo-path="${escapeHtmlAttr(wt.repoPath || '')}" data-wt-exists="${exists ? '1' : '0'}" data-source-pane="${pane.id}" title="${escapeHtmlAttr(tip)}">${prefix} ${escapeHtmlAttr(label)}</button>`;
       })
       .join('');
     pane.wtSlotEl.hidden = false;
   }
 
   let wtCheckInFlight = false;
-  async function refreshTaskTerminalWorktrees() {
-    if (wtCheckInFlight) return;
+  async function refreshTaskTerminalWorktrees({ force = false } = {}) {
+    if (wtCheckInFlight && !force) return;
     const panesByCode = new Map();
+    let sampleCwd = '';
     for (const p of termPanes.values()) {
       if (p.taskMeta && !p.worktreeMeta) {
         const code = extractCleanTaskCodeForPane(p);
@@ -4882,14 +4899,22 @@
           if (!panesByCode.has(code)) panesByCode.set(code, []);
           panesByCode.get(code).push(p);
         }
+        if (!sampleCwd) {
+          const cand = (!parseInstaboxUri(p.liveCwd) && p.liveCwd) || p.cwd || '';
+          if (cand && !parseInstaboxUri(cand)) sampleCwd = cand;
+        }
       }
     }
     if (!panesByCode.size) return;
 
     wtCheckInFlight = true;
     try {
-      const codesParam = Array.from(panesByCode.keys()).join(',');
-      const res = await fetch(`/api/task-worktrees?codes=${encodeURIComponent(codesParam)}`, {
+      const qp = new URLSearchParams({
+        codes: Array.from(panesByCode.keys()).join(',')
+      });
+      if (sampleCwd) qp.set('cwd', sampleCwd);
+      if (force) qp.set('refresh', '1');
+      const res = await fetch(`/api/task-worktrees?${qp.toString()}`, {
         cache: 'no-store'
       });
       if (!res.ok) return;
@@ -4913,19 +4938,56 @@
     }
   }, 5000);
 
-  function openTaskWorktreeTerminal(sourcePaneId, wtPath, wtRepo) {
+  function findExistingWorktreePane(taskId, wtPath, wtRepo) {
+    const wantKey = normalizeLocalPathCompareKey(wtPath);
+    const repoLow = String(wtRepo || '').toLowerCase();
+    for (const p of termPanes.values()) {
+      if (!p.worktreeMeta) continue;
+      if (wantKey && normalizeLocalPathCompareKey(p.worktreeMeta.path) === wantKey) {
+        return p;
+      }
+      if (
+        taskId &&
+        p.worktreeMeta.taskId === taskId &&
+        repoLow &&
+        String(p.worktreeMeta.repo || '').toLowerCase() === repoLow
+      ) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  function openTaskWorktreeTerminal(sourcePaneId, wtPath, wtRepo, { created = false } = {}) {
     if (!wtPath) return;
-    clearZoomedTerminalPane({ fit: false });
     const sourcePane = sourcePaneId ? termPanes.get(sourcePaneId) : null;
+    const taskId = sourcePane?.taskMeta?.id || '';
+    const existingWtPane = findExistingWorktreePane(taskId, wtPath, wtRepo);
+    if (existingWtPane) {
+      if (existingWtPane.isHidden) {
+        showTerminalPane(existingWtPane.id);
+      } else {
+        clearZoomedTerminalPane({ fit: false });
+        setFocusZone('terminal', existingWtPane.id, false);
+        requestAnimationFrame(() => fitAllTerminals());
+      }
+      showToast(created ? `Worktree creado: ${wtRepo || wtPath}` : `Worktree activo: ${wtRepo || wtPath}`);
+      return;
+    }
+
+    clearZoomedTerminalPane({ fit: false });
     const targetPane =
       (sourcePane && !sourcePane.isHidden ? sourcePane : null) || activeTermPane();
     const taskCode = sourcePane ? extractCleanTaskCodeForPane(sourcePane) : '';
+    const inheritWsl =
+      (!sourcePane?.instabox && sourcePane?.wslDistro) || resolveCurrentWslDistro() || '';
     const newPane = createTerminalPane({
       cwd: wtPath,
       explicitCwd: true,
+      wslDistro: inheritWsl,
       taskMeta: sourcePane?.taskMeta ? { ...sourcePane.taskMeta } : null,
       worktreeMeta: {
-        taskId: sourcePane?.taskMeta?.id || '',
+        taskId,
         code: taskCode,
         repo: wtRepo || wtPath.split(/[/\\]/).filter(Boolean).pop() || 'worktree',
         path: wtPath
@@ -4947,7 +5009,68 @@
     setFocusZone('terminal', newPane.id, false);
     requestAnimationFrame(() => fitAllTerminals());
     scheduleSaveWorkspaceState();
-    showToast(`Worktree: ${wtRepo || wtPath}`);
+    showToast(created ? `Worktree creado: ${wtRepo || wtPath}` : `Worktree: ${wtRepo || wtPath}`);
+  }
+
+  async function handleTaskWorktreeButtonClick(btnEl) {
+    if (!btnEl || btnEl.disabled) return;
+    const srcPaneId = btnEl.getAttribute('data-source-pane') || '';
+    const wtRepo = btnEl.getAttribute('data-wt-repo') || '';
+    const wtRepoPath = btnEl.getAttribute('data-wt-repo-path') || '';
+    const wtPath = btnEl.getAttribute('data-open-worktree') || '';
+    const alreadyExistsHint = btnEl.getAttribute('data-wt-exists') === '1';
+    const srcPane = srcPaneId ? termPanes.get(srcPaneId) : null;
+    const code = srcPane ? extractCleanTaskCodeForPane(srcPane) : '';
+
+    if (!code || !wtRepo) {
+      if (wtPath) openTaskWorktreeTerminal(srcPaneId, wtPath, wtRepo);
+      return;
+    }
+
+    // Fast path: if worktree already exists and its pane is already open, focus/show it directly
+    if (alreadyExistsHint && wtPath) {
+      const existingOpen = findExistingWorktreePane(srcPane?.taskMeta?.id || '', wtPath, wtRepo);
+      if (existingOpen) {
+        openTaskWorktreeTerminal(srcPaneId, wtPath, wtRepo, { created: false });
+        return;
+      }
+    }
+
+    btnEl.disabled = true;
+    btnEl.classList.add('is-loading');
+    try {
+      const paneCwd =
+        (srcPane && !parseInstaboxUri(srcPane.liveCwd) && srcPane.liveCwd) ||
+        srcPane?.cwd ||
+        '';
+      const res = await fetch('/api/task-worktrees/ensure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code,
+          repo: wtRepo,
+          repoPath: wtRepoPath || undefined,
+          cwd: paneCwd || undefined,
+          wslDistro: (!srcPane?.instabox && srcPane?.wslDistro) || resolveCurrentWslDistro() || undefined
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok || !data?.path) {
+        showToast(data?.error || `No se pudo preparar el worktree (${wtRepo})`);
+        return;
+      }
+      refreshTaskTerminalWorktrees({ force: true });
+      openTaskWorktreeTerminal(srcPaneId, data.path, data.repo || wtRepo, {
+        created: Boolean(data.created)
+      });
+    } catch {
+      showToast(`Error de red al preparar worktree (${wtRepo})`);
+    } finally {
+      if (btnEl.isConnected) {
+        btnEl.disabled = false;
+        btnEl.classList.remove('is-loading');
+      }
+    }
   }
 
   function resolveTaskCloseCode(task) {
@@ -4958,11 +5081,11 @@
   }
 
   let wtDeferredTimer = 0;
-  function scheduleRefreshTaskWorktrees(delayMs = 240) {
+  function scheduleRefreshTaskWorktrees(delayMs = 80, { force = false } = {}) {
     clearTimeout(wtDeferredTimer);
     wtDeferredTimer = setTimeout(() => {
       wtDeferredTimer = 0;
-      refreshTaskTerminalWorktrees();
+      refreshTaskTerminalWorktrees({ force });
     }, delayMs);
   }
 
@@ -5065,11 +5188,12 @@
       attachPaneToTermTree(newPane);
       updateZoneCounts();
       newPane.boot();
+      newPane.runShellCommand('claude');
       setFocusZone('terminal', newPane.id, false);
       syncTaskCardAfterTermChange(task.id);
       scheduleSaveWorkspaceState();
-      scheduleRefreshTaskWorktrees(250);
-      showToast(`Terminal creada: ${code}`);
+      scheduleRefreshTaskWorktrees(25, { force: true });
+      showToast(`Claude iniciado: ${code}`);
       return;
     }
 
@@ -6500,10 +6624,7 @@
     if (wtOpenBtn) {
       e.preventDefault();
       e.stopPropagation();
-      const wtPath = wtOpenBtn.getAttribute('data-open-worktree');
-      const wtRepo = wtOpenBtn.getAttribute('data-wt-repo') || '';
-      const srcPane = wtOpenBtn.getAttribute('data-source-pane') || '';
-      openTaskWorktreeTerminal(srcPane, wtPath, wtRepo);
+      await handleTaskWorktreeButtonClick(wtOpenBtn);
       return;
     }
 
@@ -6741,6 +6862,14 @@
           e.preventDefault();
           e.stopPropagation();
           closeTermMoreMenu({ restoreTerminalFocus: true });
+        }
+        return;
+      }
+      if (isCuSessionsMenuOpen()) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeTaskClaudeSessionsMenu({ restoreTerminalFocus: true });
         }
         return;
       }
@@ -8480,6 +8609,333 @@
     } catch {}
   }
 
+  // =========================================================================
+  // CLAUDE CONVERSATIONS PER CLICKUP TASK (DROPDOWN + `claude --resume`)
+  // =========================================================================
+  let cuSessionsPopoverEl = null;
+  const cuSessionsMenuState = {
+    open: false,
+    taskId: '',
+    anchorEl: null,
+    loading: false
+  };
+
+  function isCuSessionsMenuOpen() {
+    return Boolean(cuSessionsMenuState.open && cuSessionsPopoverEl && !cuSessionsPopoverEl.hidden);
+  }
+
+  function renderTaskClaudeSessionsBtnHtml(taskId) {
+    const list = cuState.claudeSessionsByTask.get(taskId) || [];
+    const count = list.length;
+    const cls = count > 0 ? 'mdv-cu-sessions-btn has-sessions' : 'mdv-cu-sessions-btn';
+    const tip =
+      count > 0
+        ? `${count} ${count === 1 ? 'conversación' : 'conversaciones'} de Claude sobre esta tarea — clic para elegir y abrir con claude --resume`
+        : 'Conversaciones de Claude sobre esta tarea (claude --resume)';
+    return `<button type="button" class="${cls}" data-cu-sessions-btn="${escapeHtmlText(taskId)}" aria-haspopup="true" title="${escapeHtmlAttr(tip)}"><span class="mdv-cu-sessions-icon">💬</span><span class="mdv-cu-sessions-count" data-cu-sessions-count${count > 0 ? '' : ' hidden'}>${count > 0 ? count : ''}</span><span class="mdv-cu-sessions-caret">▾</span></button>`;
+  }
+
+  function syncTaskCardsSessionsButtons(taskIds) {
+    if (!cuTaskListEl) return;
+    for (const tid of taskIds) {
+      const btn = cuTaskListEl.querySelector(
+        `.mdv-cu-task-item[data-cu-task-id="${CSS.escape(tid)}"] [data-cu-sessions-btn]`
+      );
+      if (!btn) continue;
+      const list = cuState.claudeSessionsByTask.get(tid) || [];
+      const count = list.length;
+      btn.classList.toggle('has-sessions', count > 0);
+      btn.title =
+        count > 0
+          ? `${count} ${count === 1 ? 'conversación' : 'conversaciones'} de Claude sobre esta tarea — clic para elegir y abrir con claude --resume`
+          : 'Conversaciones de Claude sobre esta tarea (claude --resume)';
+      const countEl = btn.querySelector('[data-cu-sessions-count]');
+      if (countEl) {
+        countEl.textContent = count > 0 ? String(count) : '';
+        countEl.hidden = count === 0;
+      }
+    }
+  }
+
+  async function fetchTaskClaudeSessions(tasksList) {
+    if (!Array.isArray(tasksList) || !tasksList.length) return;
+    const payloadTasks = tasksList
+      .filter((t) => t?.id)
+      .map((t) => ({
+        id: t.id,
+        code: resolveTaskCloseCode(t)
+      }));
+    if (!payloadTasks.length) return;
+
+    const wslHint = resolveTaskTerminalSpawnSpec().wslDistro || undefined;
+    try {
+      const res = await fetch('/api/clickup/task-claude-sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tasks: payloadTasks, wslDistro: wslHint })
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.ok || !data?.sessionsByTask) return;
+      const updatedIds = [];
+      for (const pt of payloadTasks) {
+        const incoming = data.sessionsByTask[pt.id];
+        const arr = Array.isArray(incoming) ? incoming : [];
+        cuState.claudeSessionsByTask.set(pt.id, arr);
+        updatedIds.push(pt.id);
+      }
+      if (updatedIds.length) {
+        syncTaskCardsSessionsButtons(updatedIds);
+      }
+      if (isCuSessionsMenuOpen() && updatedIds.includes(cuSessionsMenuState.taskId)) {
+        renderCuSessionsPopoverContent();
+        positionCuSessionsPopover();
+      }
+    } catch {}
+  }
+
+  function ensureCuSessionsPopoverDom() {
+    if (cuSessionsPopoverEl) return cuSessionsPopoverEl;
+    const pop = document.createElement('div');
+    pop.id = 'mdv-cu-sessions-popover';
+    pop.className = 'mdv-cu-sessions-popover';
+    pop.hidden = true;
+    document.body.appendChild(pop);
+
+    pop.addEventListener('click', async (ev) => {
+      const refreshBtn = ev.target.closest('[data-cu-sessions-refresh]');
+      if (refreshBtn) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const task = findClickUpTaskById(cuSessionsMenuState.taskId);
+        if (task) {
+          cuSessionsMenuState.loading = true;
+          renderCuSessionsPopoverContent();
+          await fetchTaskClaudeSessions([task]);
+          cuSessionsMenuState.loading = false;
+          renderCuSessionsPopoverContent();
+          positionCuSessionsPopover();
+        }
+        return;
+      }
+
+      const itemBtn = ev.target.closest('[data-cu-resume-idx]');
+      if (itemBtn) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const idx = Number(itemBtn.getAttribute('data-cu-resume-idx'));
+        const taskId = cuSessionsMenuState.taskId;
+        const sessions = cuState.claudeSessionsByTask.get(taskId) || [];
+        const chosen = Number.isInteger(idx) ? sessions[idx] : null;
+        const task = findClickUpTaskById(taskId);
+        if (task && chosen) {
+          resumeTaskClaudeSession(task, chosen);
+        }
+      }
+    });
+
+    document.addEventListener('mousedown', (ev) => {
+      if (!isCuSessionsMenuOpen()) return;
+      if (cuSessionsPopoverEl.contains(ev.target)) return;
+      if (cuSessionsMenuState.anchorEl && cuSessionsMenuState.anchorEl.contains(ev.target)) return;
+      closeTaskClaudeSessionsMenu({ restoreTerminalFocus: false });
+    });
+
+    window.addEventListener(
+      'scroll',
+      (ev) => {
+        if (!isCuSessionsMenuOpen()) return;
+        if (cuSessionsPopoverEl && cuSessionsPopoverEl.contains(ev.target)) return;
+        closeTaskClaudeSessionsMenu({ restoreTerminalFocus: false });
+      },
+      true
+    );
+
+    window.addEventListener('resize', () => {
+      if (isCuSessionsMenuOpen()) {
+        closeTaskClaudeSessionsMenu({ restoreTerminalFocus: false });
+      }
+    });
+
+    cuSessionsPopoverEl = pop;
+    return pop;
+  }
+
+  function closeTaskClaudeSessionsMenu({ restoreTerminalFocus = false } = {}) {
+    if (cuSessionsMenuState.anchorEl) {
+      cuSessionsMenuState.anchorEl.classList.remove('is-open');
+      cuSessionsMenuState.anchorEl.setAttribute('aria-expanded', 'false');
+    }
+    cuSessionsMenuState.open = false;
+    cuSessionsMenuState.taskId = '';
+    cuSessionsMenuState.anchorEl = null;
+    cuSessionsMenuState.loading = false;
+    if (cuSessionsPopoverEl) {
+      cuSessionsPopoverEl.hidden = true;
+    }
+    if (restoreTerminalFocus && focusZone === 'terminal') {
+      requestAnimationFrame(() => activeTermPane()?.term?.focus?.());
+    }
+  }
+
+  function positionCuSessionsPopover() {
+    if (!cuSessionsPopoverEl || cuSessionsPopoverEl.hidden || !cuSessionsMenuState.anchorEl) return;
+    const anchorRect = cuSessionsMenuState.anchorEl.getBoundingClientRect();
+    const popRect = cuSessionsPopoverEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 8;
+
+    let left = anchorRect.right - popRect.width;
+    if (left < margin) left = margin;
+    if (left + popRect.width > vw - margin) left = Math.max(margin, vw - popRect.width - margin);
+
+    let top = anchorRect.bottom + 5;
+    if (top + popRect.height > vh - margin && anchorRect.top - popRect.height - 5 >= margin) {
+      top = anchorRect.top - popRect.height - 5;
+    }
+
+    cuSessionsPopoverEl.style.left = `${Math.round(left)}px`;
+    cuSessionsPopoverEl.style.top = `${Math.round(top)}px`;
+  }
+
+  function renderCuSessionsPopoverContent() {
+    const pop = ensureCuSessionsPopoverDom();
+    const taskId = cuSessionsMenuState.taskId;
+    const task = findClickUpTaskById(taskId);
+    const code = task ? task.customId || `#${task.id}` : taskId;
+    const sessions = cuState.claudeSessionsByTask.get(taskId) || [];
+
+    let bodyHtml = '';
+    if (cuSessionsMenuState.loading && sessions.length === 0) {
+      bodyHtml = `<div class="mdv-cu-sessions-empty">Buscando conversaciones de Claude…</div>`;
+    } else if (sessions.length === 0) {
+      bodyHtml = `<div class="mdv-cu-sessions-empty">No se encontraron conversaciones de Claude asociadas a <strong>${escapeHtmlText(code)}</strong>.</div>`;
+    } else {
+      bodyHtml = `<div class="mdv-cu-sessions-list">${sessions
+        .map((s, idx) => {
+          const relTime = s.updatedAt ? formatRelativeUpdated(String(s.updatedAt)) : '';
+          const msgCount = Number(s.messageCount || 0);
+          const msgLabel = msgCount > 0 ? `${msgCount} ${msgCount === 1 ? 'msg' : 'msgs'}` : '';
+          const shortId = String(s.sessionId || '').slice(0, 8);
+          const branchHtml = s.gitBranch
+            ? `<span class="mdv-cu-sess-pill is-branch">⎇ ${escapeHtmlText(s.gitBranch)}</span>`
+            : '';
+          const cwdHtml = s.displayCwd
+            ? `<span class="mdv-cu-sess-cwd" title="${escapeHtmlAttr(s.displayCwd)}">${escapeHtmlText(s.displayCwd)}</span>`
+            : '';
+          const subPromptHtml = s.lastPrompt
+            ? `<div class="mdv-cu-sess-sub">${escapeHtmlText(s.lastPrompt)}</div>`
+            : '';
+          return `
+            <button type="button" class="mdv-cu-sess-item" data-cu-resume-idx="${idx}" title="Abrir terminal con: claude --resume ${escapeHtmlAttr(s.sessionId)}">
+              <div class="mdv-cu-sess-title">${escapeHtmlText(s.title || 'Conversación de Claude')}</div>
+              ${subPromptHtml}
+              <div class="mdv-cu-sess-meta">
+                ${branchHtml}
+                ${cwdHtml}
+                ${msgLabel ? `<span>${escapeHtmlText(msgLabel)}</span>` : ''}
+                ${relTime ? `<span>${escapeHtmlText(relTime)}</span>` : ''}
+                <span class="mdv-cu-sess-id">#${escapeHtmlText(shortId)}</span>
+              </div>
+            </button>`;
+        })
+        .join('')}</div>`;
+    }
+
+    pop.innerHTML = `
+      <div class="mdv-pop-head">
+        <span>Claude --resume · ${escapeHtmlText(code)}</span>
+        <button type="button" class="mdv-pane-btn" data-cu-sessions-refresh title="Reescanear conversaciones de Claude">↻</button>
+      </div>
+      ${bodyHtml}
+    `;
+  }
+
+  async function toggleTaskClaudeSessionsMenu(taskId, anchorBtn) {
+    if (!taskId || !anchorBtn) return;
+    if (isCuSessionsMenuOpen() && cuSessionsMenuState.taskId === taskId) {
+      closeTaskClaudeSessionsMenu({ restoreTerminalFocus: false });
+      return;
+    }
+
+    closeTaskClaudeSessionsMenu({ restoreTerminalFocus: false });
+    closeWslMenu({ restoreTerminalFocus: false });
+    closeIbxMenu({ restoreTerminalFocus: false });
+    closeTermMoreMenu({ restoreTerminalFocus: false });
+    closeHomeMenu({ restoreTerminalFocus: false });
+    closeSettingsMenu({ restoreTerminalFocus: false });
+
+    const pop = ensureCuSessionsPopoverDom();
+    cuSessionsMenuState.open = true;
+    cuSessionsMenuState.taskId = taskId;
+    cuSessionsMenuState.anchorEl = anchorBtn;
+    cuSessionsMenuState.loading = true;
+    anchorBtn.classList.add('is-open');
+    anchorBtn.setAttribute('aria-expanded', 'true');
+
+    renderCuSessionsPopoverContent();
+    pop.hidden = false;
+    positionCuSessionsPopover();
+
+    const task = findClickUpTaskById(taskId);
+    if (task) {
+      await fetchTaskClaudeSessions([task]);
+    }
+    if (cuSessionsMenuState.open && cuSessionsMenuState.taskId === taskId) {
+      cuSessionsMenuState.loading = false;
+      renderCuSessionsPopoverContent();
+      positionCuSessionsPopover();
+    }
+  }
+
+  function resumeTaskClaudeSession(task, session) {
+    if (!task?.id || !session?.sessionId) return;
+    const rawSid = String(session.sessionId).trim();
+    if (!/^[A-Za-z0-9._-]+$/.test(rawSid)) {
+      showToast('ID de sesión de Claude inválido');
+      return;
+    }
+    closeTaskClaudeSessionsMenu({ restoreTerminalFocus: false });
+
+    const code = task.customId || `#${task.id}`;
+    const fallbackSpec = resolveTaskTerminalSpawnSpec();
+    const targetCwd = session.cwd || fallbackSpec.cwd;
+    const targetWsl = session.wslDistro || fallbackSpec.wslDistro;
+    const resumeCmd = `claude --resume "${rawSid}"`;
+
+    const existingPrimaryId = taskTerminals.get(task.id);
+    const hasPrimaryOpen = Boolean(existingPrimaryId && termPanes.has(existingPrimaryId));
+
+    const newPane = createTerminalPane({
+      cwd: targetCwd,
+      explicitCwd: Boolean(session.cwd),
+      wslDistro: targetWsl,
+      taskMeta: {
+        id: task.id,
+        code,
+        name: task.name || code,
+        url: task.url || '',
+        status: task.status || '',
+        statusColor: task.statusColor || ''
+      }
+    });
+
+    if (!hasPrimaryOpen) {
+      taskTerminals.set(task.id, newPane.id);
+    }
+    cuState.pinnedTasks.set(task.id, task);
+    attachPaneToTermTree(newPane);
+    updateZoneCounts();
+    newPane.boot();
+    newPane.runShellCommand(resumeCmd);
+    setFocusZone('terminal', newPane.id, false);
+    syncTaskCardAfterTermChange(task.id);
+    scheduleSaveWorkspaceState();
+    scheduleRefreshTaskWorktrees(25, { force: true });
+    showToast(`Claude --resume: ${session.title || rawSid.slice(0, 8)}`);
+  }
+
   function applyPaneTaskBadgeColor(pane) {
     const badgeEl = pane?.section?.querySelector('[data-pane-task-badge]');
     if (!badgeEl) return;
@@ -8683,6 +9139,7 @@
       }
 
       const closeCode = resolveTaskCloseCode(t);
+      const sessionsBtnHtml = renderTaskClaudeSessionsBtnHtml(t.id);
       const prRowsHtml = renderTaskPrsHtml(t.id);
       const isSel = idx === cuState.selectedIdx;
       const isTermFocused = Boolean(focusedTaskId && t.id === focusedTaskId);
@@ -8699,6 +9156,7 @@
             <button type="button" class="mdv-cu-task-id" data-cu-copy-id="${escapeHtmlText(t.customId || t.id)}" title="Clic para copiar ID">${escapeHtmlText(badgeCode)}</button>
             <span class="mdv-cu-focus-pill" data-cu-focus-pill${isTermFocused ? '' : ' hidden'} title="El terminal de esta tarea está actualmente en foco">◉ En foco</span>
             <div class="mdv-cu-term-wrap">
+              ${sessionsBtnHtml}
               <button type="button" class="mdv-cu-claude-btn" data-cu-close-task="${escapeHtmlText(t.id)}" title="Abrir Claude en terminal con: /close-task ${escapeHtmlText(closeCode)}">✦ /close-task</button>
               ${termBadgeHtml}
               <button type="button" class="mdv-pane-btn mdv-cu-open-btn" data-cu-open-url="${escapeHtmlText(t.url)}" title="Abrir tarea en ClickUp">↗</button>
@@ -8876,9 +9334,11 @@
       if (!silent || fetchSucceeded) {
         renderClickUpViewMode();
         renderClickUpTasksList();
-        fetchGitHubPrsForTasks(getActivePipelineTasks(), {
+        const activePipeline = getActivePipelineTasks();
+        fetchGitHubPrsForTasks(activePipeline, {
           refresh: Boolean(refreshMeta || refreshPrs || silent)
         });
+        fetchTaskClaudeSessions(activePipeline);
       }
     }
   }
@@ -9123,6 +9583,7 @@
         cuState.pinnedTasks.set(data.task.id, data.task);
         cuState.selectedIdx = 0;
         fetchGitHubPrsForTasks([data.task], { refresh: false });
+        fetchTaskClaudeSessions([data.task]);
         showToast(`Tarea encontrada: ${data.task.customId || '#' + data.task.id}`);
       } else if (announceNotFound) {
         showToast(`No se encontró la tarea "${token}" en ClickUp`);
@@ -9194,6 +9655,16 @@
   });
 
   cuTaskListEl?.addEventListener('click', async (e) => {
+    const sessionsBtn = e.target.closest('[data-cu-sessions-btn]');
+    if (sessionsBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const taskId = sessionsBtn.getAttribute('data-cu-sessions-btn');
+      if (taskId) {
+        await toggleTaskClaudeSessionsMenu(taskId, sessionsBtn);
+      }
+      return;
+    }
     const closeTaskBtn = e.target.closest('[data-cu-close-task]');
     if (closeTaskBtn) {
       e.stopPropagation();
