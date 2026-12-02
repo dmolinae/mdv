@@ -119,7 +119,10 @@
   const btnToggleSideZone = document.getElementById('mdv-toggle-side-zone');
   const btnTermV = document.getElementById('mdv-term-vertical');
   const btnTermH = document.getElementById('mdv-term-horizontal');
+  const uiScaleSelect = document.getElementById('mdv-ui-scale-select');
   const fontPtSelect = document.getElementById('mdv-font-pt-select');
+  const btnToggleMusicWidget = document.getElementById('mdv-toggle-music-widget');
+  const musicTogglePillEl = document.getElementById('mdv-music-toggle-pill');
   const btnSearch = document.getElementById('mdv-open-search');
   const btnHelp = document.getElementById('mdv-open-help');
   const btnCheckUpdates = document.getElementById('mdv-check-updates');
@@ -289,10 +292,16 @@
   const searchNextBtn = document.getElementById('mdv-search-next');
   const searchCloseBtn = document.getElementById('mdv-search-close');
 
-  // Vim HUD elements
+  // Vim HUD & Optional Music Widget elements
   const vimPosEl = document.getElementById('mdv-vim-pos');
   const vimKeysEl = document.getElementById('mdv-vim-keys');
   const vimToastEl = document.getElementById('mdv-vim-toast');
+  const musicWidgetEl = document.getElementById('mdv-music-widget');
+  const musicCollapseBtn = document.getElementById('mdv-music-collapse-btn');
+  const musicTitleEl = document.getElementById('mdv-music-title');
+  const musicArtistEl = document.getElementById('mdv-music-artist');
+  const musicHideBtn = document.getElementById('mdv-music-hide-btn');
+  const musicProgressBarEl = document.getElementById('mdv-music-progress-bar');
 
   const initCfg = window.__MDV_INITIAL__ || {};
   const isMacPlatform =
@@ -400,6 +409,31 @@
   let syncScroll = false;
   let isSyncingScroll = false;
   const FONT_PT_OPTIONS = [6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10, 10.5, 11, 11.5, 12, 13, 14, 15, 16, 18, 20];
+  const UI_SCALE_OPTIONS = [80, 85, 90, 95, 100, 105, 110, 115, 125, 135];
+
+  function snapToNearestUiScale(rawScale) {
+    const n = Number(rawScale);
+    if (!Number.isFinite(n) || n <= 0) return 100;
+    let best = UI_SCALE_OPTIONS[0];
+    let bestDiff = Math.abs(n - best);
+    for (const opt of UI_SCALE_OPTIONS) {
+      const d = Math.abs(n - opt);
+      if (d < bestDiff) {
+        best = opt;
+        bestDiff = d;
+      }
+    }
+    return best;
+  }
+
+  let uiScale = (() => {
+    const saved = localStorage.getItem('mdv-ui-scale');
+    if (saved != null && saved !== '') return snapToNearestUiScale(Number(saved));
+    if (typeof initCfg.defaultUiScale === 'number' && initCfg.defaultUiScale > 0) {
+      return snapToNearestUiScale(initCfg.defaultUiScale);
+    }
+    return 100;
+  })();
 
   function snapToNearestPt(rawPt) {
     const n = Number(rawPt);
@@ -933,6 +967,9 @@
       }
       if (kind === 'fontsize') {
         return `<span class="mdv-combobox-size-icon">T</span>`;
+      }
+      if (kind === 'uiscale') {
+        return `<span class="mdv-combobox-uiscale-icon">UI</span>`;
       }
       if (kind === 'wsl') {
         return `<span class="mdv-combobox-wsl-icon">&gt;_</span>`;
@@ -2469,6 +2506,7 @@
   });
 
   let wslCombobox = null;
+  let uiScaleCombobox = null;
   let fontPtCombobox = null;
   let termFontCombobox = null;
   let themeCombobox = null;
@@ -2551,6 +2589,23 @@
     return ptToCssPx(fontPt);
   }
 
+  function computeMarkdownArticlePx() {
+    return +(16 * (zoomPercent / 100)).toFixed(2);
+  }
+
+  function applyUiScale(nextScale, announce = true) {
+    uiScale = snapToNearestUiScale(nextScale);
+    document.documentElement.style.setProperty('--ui-scale', (uiScale / 100).toFixed(2));
+    if (uiScaleSelect) uiScaleSelect.value = String(uiScale);
+    uiScaleCombobox?.syncFromSelect();
+    localStorage.setItem('mdv-ui-scale', String(uiScale));
+    requestAnimationFrame(() => fitAllTerminals());
+    if (announce) {
+      savePrefs({ ui_scale: uiScale });
+      showToast(`Texto UI: ${uiScale}%`);
+    }
+  }
+
   function applyFontPt(nextPt, announce = true) {
     fontPt = snapToNearestPt(nextPt);
     zoomPercent = Math.round((fontPt / 11) * 100);
@@ -2559,8 +2614,9 @@
     localStorage.setItem('mdv-font-pt', String(fontPt));
     localStorage.setItem('mdv-zoom', String(zoomPercent));
 
+    const mdPx = computeMarkdownArticlePx();
     for (const mp of mdPanes.values()) {
-      mp.article.style.fontSize = `${zoomPercent}%`;
+      mp.article.style.fontSize = `${mdPx}px`;
     }
     const termPx = computeTermFontSize();
     for (const tp of termPanes.values()) {
@@ -2891,7 +2947,7 @@
     section.innerHTML = `
       ${buildPaneHeaderHtml(id, 'markdown', relPath || filePath.split('/').pop() || 'Markdown')}
       <div class="mdv-pane-scroller" data-overlayscrollbars-initialize>
-        <article class="mdv-article" style="font-size:${zoomPercent}%">${html}</article>
+        <article class="mdv-article" style="font-size:${computeMarkdownArticlePx()}px">${html}</article>
       </div>`;
 
     const scrollerHost = section.querySelector('.mdv-pane-scroller');
@@ -6163,6 +6219,18 @@
       selectWslDistro(e.target.value, { switchActivePane: true });
     });
   }
+  if (uiScaleSelect) uiScaleSelect.value = String(uiScale);
+  uiScaleCombobox = createMdvCombobox(uiScaleSelect, {
+    kind: 'uiscale',
+    searchable: false,
+    getDynamicHint(val) {
+      if (val === '80') return 'Compacto';
+      if (val === '100') return 'Normal';
+      if (val === '125') return 'Grande';
+      if (val === '135') return 'Extra';
+      return '';
+    }
+  });
   if (fontPtSelect) fontPtSelect.value = String(fontPt);
   fontPtCombobox = createMdvCombobox(fontPtSelect, {
     kind: 'fontsize',
@@ -6208,9 +6276,239 @@
       return '';
     }
   });
+  uiScaleSelect?.addEventListener('change', (e) => applyUiScale(Number(e.target.value), true));
   fontPtSelect?.addEventListener('change', (e) => applyFontPt(Number(e.target.value), true));
   termFontSelect?.addEventListener('change', (e) => applyTermFont(e.target.value, true));
   themeSelect?.addEventListener('change', (e) => applyTheme(e.target.value, true));
+
+  // =========================================================================
+  // OPTIONAL BOTTOM-RIGHT NOW-PLAYING MUSIC CONTROLS WIDGET
+  // =========================================================================
+  const musicState = {
+    enabled: (() => {
+      const saved = localStorage.getItem('mdv-music-widget');
+      if (saved === '1') return true;
+      if (saved === '0') return false;
+      return Boolean(initCfg.defaultMusicWidget);
+    })(),
+    collapsed: localStorage.getItem('mdv-music-collapsed') === '1',
+    playing: false,
+    status: 'stopped',
+    title: '',
+    artist: '',
+    album: '',
+    sourceApp: '',
+    positionSec: 0,
+    durationSec: 0,
+    lastSyncAt: 0
+  };
+  let musicPollTimer = 0;
+  let musicTickTimer = 0;
+  let musicPollInFlight = false;
+
+  function updateMusicProgressDom() {
+    if (!musicProgressBarEl) return;
+    const dur = musicState.durationSec;
+    if (!(dur > 0) || !musicState.title) {
+      musicProgressBarEl.style.width = '0%';
+      return;
+    }
+    let pos = musicState.positionSec;
+    if (musicState.playing && musicState.lastSyncAt > 0) {
+      pos += (Date.now() - musicState.lastSyncAt) / 1000;
+    }
+    const pct = Math.max(0, Math.min(100, (pos / dur) * 100));
+    musicProgressBarEl.style.width = `${pct.toFixed(1)}%`;
+  }
+
+  function renderNowPlayingState(data) {
+    if (!data || typeof data !== 'object') return;
+    musicState.playing = Boolean(data.playing);
+    musicState.status = String(data.status || (musicState.playing ? 'playing' : 'stopped'));
+    musicState.title = String(data.title || '').trim();
+    musicState.artist = String(data.artist || '').trim();
+    musicState.album = String(data.album || '').trim();
+    musicState.sourceApp = String(data.sourceApp || '').trim();
+    musicState.positionSec = Math.max(0, Number(data.positionSec || 0));
+    musicState.durationSec = Math.max(0, Number(data.durationSec || 0));
+    musicState.lastSyncAt = Date.now();
+
+    if (!musicWidgetEl) return;
+    const hasTrack = Boolean(musicState.title);
+    musicWidgetEl.classList.toggle('is-playing', musicState.playing);
+    musicWidgetEl.classList.toggle('has-track', hasTrack);
+
+    if (musicTitleEl) {
+      musicTitleEl.textContent = hasTrack ? musicState.title : 'Sin reproducción';
+    }
+    if (musicArtistEl) {
+      musicArtistEl.textContent = musicState.artist;
+      musicArtistEl.hidden = !hasTrack || !musicState.artist;
+    }
+
+    const tipParts = [];
+    if (hasTrack) {
+      tipParts.push(musicState.artist ? `${musicState.title} — ${musicState.artist}` : musicState.title);
+      if (musicState.album) tipParts.push(`Álbum: ${musicState.album}`);
+    } else {
+      tipParts.push('Sin pista activa detectada');
+    }
+    if (musicState.sourceApp) {
+      tipParts.push(`Fuente: ${musicState.sourceApp}`);
+    }
+    const fullTip = tipParts.join(' · ');
+    if (musicTitleEl) musicTitleEl.title = fullTip;
+    if (musicCollapseBtn) {
+      musicCollapseBtn.title = musicState.collapsed
+        ? `Expandir info (${fullTip})`
+        : `Minimizar a controles compactos (${fullTip})`;
+    }
+    updateMusicProgressDom();
+  }
+
+  async function pollNowPlaying() {
+    if (!musicState.enabled || document.visibilityState === 'hidden' || musicPollInFlight) return;
+    musicPollInFlight = true;
+    try {
+      const res = await fetch('/api/media/now-playing', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        renderNowPlayingState(data);
+      }
+    } catch {
+    } finally {
+      musicPollInFlight = false;
+    }
+  }
+
+  async function sendMusicControlAction(action) {
+    if (!action) return;
+    if (action === 'play_pause') {
+      musicState.playing = !musicState.playing;
+      musicState.lastSyncAt = Date.now();
+      musicWidgetEl?.classList.toggle('is-playing', musicState.playing);
+    }
+    try {
+      const res = await fetch('/api/media/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        renderNowPlayingState(data);
+      }
+    } catch {}
+    setTimeout(() => {
+      if (musicState.enabled) pollNowPlaying();
+    }, 450);
+  }
+
+  function stopMusicPolling() {
+    if (musicPollTimer) {
+      clearInterval(musicPollTimer);
+      musicPollTimer = 0;
+    }
+    if (musicTickTimer) {
+      clearInterval(musicTickTimer);
+      musicTickTimer = 0;
+    }
+  }
+
+  function startMusicPolling() {
+    stopMusicPolling();
+    if (!musicState.enabled) return;
+    pollNowPlaying();
+    musicPollTimer = setInterval(() => {
+      if (musicState.enabled && document.visibilityState !== 'hidden') {
+        pollNowPlaying();
+      }
+    }, 3200);
+    musicTickTimer = setInterval(() => {
+      if (musicState.enabled && musicState.playing && document.visibilityState !== 'hidden') {
+        updateMusicProgressDom();
+      }
+    }, 1000);
+  }
+
+  function syncMusicWidgetUi() {
+    document.body.classList.toggle('has-music-widget', musicState.enabled);
+    if (musicWidgetEl) {
+      musicWidgetEl.hidden = !musicState.enabled;
+      musicWidgetEl.classList.toggle('is-collapsed', musicState.collapsed);
+    }
+    if (btnToggleMusicWidget) {
+      btnToggleMusicWidget.setAttribute('aria-checked', musicState.enabled ? 'true' : 'false');
+    }
+    if (musicTogglePillEl) {
+      musicTogglePillEl.textContent = musicState.enabled ? 'On' : 'Off';
+      musicTogglePillEl.classList.toggle('is-on', musicState.enabled);
+    }
+  }
+
+  function setMusicWidgetEnabled(nextEnabled, { announce = true } = {}) {
+    musicState.enabled = Boolean(nextEnabled);
+    localStorage.setItem('mdv-music-widget', musicState.enabled ? '1' : '0');
+    syncMusicWidgetUi();
+    if (musicState.enabled) {
+      startMusicPolling();
+    } else {
+      stopMusicPolling();
+    }
+    if (announce) {
+      savePrefs({ music_widget: musicState.enabled });
+      showToast(
+        musicState.enabled
+          ? 'Controles de música activados'
+          : 'Controles de música ocultos (actívalos en ⚙)'
+      );
+    }
+  }
+
+  btnToggleMusicWidget?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMusicWidgetEnabled(!musicState.enabled, { announce: true });
+  });
+
+  musicCollapseBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    musicState.collapsed = !musicState.collapsed;
+    localStorage.setItem('mdv-music-collapsed', musicState.collapsed ? '1' : '0');
+    syncMusicWidgetUi();
+    renderNowPlayingState(musicState);
+    if (focusZone === 'terminal') {
+      requestAnimationFrame(() => activeTermPane()?.term?.focus?.());
+    }
+  });
+
+  musicHideBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMusicWidgetEnabled(false, { announce: true });
+    if (focusZone === 'terminal') {
+      requestAnimationFrame(() => activeTermPane()?.term?.focus?.());
+    }
+  });
+
+  musicWidgetEl?.addEventListener('click', (e) => {
+    const actBtn = e.target.closest('[data-music-action]');
+    if (!actBtn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const action = actBtn.getAttribute('data-music-action');
+    sendMusicControlAction(action);
+    if (focusZone === 'terminal') {
+      requestAnimationFrame(() => activeTermPane()?.term?.focus?.());
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && musicState.enabled) {
+      pollNowPlaying();
+    }
+  });
   let savedTreeFragment = null;
   let treeSearchTimer = null;
   let treeSearchAbort = null;
@@ -10567,7 +10865,12 @@
     rootTermPane.boot();
   }
 
+  applyUiScale(uiScale, false);
   applyFontPt(fontPt, false);
+  syncMusicWidgetUi();
+  if (musicState.enabled) {
+    startMusicPolling();
+  }
   initCarouselsForPane(rootMdPane);
   renderMermaidDiagrams(rootMdPane.article).then(() => initHorizontalBlockScrollbars(rootMdPane.article));
   initHorizontalBlockScrollbars(rootMdPane.article);

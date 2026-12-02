@@ -80,7 +80,8 @@
 }
 
 html {
-  font-size: 16px;
+  --ui-scale: 1;
+  font-size: calc(16px * var(--ui-scale, 1));
 }
 
 body {
@@ -93,7 +94,7 @@ body {
 }
 
 :root {
-  --topbar-h: 44px;
+  --topbar-h: calc(44px * var(--ui-scale, 1));
 }
 
 /* Topbar (Unified App Bar + Native Windows Titlebar) */
@@ -194,8 +195,8 @@ html.is-native-win .mdv-topbar {
 
 .mdv-tool-btn,
 .mdv-theme-select {
-  height: 30px;
-  padding: 0 10px;
+  height: calc(30px * var(--ui-scale, 1));
+  padding: 0 0.625rem;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
@@ -229,8 +230,8 @@ html.is-native-win .mdv-topbar {
 }
 
 .mdv-combobox-trigger {
-  height: 30px;
-  padding: 0 9px 0 9px;
+  height: calc(30px * var(--ui-scale, 1));
+  padding: 0 0.56rem;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
@@ -242,8 +243,8 @@ html.is-native-win .mdv-topbar {
   align-items: center;
   gap: 7px;
   cursor: pointer;
-  min-width: 136px;
-  max-width: 220px;
+  min-width: 8.5rem;
+  max-width: 14rem;
   outline: none;
   transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
 }
@@ -621,7 +622,7 @@ html.is-native-win .mdv-topbar {
   top: calc(100% + 7px);
   right: 0;
   z-index: 9500;
-  width: 268px;
+  width: min(calc(292px * var(--ui-scale, 1)), calc(100vw - 24px));
   padding: 9px;
   border-radius: 11px;
   background: var(--bg-surface);
@@ -653,7 +654,7 @@ html.is-native-win .mdv-topbar {
   font-weight: 600;
   color: var(--text-muted);
   white-space: nowrap;
-  flex: 0 0 56px;
+  flex: 0 0 4.35rem;
 }
 
 .mdv-settings-row .mdv-combobox {
@@ -675,8 +676,8 @@ html.is-native-win .mdv-topbar {
 
 .mdv-settings-action-btn {
   width: 100%;
-  height: 31px;
-  padding: 0 9px;
+  min-height: calc(31px * var(--ui-scale, 1));
+  padding: 0.2rem 0.56rem;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
@@ -687,8 +688,35 @@ html.is-native-win .mdv-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.mdv-settings-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.2rem;
+  padding: 0.1rem 0.48rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.mdv-settings-switch-pill.is-on {
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+[data-theme="light"] .mdv-settings-switch-pill.is-on {
+  color: #047857;
 }
 
 .mdv-settings-action-btn:hover {
@@ -1053,33 +1081,33 @@ body.wide-mode .mdv-article {
 }
 
 h1.mdv-heading {
-  font-size: 2.1rem;
+  font-size: 2.1em;
   font-weight: 750;
   letter-spacing: -0.02em;
-  margin: 0 0 1.1rem;
-  padding-bottom: 0.55rem;
+  margin: 0 0 1.1em;
+  padding-bottom: 0.45em;
   border-bottom: 1px solid var(--border-subtle);
 }
 
 h2.mdv-heading {
-  font-size: 1.48rem;
+  font-size: 1.48em;
   font-weight: 700;
   letter-spacing: -0.015em;
-  margin: 2.3rem 0 0.85rem;
-  padding-bottom: 0.35rem;
+  margin: 1.9em 0 0.75em;
+  padding-bottom: 0.3em;
   border-bottom: 1px solid var(--border-subtle);
 }
 
 h3.mdv-heading {
-  font-size: 1.18rem;
+  font-size: 1.18em;
   font-weight: 650;
-  margin: 1.75rem 0 0.6rem;
+  margin: 1.5em 0 0.55em;
 }
 
 h4.mdv-heading {
-  font-size: 1.02rem;
+  font-size: 1.02em;
   font-weight: 650;
-  margin: 1.35rem 0 0.5rem;
+  margin: 1.25em 0 0.45em;
 }
 
 .mdv-anchor {
@@ -2061,7 +2089,7 @@ html, body {
 
 .mdv-pane-bar {
   display: none;
-  height: 34px;
+  min-height: calc(34px * var(--ui-scale, 1));
   padding: 0 12px;
   align-items: center;
   justify-content: space-between;
@@ -2116,8 +2144,8 @@ html, body {
 }
 
 .mdv-pane-btn {
-  height: 22px;
-  padding: 0 7px;
+  min-height: calc(22px * var(--ui-scale, 1));
+  padding: 0 0.44rem;
   border-radius: 5px;
   border: 1px solid var(--border-subtle);
   background: transparent;
@@ -2368,8 +2396,8 @@ html, body {
   border: none;
   border-right: 1px solid var(--border-subtle);
   border-radius: 0;
-  height: 30px;
-  padding: 0 8px;
+  height: calc(30px * var(--ui-scale, 1));
+  padding: 0 0.5rem;
   background: transparent;
 }
 
@@ -3244,8 +3272,8 @@ body.hide-toc #mdv-tab-markdown > .mdv-sidebar-toc {
 }
 
 .mdv-cu-subtab {
-  height: 27px;
-  padding: 0 9px;
+  min-height: calc(27px * var(--ui-scale, 1));
+  padding: 0 0.58rem;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
@@ -3380,6 +3408,10 @@ body.hide-toc #mdv-tab-markdown > .mdv-sidebar-toc {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+body.has-music-widget .mdv-cu-task-list {
+  padding-bottom: 3.4rem;
 }
 
 .mdv-cu-status-group {
@@ -5089,4 +5121,254 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* ============================================================================
+   UI Scale Combobox Lead Icon & Bottom-Right Optional Now-Playing Music Widget
+   ============================================================================ */
+.mdv-combobox-uiscale-icon {
+  font-size: 0.69rem;
+  font-weight: 750;
+  letter-spacing: -0.03em;
+  color: var(--accent);
+  line-height: 1;
+}
+
+.mdv-music-widget {
+  pointer-events: auto;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  height: calc(31px * var(--ui-scale, 1));
+  padding: 0 0.42rem 0 0.48rem;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--bg-elevated) 93%, var(--bg-surface));
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34);
+  color: var(--text-primary);
+  overflow: hidden;
+  user-select: none;
+  max-width: min(26rem, calc(100vw - 6.5rem));
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+[data-theme="light"] .mdv-music-widget {
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.13);
+}
+
+.mdv-music-widget[hidden] {
+  display: none !important;
+}
+
+.mdv-music-widget.is-playing {
+  border-color: color-mix(in srgb, #10b981 42%, var(--border-strong));
+}
+
+.mdv-music-eq-btn {
+  width: 1.35rem;
+  height: 1.35rem;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.mdv-music-eq-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-heading);
+}
+
+.mdv-music-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+}
+
+.mdv-music-eq i {
+  display: block;
+  width: 2.5px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--text-muted);
+  transition: height 0.18s ease, background 0.18s ease;
+}
+
+.mdv-music-eq i.b2 {
+  height: 7px;
+}
+
+.mdv-music-widget.is-playing .mdv-music-eq i {
+  background: #10b981;
+  animation: mdvEqBounce 0.9s ease-in-out infinite;
+}
+
+.mdv-music-widget.is-playing .mdv-music-eq i.b1 {
+  animation-duration: 0.78s;
+}
+.mdv-music-widget.is-playing .mdv-music-eq i.b2 {
+  animation-duration: 0.62s;
+  animation-delay: 0.15s;
+}
+.mdv-music-widget.is-playing .mdv-music-eq i.b3 {
+  animation-duration: 0.86s;
+  animation-delay: 0.28s;
+}
+
+@keyframes mdvEqBounce {
+  0%, 100% { height: 3px; }
+  50% { height: 11px; }
+}
+
+.mdv-music-meta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  min-width: 0;
+  max-width: 14.5rem;
+  overflow: hidden;
+  font-size: 0.75rem;
+}
+
+.mdv-music-widget.is-collapsed .mdv-music-meta {
+  display: none;
+}
+
+.mdv-music-title {
+  font-weight: 650;
+  color: var(--text-heading);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 9.8rem;
+}
+
+.mdv-music-widget:not(.has-track) .mdv-music-title {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.mdv-music-artist {
+  color: var(--text-muted);
+  font-size: 0.71rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 6.5rem;
+}
+
+.mdv-music-artist[hidden] {
+  display: none !important;
+}
+
+.mdv-music-artist::before {
+  content: "· ";
+  opacity: 0.65;
+}
+
+.mdv-music-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.mdv-music-btn {
+  width: calc(23px * var(--ui-scale, 1));
+  height: calc(23px * var(--ui-scale, 1));
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+
+.mdv-music-btn:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.mdv-music-btn:active {
+  transform: scale(0.92);
+}
+
+.mdv-music-btn.is-play {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mdv-music-btn.is-play:hover {
+  border-color: var(--accent);
+}
+
+.mdv-music-btn svg {
+  width: 0.76rem;
+  height: 0.76rem;
+}
+
+.mdv-music-icon-pause {
+  display: none;
+}
+
+.mdv-music-widget.is-playing .mdv-music-icon-play {
+  display: none;
+}
+
+.mdv-music-widget.is-playing .mdv-music-icon-pause {
+  display: block;
+}
+
+.mdv-music-close-btn {
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.66rem;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.mdv-music-close-btn:hover {
+  opacity: 1;
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.mdv-music-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: transparent;
+  pointer-events: none;
+}
+
+.mdv-music-progress > span {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--accent), #10b981);
+  transition: width 0.35s linear;
 }

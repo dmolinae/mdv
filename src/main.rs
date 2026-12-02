@@ -7,6 +7,7 @@ mod clickup;
 mod github;
 mod instabox;
 mod markdown;
+mod media;
 mod pty;
 mod updater;
 #[cfg(target_os = "macos")]
@@ -146,10 +147,14 @@ pub(crate) struct UserConfig {
     pub wide: bool,
     #[serde(default = "default_zoom")]
     pub zoom: u32,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: u32,
     #[serde(default = "default_font_pt")]
     pub font_pt: f32,
     #[serde(default = "default_term_font")]
     pub term_font: String,
+    #[serde(default)]
+    pub music_widget: bool,
     #[serde(default)]
     pub wsl_distro: String,
     #[serde(default)]
@@ -169,6 +174,9 @@ fn default_theme() -> String {
 fn default_zoom() -> u32 {
     100
 }
+fn default_ui_scale() -> u32 {
+    100
+}
 fn default_font_pt() -> f32 {
     11.0
 }
@@ -183,8 +191,10 @@ impl Default for UserConfig {
             theme: default_theme(),
             wide: false,
             zoom: 100,
+            ui_scale: default_ui_scale(),
             font_pt: default_font_pt(),
             term_font: default_term_font(),
+            music_widget: false,
             wsl_distro: String::new(),
             last_home: String::new(),
             clickup: clickup::ClickUpConfig::default(),
@@ -640,6 +650,7 @@ pub(crate) struct AppState {
     pub(crate) github: github::GitHubRuntime,
     pub(crate) updater: updater::UpdaterRuntime,
     pub(crate) browsers: browsers::BrowserRuntime,
+    pub(crate) media_mgr: Arc<media::MediaManager>,
     pub(crate) pty_mgr: Arc<pty::PtyManager>,
     pub(crate) instabox_mgr: Arc<instabox::InstaboxManager>,
 }
@@ -941,8 +952,10 @@ fn build_html_shell(
         "dirMode": effective_dir_mode,
         "defaultTheme": state.default_theme,
         "defaultZoom": user_cfg.zoom,
+        "defaultUiScale": user_cfg.ui_scale,
         "defaultFontPt": user_cfg.font_pt,
         "defaultTermFont": user_cfg.term_font,
+        "defaultMusicWidget": user_cfg.music_widget,
         "maximized": user_cfg.maximized,
         "savedWorkspaceState": enriched_saved_ws,
         "livePtySessions": live_ptys,
@@ -983,9 +996,12 @@ fn build_html_shell(
         ""
     };
 
+    let clamped_ui_scale = user_cfg.ui_scale.clamp(80, 140);
+    let ui_scale_css = format!("{:.2}", (clamped_ui_scale as f32) / 100.0);
+
     format!(
         r#"<!DOCTYPE html>
-<html lang="es" data-theme="{theme}"{html_win_cls}{html_win_max}>
+<html lang="es" data-theme="{theme}" style="--ui-scale:{ui_scale_css}"{html_win_cls}{html_win_max}>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -999,7 +1015,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.36.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.37.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1096,8 +1112,24 @@ fn build_html_shell(
           </div>
 
           <div class="mdv-settings-row">
+            <span class="mdv-settings-label">Texto UI</span>
+            <select id="mdv-ui-scale-select" class="mdv-theme-select" aria-label="Tamaño de texto de la interfaz" title="Escala del tamaño de texto de la interfaz">
+              <option value="80">80%</option>
+              <option value="85">85%</option>
+              <option value="90">90%</option>
+              <option value="95">95%</option>
+              <option value="100" selected>100%</option>
+              <option value="105">105%</option>
+              <option value="110">110%</option>
+              <option value="115">115%</option>
+              <option value="125">125%</option>
+              <option value="135">135%</option>
+            </select>
+          </div>
+
+          <div class="mdv-settings-row">
             <span class="mdv-settings-label">Tamaño</span>
-            <select id="mdv-font-pt-select" class="mdv-theme-select" aria-label="Tamaño de letra (pt)" title="Tamaño de letra en pt (- / + / 0)">
+            <select id="mdv-font-pt-select" class="mdv-theme-select" aria-label="Tamaño de letra de terminal y Markdown (pt)" title="Tamaño de letra de terminal y Markdown en pt (- / + / 0)">
               <option value="6">6 pt</option>
               <option value="6.5">6.5 pt</option>
               <option value="7">7 pt</option>
@@ -1152,6 +1184,11 @@ fn build_html_shell(
           </div>
 
           <div class="mdv-settings-divider"></div>
+
+          <button type="button" id="mdv-toggle-music-widget" class="mdv-settings-action-btn" role="switch" aria-checked="false" title="Mostrar u ocultar controles de la música actual abajo a la derecha">
+            <span>Controles de música</span>
+            <span id="mdv-music-toggle-pill" class="mdv-settings-switch-pill">Off</span>
+          </button>
 
           <button type="button" id="mdv-check-updates" class="mdv-settings-action-btn" title="Buscar actualizaciones en GitHub Releases">
             <span id="mdv-check-updates-label">Buscar actualizaciones</span>
@@ -1368,6 +1405,31 @@ fn build_html_shell(
   <div class="mdv-vim-hud">
     <span id="mdv-vim-toast" class="mdv-vim-toast" hidden></span>
     <span id="mdv-vim-keys" class="mdv-vim-keys" hidden></span>
+    <section id="mdv-music-widget" class="mdv-music-widget" hidden aria-label="Controles de música actual">
+      <button type="button" id="mdv-music-collapse-btn" class="mdv-music-eq-btn" title="Minimizar o expandir info de canción">
+        <span class="mdv-music-eq" aria-hidden="true">
+          <i class="b1"></i><i class="b2"></i><i class="b3"></i>
+        </span>
+      </button>
+      <div id="mdv-music-meta" class="mdv-music-meta">
+        <span id="mdv-music-title" class="mdv-music-title">Sin reproducción</span>
+        <span id="mdv-music-artist" class="mdv-music-artist" hidden></span>
+      </div>
+      <div class="mdv-music-controls" role="group" aria-label="Reproducción">
+        <button type="button" class="mdv-music-btn" data-music-action="prev" title="Canción anterior" aria-label="Anterior">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M3 3.2a.75.75 0 0 1 1.5 0v4.02l6.9-4.14A.75.75 0 0 1 12.5 3.72v8.56a.75.75 0 0 1-1.1.64L4.5 8.78v4.02a.75.75 0 0 1-1.5 0V3.2Z"/></svg>
+        </button>
+        <button type="button" id="mdv-music-play-btn" class="mdv-music-btn is-play" data-music-action="play_pause" title="Reproducir / Pausar" aria-label="Reproducir o pausar">
+          <svg class="mdv-music-icon-play" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4.5 2.9a.8.8 0 0 1 1.22-.68l7.4 4.6a.8.8 0 0 1 0 1.36l-7.4 4.6a.8.8 0 0 1-1.22-.68V2.9Z"/></svg>
+          <svg class="mdv-music-icon-pause" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4.2 2.8h2.6a.6.6 0 0 1 .6.6v9.2a.6.6 0 0 1-.6.6H4.2a.6.6 0 0 1-.6-.6V3.4a.6.6 0 0 1 .6-.6Zm5 0h2.6a.6.6 0 0 1 .6.6v9.2a.6.6 0 0 1-.6.6H9.2a.6.6 0 0 1-.6-.6V3.4a.6.6 0 0 1 .6-.6Z"/></svg>
+        </button>
+        <button type="button" class="mdv-music-btn" data-music-action="next" title="Siguiente canción" aria-label="Siguiente">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M13 3.2a.75.75 0 0 0-1.5 0v4.02L4.6 3.08A.75.75 0 0 0 3.5 3.72v8.56a.75.75 0 0 0 1.1.64l6.9-4.14v4.02a.75.75 0 0 0 1.5 0V3.2Z"/></svg>
+        </button>
+      </div>
+      <button type="button" id="mdv-music-hide-btn" class="mdv-music-close-btn" title="Ocultar controles de música (activar en ⚙)" aria-label="Ocultar controles de música">✕</button>
+      <div class="mdv-music-progress" aria-hidden="true"><span id="mdv-music-progress-bar"></span></div>
+    </section>
     <span id="mdv-vim-pos" class="mdv-vim-pos">TERM</span>
   </div>
 
@@ -1388,10 +1450,11 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.36.0"></script>
+  <script src="/assets/app.js?v=2.37.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
+        ui_scale_css = ui_scale_css,
         html_win_cls = html_win_cls,
         html_win_max = html_win_max,
         title = workspace::escape_html_attr(&page_title),
@@ -2284,7 +2347,10 @@ async fn api_prefs_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let saved = save_user_config(patch);
+    let saved = save_user_config(patch.clone());
+    if patch.get("music_widget").and_then(|v| v.as_bool()) == Some(false) {
+        state.media_mgr.shutdown();
+    }
     if let Some(distro) = new_wsl {
         state.pty_mgr.schedule_prewarm(
             state.workspace_dir(),
@@ -2312,6 +2378,7 @@ async fn api_health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
 
 async fn api_daemon_stop_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     state.pty_mgr.kill_all();
+    state.media_mgr.shutdown();
     state.instabox_mgr.shutdown_all();
     remove_daemon_info(&state.local_launch_dir);
     let st = Arc::clone(&state);
@@ -3864,6 +3931,7 @@ fn main() {
             github: github::GitHubRuntime::default(),
             updater: updater::UpdaterRuntime::default(),
             browsers: browsers::BrowserRuntime::default(),
+            media_mgr: Arc::new(media::MediaManager::default()),
             pty_mgr: Arc::new(pty::PtyManager::default()),
             instabox_mgr,
         });
@@ -3990,6 +4058,8 @@ fn main() {
             .route("/api/open-external", post(api_open_external_handler))
             .route("/api/browsers", get(browsers::api_list_browsers_handler))
             .route("/api/open-browser", post(browsers::api_open_in_browser_handler))
+            .route("/api/media/now-playing", get(media::api_media_now_playing_handler))
+            .route("/api/media/control", post(media::api_media_control_handler))
             .route("/api/clickup/status", get(clickup::api_clickup_status_handler))
             .route("/api/clickup/connect", post(clickup::api_clickup_connect_handler))
             .route("/api/clickup/disconnect", post(clickup::api_clickup_disconnect_handler))
