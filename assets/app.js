@@ -2675,12 +2675,67 @@
     showToast(wide ? 'Ancho: expandido' : 'Ancho: lectura');
   }
 
-  function fitAllTerminals() {
+  function fitAllTerminals(forceSend = false) {
     for (const tp of termPanes.values()) {
       if (zoomedTermPaneId && tp.id !== zoomedTermPaneId) continue;
-      tp.fitTerminal?.();
+      tp.fitTerminal?.(forceSend);
     }
   }
+
+  let lastTermWakeRecoveryAt = 0;
+  let lastTermWatchdogWall = Date.now();
+  let termWatchdogTick = 0;
+
+  function recoverAllTerminals({ afterWake = false } = {}) {
+    const now = Date.now();
+    if (!afterWake && now - lastTermWakeRecoveryAt < 600) return;
+    lastTermWakeRecoveryAt = now;
+    for (const tp of termPanes.values()) {
+      tp.ensureHealthyConnection?.({ afterWake });
+    }
+    if (document.visibilityState !== 'hidden') {
+      requestAnimationFrame(() => {
+        fitAllTerminals(afterWake);
+      });
+    }
+  }
+
+  setInterval(() => {
+    const now = Date.now();
+    const wallElapsed = now - lastTermWatchdogWall;
+    lastTermWatchdogWall = now;
+    termWatchdogTick = (termWatchdogTick + 1) >>> 0;
+
+    // Detect OS sleep / hibernate / VM suspend (5s interval jumped > 13s)
+    if (wallElapsed > 13000) {
+      recoverAllTerminals({ afterWake: true });
+      return;
+    }
+    if (document.visibilityState !== 'hidden' && termWatchdogTick % 4 === 0) {
+      for (const tp of termPanes.values()) {
+        tp.ensureHealthyConnection?.({ afterWake: false });
+      }
+    }
+  }, 5000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const slept = Date.now() - lastTermWatchdogWall > 10000;
+      lastTermWatchdogWall = Date.now();
+      recoverAllTerminals({ afterWake: slept });
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (document.visibilityState !== 'hidden') {
+      recoverAllTerminals({ afterWake: false });
+    }
+  });
+  window.addEventListener('pageshow', () => {
+    recoverAllTerminals({ afterWake: true });
+  });
+  window.addEventListener('online', () => {
+    recoverAllTerminals({ afterWake: true });
+  });
 
   // Draggable Main Resizer between [Principal Terminal Zone] (Left) and [Side Tab Panel] (Right)
   const savedSideWidth = localStorage.getItem('mdv-side-width');
@@ -3740,6 +3795,22 @@
       fireRedraw(0, bufferService.rows - 1);
     });
 
+    const onCanvasContextLost = (ev) => {
+      try { ev.preventDefault(); } catch {}
+      clearAtlas();
+    };
+    const onCanvasContextRestored = () => {
+      if (isDisposed) return;
+      clearAtlas();
+      updateDimensions();
+      renderRows(0, bufferService.rows - 1);
+      fireRedraw(0, bufferService.rows - 1);
+    };
+    canvas.addEventListener('contextlost', onCanvasContextLost);
+    canvas.addEventListener('contextrestored', onCanvasContextRestored);
+    atlasCanvas.addEventListener('contextlost', onCanvasContextLost);
+    atlasCanvas.addEventListener('contextrestored', onCanvasContextRestored);
+
     updateDimensions();
     screenEl.appendChild(canvas);
 
@@ -3791,6 +3862,12 @@
       clearTextureAtlas() {
         clearAtlas();
       },
+      forceRepaint() {
+        if (isDisposed) return;
+        updateDimensions();
+        renderRows(0, bufferService.rows - 1);
+        fireRedraw(0, bufferService.rows - 1);
+      },
       clear() {
         ctx.fillStyle = themeService.colors.background.css;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -3800,6 +3877,10 @@
         isDisposed = true;
         clearInterval(blinkTimer);
         redrawListeners.clear();
+        canvas.removeEventListener('contextlost', onCanvasContextLost);
+        canvas.removeEventListener('contextrestored', onCanvasContextRestored);
+        atlasCanvas.removeEventListener('contextlost', onCanvasContextLost);
+        atlasCanvas.removeEventListener('contextrestored', onCanvasContextRestored);
         for (const d of disposables) {
           try { d.dispose(); } catch {}
         }
@@ -3996,6 +4077,7 @@
     }
 
     let ws = null;
+    let fastRenderer = null;
     let connectShellFn = null;
     let resizeObserver = null;
     let resizeRaf = 0;
@@ -4004,27 +4086,56 @@
     let disposed = false;
     let shellReady = false;
     let readyTimer = null;
+    let connectSeq = 0;
+    let reconnectTimer = 0;
+    let reconnectAttempts = 0;
+    let intentionalExit = false;
+    let pongDeadlineTimer = 0;
+    let connectedAt = 0;
+    let hadUserInputOnConn = false;
+    let retriedFallbackCwd = false;
     const pendingCommands = [];
+    const startupAutoCommands = [];
 
-    // Per-pane RAF output coalescer: small interactive echoes write immediately,
-    // heavy TUI/log bursts coalesce to 1 merged Uint8Array per animation frame!
+    // Per-pane RAF + fallback timer output coalescer: small interactive echoes write immediately,
+    // heavy TUI/log bursts coalesce per frame, and setTimeout(32ms) prevents freezes when RAF is throttled!
+    const MAX_QUEUED_WRITE_BYTES = 4 * 1024 * 1024;
     let writeQueue = [];
     let writeQueueBytes = 0;
     let writeRaf = 0;
+    let writeFallbackTimer = 0;
     let expectingReplayBinary = false;
     let activeReplayWrites = 0;
 
-    const clearPendingWriteQueue = () => {
-      writeQueue = [];
-      writeQueueBytes = 0;
+    const cancelScheduledWriteFlush = () => {
       if (writeRaf) {
         cancelAnimationFrame(writeRaf);
         writeRaf = 0;
       }
+      if (writeFallbackTimer) {
+        clearTimeout(writeFallbackTimer);
+        writeFallbackTimer = 0;
+      }
+    };
+
+    const clearPendingWriteQueue = () => {
+      writeQueue = [];
+      writeQueueBytes = 0;
+      activeReplayWrites = 0;
+      cancelScheduledWriteFlush();
+    };
+
+    const scheduleWriteFlush = () => {
+      if (!writeRaf) {
+        writeRaf = requestAnimationFrame(flushWriteQueue);
+      }
+      if (!writeFallbackTimer) {
+        writeFallbackTimer = setTimeout(flushWriteQueue, 32);
+      }
     };
 
     const flushWriteQueue = () => {
-      writeRaf = 0;
+      cancelScheduledWriteFlush();
       if (disposed || !term || writeQueue.length === 0) {
         writeQueue = [];
         writeQueueBytes = 0;
@@ -4046,7 +4157,7 @@
         takeCount++;
       }
       const chunks = writeQueue.splice(0, takeCount);
-      writeQueueBytes -= takeBytes;
+      writeQueueBytes = Math.max(0, writeQueueBytes - takeBytes);
       if (chunks.length === 1) {
         term.write(chunks[0]);
       } else {
@@ -4059,7 +4170,7 @@
         term.write(merged);
       }
       if (writeQueue.length > 0) {
-        writeRaf = requestAnimationFrame(flushWriteQueue);
+        scheduleWriteFlush();
       }
     };
 
@@ -4069,27 +4180,51 @@
       if (u8.byteLength === 0) return;
       if (isReplayChunk) {
         if (writeQueue.length > 0) {
-          if (writeRaf) {
-            cancelAnimationFrame(writeRaf);
-            writeRaf = 0;
-          }
           flushWriteQueue();
         }
         activeReplayWrites++;
-        term.write(u8, () => {
+        let finished = false;
+        const finishReplay = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(replayGuard);
           activeReplayWrites = Math.max(0, activeReplayWrites - 1);
-        });
+        };
+        const replayGuard = setTimeout(finishReplay, 450);
+        term.write(u8, finishReplay);
         return;
       }
       // Instant fast-path for interactive keystroke echo (< 512 bytes when queue is idle)
-      if (!writeRaf && writeQueue.length === 0 && u8.byteLength <= 512) {
+      if (!writeRaf && !writeFallbackTimer && writeQueue.length === 0 && u8.byteLength <= 512) {
         term.write(u8);
         return;
       }
+      if (writeQueueBytes + u8.byteLength > MAX_QUEUED_WRITE_BYTES) {
+        while (writeQueue.length > 0 && writeQueueBytes + u8.byteLength > MAX_QUEUED_WRITE_BYTES) {
+          const dropped = writeQueue.shift();
+          writeQueueBytes = Math.max(0, writeQueueBytes - (dropped?.byteLength || 0));
+        }
+      }
       writeQueue.push(u8);
       writeQueueBytes += u8.byteLength;
-      if (!writeRaf) {
-        writeRaf = requestAnimationFrame(flushWriteQueue);
+      scheduleWriteFlush();
+    };
+
+    const closeCurrentSocket = () => {
+      if (pongDeadlineTimer) {
+        clearTimeout(pongDeadlineTimer);
+        pongDeadlineTimer = 0;
+      }
+      if (ws) {
+        const prev = ws;
+        ws = null;
+        try {
+          prev.onopen = null;
+          prev.onmessage = null;
+          prev.onerror = null;
+          prev.onclose = null;
+          prev.close();
+        } catch {}
       }
     };
 
@@ -4171,17 +4306,12 @@
           pane.titleEl.textContent = `WSL (${dirName})`;
         }
         clearTimeout(readyTimer);
+        clearTimeout(reconnectTimer);
+        reconnectTimer = 0;
+        intentionalExit = true;
+        connectSeq++;
         shellReady = false;
-        if (ws) {
-          try {
-            ws.onopen = null;
-            ws.onmessage = null;
-            ws.onerror = null;
-            ws.onclose = null;
-            ws.close();
-          } catch {}
-          ws = null;
-        }
+        closeCurrentSocket();
         await fetch('/api/pty/kill', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -4190,7 +4320,7 @@
         if (disposed) return;
         clearPendingWriteQueue();
         term?.reset?.();
-        connectShellFn?.();
+        connectShellFn?.({ isReconnect: false });
         if (!pane.isHidden) {
           requestAnimationFrame(() => term?.focus?.());
         }
@@ -4200,11 +4330,67 @@
           clearPendingWriteQueue();
         }
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'pause', paused: Boolean(paused) }));
+          try {
+            ws.send(JSON.stringify({ type: 'pause', paused: Boolean(paused) }));
+          } catch {}
+        }
+      },
+      refreshCanvas() {
+        if (disposed || pane.isHidden || !term?.element) return;
+        try {
+          term._core?._charSizeService?.measure?.();
+          fastRenderer?.forceRepaint?.();
+        } catch {}
+      },
+      ensureHealthyConnection({ afterWake = false, forceSync = false } = {}) {
+        if (disposed || !connectShellFn) return;
+        if (!pane.isHidden && writeQueue.length > 0) {
+          flushWriteQueue();
+        }
+        if (!pane.isHidden) {
+          pane.refreshCanvas();
+          pane.fitTerminal(afterWake);
+        }
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          reconnectAttempts = 0;
+          connectShellFn({ isReconnect: true });
+          return;
+        }
+        if (ws.readyState === WebSocket.CONNECTING) {
+          if (Date.now() - connectedAt > 4500) {
+            reconnectAttempts = 0;
+            connectShellFn({ isReconnect: true });
+          }
+          return;
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'ping' }));
+            if (forceSync && !pane.isHidden) {
+              ws.send(JSON.stringify({ type: 'sync' }));
+            }
+          } catch {
+            reconnectAttempts = 0;
+            connectShellFn({ isReconnect: true });
+            return;
+          }
+          if (!pongDeadlineTimer) {
+            const expectedWs = ws;
+            pongDeadlineTimer = setTimeout(() => {
+              pongDeadlineTimer = 0;
+              if (!disposed && ws === expectedWs) {
+                reconnectAttempts = 0;
+                connectShellFn({ isReconnect: true });
+              }
+            }, 2800);
+          }
         }
       },
       runShellCommand(cmdLine) {
         if (!cmdLine) return;
+        if (!hadUserInputOnConn && startupAutoCommands.length < 4) {
+          startupAutoCommands.push(cmdLine);
+        }
         if (shellReady && ws && ws.readyState === WebSocket.OPEN) {
           pane.fitTerminal();
           sendRawInput(`${cmdLine}\r`);
@@ -4233,13 +4419,13 @@
         if (term._core?._onWillOpen?.event) {
           const once = term._core._onWillOpen.event(() => {
             try { once?.dispose?.(); } catch {}
-            try { attachFastCanvasRenderer(term); } catch {}
+            try { fastRenderer = attachFastCanvasRenderer(term); } catch {}
           });
         }
 
         term.open(mountEl);
         if (!mountEl.querySelector('.mdv-fast-canvas')) {
-          try { attachFastCanvasRenderer(term); } catch {}
+          try { fastRenderer = attachFastCanvasRenderer(term); } catch {}
         }
         registerTerminalLinkProvider(term);
 
@@ -4385,8 +4571,12 @@
           return true;
         });
 
-        const connectShell = () => {
+        const connectShell = ({ isReconnect = false } = {}) => {
           if (disposed) return;
+          clearTimeout(reconnectTimer);
+          reconnectTimer = 0;
+          closeCurrentSocket();
+
           if (!pane.isHidden) {
             pane.fitTerminal();
           }
@@ -4411,16 +4601,37 @@
           if (taskMeta?.name) qp.set('task_name', taskMeta.name);
           if (taskMeta?.url) qp.set('task_url', taskMeta.url);
 
+          const mySeq = ++connectSeq;
           const wsUrl = `${proto}//${location.host}/ws/pty?${qp.toString()}`;
+          intentionalExit = false;
           shellReady = false;
+          expectingReplayBinary = false;
           lastSentCols = 0;
           lastSentRows = 0;
+          connectedAt = Date.now();
+          hadUserInputOnConn = false;
           clearTimeout(readyTimer);
-          ws = new WebSocket(wsUrl);
-          ws.binaryType = 'arraybuffer';
 
-          ws.onopen = () => {
+          let socket;
+          try {
+            socket = new WebSocket(wsUrl);
+            socket.binaryType = 'arraybuffer';
+          } catch {
+            const delay = Math.min(2500, 220 * Math.pow(2, Math.min(reconnectAttempts, 4)));
+            reconnectAttempts++;
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = 0;
+              connectShell({ isReconnect: true });
+            }, delay);
+            return;
+          }
+          ws = socket;
+
+          socket.onopen = () => {
+            if (mySeq !== connectSeq || disposed) return;
+            reconnectAttempts = 0;
             readyTimer = setTimeout(() => {
+              if (mySeq !== connectSeq || disposed) return;
               if (!shellReady) {
                 shellReady = true;
                 flushPendingCommands();
@@ -4433,11 +4644,16 @@
             if (pane.dedicatedInstabox) return;
             clearTimeout(ibxScanTimer);
             ibxScanTimer = setTimeout(() => {
-              if (!disposed) scanXtermBufferForInstabox(pane, ws);
+              if (!disposed && mySeq === connectSeq) scanXtermBufferForInstabox(pane, socket);
             }, delayMs);
           };
 
-          ws.onmessage = (ev) => {
+          socket.onmessage = (ev) => {
+            if (mySeq !== connectSeq || disposed) return;
+            if (pongDeadlineTimer) {
+              clearTimeout(pongDeadlineTimer);
+              pongDeadlineTimer = 0;
+            }
             if (ev.data instanceof ArrayBuffer) {
               const isReplay = expectingReplayBinary;
               expectingReplayBinary = false;
@@ -4446,6 +4662,7 @@
               if (!shellReady) {
                 clearTimeout(readyTimer);
                 readyTimer = setTimeout(() => {
+                  if (mySeq !== connectSeq || disposed) return;
                   shellReady = true;
                   flushPendingCommands();
                 }, 160);
@@ -4453,7 +4670,14 @@
             } else if (typeof ev.data === 'string') {
               try {
                 const msg = JSON.parse(ev.data);
+                if (msg.type === 'pong') {
+                  return;
+                }
                 if (msg.type === 'ready') {
+                  if (isReconnect && msg.hasReplay) {
+                    clearPendingWriteQueue();
+                    term.reset();
+                  }
                   expectingReplayBinary = Boolean(msg.hasReplay);
                   if (msg.wslDistro && !pane.dedicatedInstabox) {
                     const prevWsl = pane.wslDistro;
@@ -4481,10 +4705,18 @@
                     shellReady = true;
                     if (!pane.isHidden) {
                       requestAnimationFrame(() => {
-                        pane.fitTerminal(Boolean(msg.reattached));
+                        if (disposed || mySeq !== connectSeq) return;
+                        pane.fitTerminal(Boolean(msg.reattached || isReconnect));
+                        pane.refreshCanvas();
                         flushPendingCommands();
                       });
                     }
+                  } else if (!pane.isHidden) {
+                    requestAnimationFrame(() => {
+                      if (disposed || mySeq !== connectSeq) return;
+                      pane.fitTerminal(true);
+                      pane.refreshCanvas();
+                    });
                   }
                 } else if (msg.type === 'sync_reset') {
                   clearPendingWriteQueue();
@@ -4500,6 +4732,41 @@
                     });
                   }
                 } else if (msg.type === 'exit') {
+                  // Guard against instant startup failure (e.g. deleted worktree CWD passed to `wsl.exe --cd`):
+                  // retry automatically in safe Home (~) instead of closing the ClickUp/split terminal!
+                  const diedOnLaunch =
+                    !hadUserInputOnConn &&
+                    !retriedFallbackCwd &&
+                    Date.now() - connectedAt < 1600 &&
+                    Boolean(targetCwd || pane.dedicatedInstabox);
+                  if (diedOnLaunch) {
+                    intentionalExit = true;
+                    retriedFallbackCwd = true;
+                    targetCwd = '';
+                    pane.cwd = '';
+                    pane.liveCwd = '';
+                    pane.dedicatedInstabox = false;
+                    pane.instabox = null;
+                    pane.remoteCwd = '';
+                    if (pane.ibxBadgeEl) pane.ibxBadgeEl.hidden = true;
+                    if (pendingCommands.length === 0 && startupAutoCommands.length > 0) {
+                      pendingCommands.push(...startupAutoCommands);
+                    }
+                    fetch('/api/pty/kill', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ sessionId: id })
+                    }).catch(() => {});
+                    clearPendingWriteQueue();
+                    term.reset();
+                    term.writeln(
+                      '\x1b[33m[mdv] El directorio inicial ya no existe; abriendo terminal en Home (~)...\x1b[0m'
+                    );
+                    connectShell({ isReconnect: false });
+                    return;
+                  }
+
+                  intentionalExit = true;
                   if (taskMeta || termPanes.size > 1) {
                     closeTerminalPane(id);
                   } else {
@@ -4521,16 +4788,37 @@
                     }).catch(() => {});
                     clearPendingWriteQueue();
                     term.reset();
-                    connectShell();
+                    connectShell({ isReconnect: false });
                   }
                 }
               } catch {}
             }
           };
+
+          socket.onerror = () => {
+            // `onclose` runs right after `onerror` and schedules automatic reconnect
+          };
+
+          socket.onclose = () => {
+            if (mySeq !== connectSeq || disposed || intentionalExit) return;
+            clearTimeout(readyTimer);
+            clearTimeout(ibxScanTimer);
+            if (pongDeadlineTimer) {
+              clearTimeout(pongDeadlineTimer);
+              pongDeadlineTimer = 0;
+            }
+            shellReady = false;
+            const delay = Math.min(2500, 180 * Math.pow(2, Math.min(reconnectAttempts, 4)));
+            reconnectAttempts++;
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = 0;
+              connectShell({ isReconnect: true });
+            }, delay);
+          };
         };
 
         connectShellFn = connectShell;
-        connectShell();
+        connectShell({ isReconnect: false });
 
         if (document.fonts?.load && !loadedTermFontKeys.has(currentTermFontKey)) {
           const fontKeySnapshot = currentTermFontKey;
@@ -4545,6 +4833,7 @@
                 term._core?._charSizeService?.measure?.();
                 term.clearTextureAtlas?.();
                 pane.fitTerminal();
+                pane.refreshCanvas();
               } catch {}
             });
           } else {
@@ -4556,6 +4845,10 @@
         term.onData((data) => {
           if (activeReplayWrites > 0 && isSyntheticTerminalQueryReply(data)) {
             return;
+          }
+          hadUserInputOnConn = true;
+          if (!ws || ws.readyState !== WebSocket.OPEN) {
+            pane.ensureHealthyConnection({ afterWake: false });
           }
           sendRawInput(data);
         });
@@ -4581,12 +4874,15 @@
       },
       dispose() {
         disposed = true;
+        intentionalExit = true;
+        connectSeq++;
         clearTimeout(readyTimer);
+        clearTimeout(reconnectTimer);
         if (pane.stateStabilizeTimer) clearTimeout(pane.stateStabilizeTimer);
         if (resizeRaf) cancelAnimationFrame(resizeRaf);
         clearPendingWriteQueue();
+        closeCurrentSocket();
         try { resizeObserver?.disconnect(); } catch {}
-        try { ws?.close(); } catch {}
         try { term?.dispose(); } catch {}
       }
     };
@@ -4824,22 +5120,58 @@
     if (pane.isHidden) {
       pane.isHidden = false;
       attachPaneToTermTree(pane);
+    } else {
+      clearZoomedTerminalPane({ fit: false });
+    }
+    if (!pane.term?.element) {
+      pane.boot();
     }
     updateZoneCounts();
     setFocusZone('terminal', pane.id, false);
+    pane.ensureHealthyConnection?.({ afterWake: true, forceSync: false });
     requestAnimationFrame(() => {
       try {
         pane.term?._core?._charSizeService?.measure?.();
         pane.term?.clearTextureAtlas?.();
       } catch {}
       fitAllTerminals();
+      pane.fitTerminal(true);
+      pane.refreshCanvas?.();
       if (wasHidden) {
         pane.setOutputPaused?.(false);
       }
+      setTimeout(() => {
+        if (!pane.isHidden) {
+          pane.fitTerminal();
+          pane.refreshCanvas?.();
+        }
+      }, 90);
     });
     syncTaskCardAfterTermChange(pane.taskMeta?.id);
     scheduleSaveWorkspaceState();
     showToast(pane.taskMeta ? `Terminal activa: ${pane.taskMeta.code}` : 'Terminal activa');
+  }
+
+  function mountAndBootTaskPane(newPane, initialCommand = '') {
+    attachPaneToTermTree(newPane);
+    updateZoneCounts();
+    newPane.boot();
+    if (initialCommand) {
+      newPane.runShellCommand(initialCommand);
+    }
+    setFocusZone('terminal', newPane.id, false);
+    requestAnimationFrame(() => {
+      fitAllTerminals();
+      newPane.fitTerminal(true);
+      newPane.refreshCanvas?.();
+      setTimeout(() => {
+        if (!newPane.isHidden) {
+          fitAllTerminals();
+          newPane.fitTerminal();
+          newPane.refreshCanvas?.();
+        }
+      }, 90);
+    });
   }
 
   function extractCleanTaskCodeForPane(pane) {
@@ -5141,11 +5473,7 @@
       });
       taskTerminals.set(task.id, newPane.id);
       cuState.pinnedTasks.set(task.id, task);
-      attachPaneToTermTree(newPane);
-      updateZoneCounts();
-      newPane.boot();
-      newPane.runShellCommand(claudeCmd);
-      setFocusZone('terminal', newPane.id, false);
+      mountAndBootTaskPane(newPane, claudeCmd);
       syncTaskCardAfterTermChange(task.id);
       scheduleSaveWorkspaceState();
       scheduleRefreshTaskWorktrees(250);
@@ -5156,7 +5484,13 @@
     if (existingPane.isHidden) {
       showTerminalPane(existingPane.id);
     } else {
+      clearZoomedTerminalPane({ fit: false });
+      existingPane.ensureHealthyConnection?.({ afterWake: false });
       setFocusZone('terminal', existingPane.id, false);
+      requestAnimationFrame(() => {
+        fitAllTerminals();
+        existingPane.refreshCanvas?.();
+      });
     }
     existingPane.runShellCommand(claudeCmd);
     showToast(`Claude: /close-task ${closeCode}`);
@@ -5185,11 +5519,7 @@
       });
       taskTerminals.set(task.id, newPane.id);
       cuState.pinnedTasks.set(task.id, task);
-      attachPaneToTermTree(newPane);
-      updateZoneCounts();
-      newPane.boot();
-      newPane.runShellCommand('claude');
-      setFocusZone('terminal', newPane.id, false);
+      mountAndBootTaskPane(newPane, 'claude');
       syncTaskCardAfterTermChange(task.id);
       scheduleSaveWorkspaceState();
       scheduleRefreshTaskWorktrees(25, { force: true });
@@ -5199,6 +5529,16 @@
 
     if (existingPane.isHidden) {
       showTerminalPane(existingPane.id);
+    } else if (zoomedTermPaneId && zoomedTermPaneId !== existingPane.id) {
+      // If another terminal was maximized over this task's pane, reveal & focus it instead of hiding!
+      clearZoomedTerminalPane({ fit: false });
+      existingPane.ensureHealthyConnection?.({ afterWake: false });
+      setFocusZone('terminal', existingPane.id, false);
+      requestAnimationFrame(() => {
+        fitAllTerminals();
+        existingPane.refreshCanvas?.();
+      });
+      showToast(`Terminal activa: ${existingPane.taskMeta?.code || task.customId || task.id}`);
     } else {
       hideTerminalPane(existingPane.id);
     }
@@ -5228,6 +5568,11 @@
       updateZoneCounts();
       tp.boot();
       setFocusZone('terminal', tp.id, false);
+      requestAnimationFrame(() => {
+        fitAllTerminals();
+        tp.fitTerminal(true);
+        tp.refreshCanvas?.();
+      });
       scheduleSaveWorkspaceState();
       return tp;
     }
@@ -5266,6 +5611,11 @@
     updateZoneCounts();
     newPane.boot();
     setFocusZone('terminal', newPane.id, false);
+    requestAnimationFrame(() => {
+      fitAllTerminals();
+      newPane.fitTerminal(true);
+      newPane.refreshCanvas?.();
+    });
     scheduleSaveWorkspaceState();
     showToast(
       inheritBox
@@ -8925,11 +9275,7 @@
       taskTerminals.set(task.id, newPane.id);
     }
     cuState.pinnedTasks.set(task.id, task);
-    attachPaneToTermTree(newPane);
-    updateZoneCounts();
-    newPane.boot();
-    newPane.runShellCommand(resumeCmd);
-    setFocusZone('terminal', newPane.id, false);
+    mountAndBootTaskPane(newPane, resumeCmd);
     syncTaskCardAfterTermChange(task.id);
     scheduleSaveWorkspaceState();
     scheduleRefreshTaskWorktrees(25, { force: true });

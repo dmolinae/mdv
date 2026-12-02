@@ -8,13 +8,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc::SyncSender,
     Arc, Mutex, OnceLock, RwLock, Weak,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 
 const MAX_HISTORY_BYTES: usize = 262_144; // 256 KiB scrollback ring buffer per terminal
 const WSL_DISTRO_CACHE_TTL: Duration = Duration::from_secs(600);
+const STANDBY_MAX_AGE: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1574,6 +1576,10 @@ enum PtyClientMsg {
     Pause { paused: bool },
     #[serde(rename = "sync_cwd")]
     SyncCwd { cwd: String },
+    #[serde(rename = "ping")]
+    Ping,
+    #[serde(rename = "sync")]
+    Sync,
 }
 
 #[derive(Clone, Default)]
@@ -1602,7 +1608,7 @@ pub struct PtySession {
     ibx_weak: Weak<InstaboxManager>,
     shell_pid: Option<u32>,
     wsl_distro: Option<String>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    input_tx: SyncSender<Vec<u8>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     history: Mutex<VecDeque<u8>>,
@@ -1629,6 +1635,35 @@ impl PtySession {
 
     pub fn wsl_distro(&self) -> Option<String> {
         self.wsl_distro.clone()
+    }
+
+    fn write_input(&self, data: &[u8]) {
+        if data.is_empty() || self.exited.load(Ordering::Relaxed) {
+            return;
+        }
+        for chunk in data.chunks(16_384) {
+            if self.input_tx.try_send(chunk.to_vec()).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn check_child_alive(&self) -> bool {
+        if self.exited.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Ok(mut ch) = self.child.lock() {
+            match ch.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) | Err(_) => {
+                    self.exited.store(true, Ordering::SeqCst);
+                    let _ = self.output_tx.send(PtyEvent::Exited);
+                    false
+                }
+            }
+        } else {
+            !self.exited.load(Ordering::Relaxed)
+        }
     }
 
     fn current_claude_state(&self) -> ClaudeState {
@@ -1771,10 +1806,7 @@ impl PtySession {
                         "cd {} 2>/dev/null && clear\r",
                         crate::instabox::shell_single_quote(&target_dir)
                     );
-                    if let Ok(mut w) = self.writer.lock() {
-                        let _ = w.write_all(cmd_str.as_bytes());
-                        let _ = w.flush();
-                    }
+                    self.write_input(cmd_str.as_bytes());
                 }
             }
         }
@@ -2020,6 +2052,39 @@ struct StandbyEntry {
     spawn_cwd_key: String,
     distro_key: String,
     created_at: Instant,
+    created_wall: SystemTime,
+}
+
+impl StandbyEntry {
+    fn is_healthy(&self, now_wall: SystemTime) -> bool {
+        if self.session.exited.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.created_at.elapsed() >= STANDBY_MAX_AGE {
+            return false;
+        }
+        let wall_ok = now_wall
+            .duration_since(self.created_wall)
+            .map(|d| d < STANDBY_MAX_AGE)
+            .unwrap_or(false);
+        if !wall_ok {
+            return false;
+        }
+        self.session.check_child_alive()
+    }
+}
+
+fn safe_fallback_cwd() -> PathBuf {
+    dirs::home_dir()
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                PathBuf::from(r"C:\")
+            } else {
+                PathBuf::from("/")
+            }
+        })
 }
 
 fn normalize_standby_cwd_key(raw: &str) -> String {
@@ -2220,6 +2285,38 @@ impl PtyManager {
         }
     }
 
+    fn purge_stale_standby(&self, force_all: bool) {
+        let now_wall = SystemTime::now();
+        let mut evicted: Vec<Arc<PtySession>> = Vec::new();
+        if let Ok(mut pool) = self.standby_pool.lock() {
+            if force_all {
+                for entry in pool.drain(..) {
+                    evicted.push(entry.session);
+                }
+            } else {
+                let mut i = 0;
+                while i < pool.len() {
+                    if pool[i].is_healthy(now_wall) {
+                        i += 1;
+                    } else {
+                        evicted.push(pool.remove(i).session);
+                    }
+                }
+            }
+        }
+        if !evicted.is_empty() {
+            let _ = std::thread::spawn(move || {
+                for old in evicted {
+                    old.exited.store(true, Ordering::SeqCst);
+                    if let Ok(mut ch) = old.child.lock() {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    }
+                }
+            });
+        }
+    }
+
     fn ensure_monitor_thread(self: &Arc<Self>, instabox_mgr: &Arc<InstaboxManager>) {
         if self.monitor_started.swap(true, Ordering::SeqCst) {
             return;
@@ -2230,6 +2327,7 @@ impl PtyManager {
             .name("mdv-pty-mon".into())
             .spawn(move || {
                 let mut tick: u32 = 0;
+                let mut last_wall = SystemTime::now();
                 #[cfg(target_os = "linux")]
                 let mut pid_cache: HashMap<u32, (String, bool, Option<String>, bool)> =
                     HashMap::with_capacity(256);
@@ -2238,14 +2336,52 @@ impl PtyManager {
                     let Some(mgr) = mgr_weak.upgrade() else {
                         break;
                     };
+
+                    let now_wall = SystemTime::now();
+                    let woke_from_suspend = now_wall
+                        .duration_since(last_wall)
+                        .map(|d| d > Duration::from_secs(8))
+                        .unwrap_or(true);
+                    last_wall = now_wall;
+
+                    if woke_from_suspend {
+                        // PC resumed from sleep/hibernation: discard all pre-sleep standby shells
+                        mgr.purge_stale_standby(true);
+                    } else if tick % 10 == 0 {
+                        mgr.purge_stale_standby(false);
+                    }
+
                     let active_sessions: Vec<Arc<PtySession>> = mgr
                         .sessions
                         .lock()
                         .map(|m| m.values().cloned().collect())
                         .unwrap_or_default();
                     if active_sessions.is_empty() {
+                        tick = tick.wrapping_add(1);
                         continue;
                     }
+
+                    if woke_from_suspend || tick % 10 == 0 {
+                        let mut dead_ids: Vec<(String, Arc<PtySession>)> = Vec::new();
+                        for sess in &active_sessions {
+                            if !sess.check_child_alive() {
+                                dead_ids.push((sess.session_id(), Arc::clone(sess)));
+                            } else if woke_from_suspend {
+                                // Nudge SIGWINCH after OS wake so Claude / TUI apps repaint cleanly
+                                sess.nudge_sigwinch();
+                            }
+                        }
+                        if !dead_ids.is_empty() {
+                            if let Ok(mut map) = mgr.sessions.lock() {
+                                for (did, dsess) in dead_ids {
+                                    if map.get(&did).map(|s| Arc::ptr_eq(s, &dsess)).unwrap_or(false) {
+                                        map.remove(&did);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     #[cfg(target_os = "linux")]
                     {
                         let proc_map = if tick % 3 == 0 {
@@ -2301,7 +2437,7 @@ impl PtyManager {
             .map(str::to_string);
 
         let pair = pty_system.openpty(size).ok()?;
-        let (cmd, active_wsl_distro) = if let Some(ref bname) = dedicated_box {
+        let (cmd, mut active_wsl_distro) = if let Some(ref bname) = dedicated_box {
             match instabox_mgr.build_pty_ssh_command(bname) {
                 Some(ibx_cmd) => (ibx_cmd, None),
                 None => build_shell_command(&cwd, &task_env),
@@ -2310,7 +2446,30 @@ impl PtyManager {
             build_shell_command(&cwd, &task_env)
         };
 
-        let mut child = pair.slave.spawn_command(cmd).ok()?;
+        let mut used_fallback_cwd = false;
+        let mut effective_cwd = cwd.clone();
+        let mut effective_dedicated_box = dedicated_box;
+        let mut child = match pair.slave.spawn_command(cmd) {
+            Ok(c) => c,
+            Err(_) => {
+                // Never fail onto a black screen if CWD, SSH binary, or custom WSL distro failed:
+                // retry cleanly with guaranteed-valid fallback Home directory & default shell!
+                let fb_cwd = safe_fallback_cwd();
+                let fb_env = TaskPtyEnv {
+                    wsl_distro: None,
+                    instabox: None,
+                    remote_cwd: None,
+                    ..task_env.clone()
+                };
+                let (fb_cmd, fb_distro) = build_shell_command(&fb_cwd, &fb_env);
+                let c = pair.slave.spawn_command(fb_cmd).ok()?;
+                active_wsl_distro = fb_distro;
+                effective_cwd = fb_cwd;
+                effective_dedicated_box = None;
+                used_fallback_cwd = true;
+                c
+            }
+        };
         let shell_pid = child.process_id();
         // Drop slave handle in parent so EOF triggers cleanly when shell exits
         drop(pair.slave);
@@ -2322,7 +2481,7 @@ impl PtyManager {
                 return None;
             }
         };
-        let writer = match pair.master.take_writer() {
+        let mut writer = match pair.master.take_writer() {
             Ok(w) => w,
             Err(_) => {
                 let _ = child.kill();
@@ -2330,12 +2489,24 @@ impl PtyManager {
             }
         };
 
-        let remote_home = dedicated_box
+        let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+        let _ = std::thread::Builder::new()
+            .name(format!("mdv-pty-in-{}", initial_id))
+            .spawn(move || {
+                while let Ok(bytes) = input_rx.recv() {
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            });
+
+        let remote_home = effective_dedicated_box
             .as_deref()
             .map(|b| instabox_mgr.known_home_for_box(b))
             .unwrap_or_else(|| "/data/home".to_string());
 
-        let (initial_cwd_str, pending_cd) = if let Some(ref bname) = dedicated_box {
+        let (initial_cwd_str, pending_cd) = if let Some(ref bname) = effective_dedicated_box {
             let r_cwd = task_env
                 .remote_cwd
                 .as_deref()
@@ -2350,10 +2521,11 @@ impl PtyManager {
                 None => (format_instabox_uri(bname, &remote_home), None),
             }
         } else {
-            (cwd.to_string_lossy().to_string(), None)
+            (effective_cwd.to_string_lossy().to_string(), None)
         };
 
-        let is_ded_ibx = dedicated_box.is_some();
+        let is_ded_ibx = effective_dedicated_box.is_some();
+        let _ = used_fallback_cwd;
         let (output_tx, _) = broadcast::channel::<PtyEvent>(512);
         let session = Arc::new(PtySession {
             id: RwLock::new(initial_id.to_string()),
@@ -2362,12 +2534,12 @@ impl PtyManager {
             ibx_weak: Arc::downgrade(instabox_mgr),
             shell_pid,
             wsl_distro: active_wsl_distro.clone(),
-            writer: Mutex::new(writer),
+            input_tx,
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
             history: Mutex::new(VecDeque::with_capacity(16384)),
             claude_tracker: Mutex::new(ClaudeTracker::new(
-                dedicated_box,
+                effective_dedicated_box,
                 remote_home,
                 active_wsl_distro,
             )),
@@ -2520,9 +2692,17 @@ impl PtyManager {
                             .wsl_distro()
                             .unwrap_or_default()
                             .to_ascii_lowercase();
+                        let now_wall = SystemTime::now();
                         let mut evicted: Vec<Arc<PtySession>> = Vec::new();
                         if let Ok(mut pool) = mgr.standby_pool.lock() {
-                            pool.retain(|e| !e.session.exited.load(Ordering::Relaxed));
+                            let mut i = 0;
+                            while i < pool.len() {
+                                if pool[i].is_healthy(now_wall) {
+                                    i += 1;
+                                } else {
+                                    evicted.push(pool.remove(i).session);
+                                }
+                            }
                             while pool.len() >= 4 {
                                 let oldest = pool.remove(0);
                                 evicted.push(oldest.session);
@@ -2536,8 +2716,10 @@ impl PtyManager {
                                     actual_distro
                                 },
                                 created_at: Instant::now(),
+                                created_wall: now_wall,
                             });
                         }
+                        mgr.ensure_monitor_thread(&instabox_mgr);
                         for old in evicted {
                             old.exited.store(true, Ordering::SeqCst);
                             if let Ok(mut ch) = old.child.lock() {
@@ -2571,35 +2753,50 @@ impl PtyManager {
             .map(str::to_string);
         let eligible_for_standby = dedicated_box.is_none();
 
-        if let Ok(map) = self.sessions.lock() {
+        let existing_live = if let Ok(mut map) = self.sessions.lock() {
             if let Some(existing) = map.get(session_id) {
-                if !existing.exited.load(Ordering::SeqCst) {
-                    let cloned = Arc::clone(existing);
-                    drop(map);
-                    if eligible_for_standby {
-                        self.schedule_prewarm(
-                            cwd,
-                            task_env.wsl_distro,
-                            cols,
-                            rows,
-                            Arc::clone(instabox_mgr),
-                            Duration::from_millis(80),
-                        );
-                    }
-                    return Some((cloned, true, true));
+                let cand = Arc::clone(existing);
+                if cand.check_child_alive() {
+                    Some(cand)
+                } else {
+                    map.remove(session_id);
+                    None
                 }
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(cloned) = existing_live {
+            if eligible_for_standby {
+                self.schedule_prewarm(
+                    cwd,
+                    task_env.wsl_distro,
+                    cols,
+                    rows,
+                    Arc::clone(instabox_mgr),
+                    Duration::from_millis(80),
+                );
+            }
+            return Some((cloned, true, true));
         }
 
         if eligible_for_standby {
             let req_cwd_key = normalize_standby_cwd_key(&cwd.to_string_lossy());
             let req_distro_key = predict_standby_distro_key(&cwd, task_env.wsl_distro.as_deref());
+            let now_wall = SystemTime::now();
             let mut claimed: Option<Arc<PtySession>> = None;
+            let mut evicted: Vec<Arc<PtySession>> = Vec::new();
             if let Ok(mut pool) = self.standby_pool.lock() {
-                pool.retain(|e| {
-                    !e.session.exited.load(Ordering::Relaxed)
-                        && e.created_at.elapsed() < Duration::from_secs(1800)
-                });
+                let mut i = 0;
+                while i < pool.len() {
+                    if pool[i].is_healthy(now_wall) {
+                        i += 1;
+                    } else {
+                        evicted.push(pool.remove(i).session);
+                    }
+                }
                 if let Some(pos) = pool.iter().position(|e| {
                     e.distro_key == req_distro_key
                         && (standby_cwd_keys_match(&e.spawn_cwd_key, &req_cwd_key)
@@ -2610,6 +2807,17 @@ impl PtyManager {
                 }) {
                     claimed = Some(pool.remove(pos).session);
                 }
+            }
+            if !evicted.is_empty() {
+                let _ = std::thread::spawn(move || {
+                    for old in evicted {
+                        old.exited.store(true, Ordering::SeqCst);
+                        if let Ok(mut ch) = old.child.lock() {
+                            let _ = ch.kill();
+                            let _ = ch.wait();
+                        }
+                    }
+                });
             }
 
             if let Some(sess) = claimed {
@@ -3424,7 +3632,7 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Op
                         cmd.arg("-d");
                         cmd.arg(&distro_name);
                         let cwd_str = cwd.to_string_lossy();
-                        if cwd_str.starts_with("/mnt/") {
+                        if cwd_str.starts_with("/mnt/") && cwd.is_dir() {
                             cmd.arg("--cd");
                             cmd.arg(cwd_str.as_ref());
                         } else {
@@ -3481,7 +3689,11 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Op
         {
             cmd.arg("-i");
         }
-        cmd.cwd(cwd);
+        if cwd.is_dir() {
+            cmd.cwd(cwd);
+        } else {
+            cmd.cwd(safe_fallback_cwd());
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         apply_task_env(&mut cmd, task_env);
@@ -3557,13 +3769,19 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Op
                     cmd.arg(cleaned);
                 } else {
                     // Normal Win32 drive path (e.g. C:\Users\daniel\code); strip non-root trailing '\'
+                    // and verify it still exists on disk so `wsl.exe --cd` never aborts with code 1!
                     let win_dir = if cleaned.len() > 3 {
                         cleaned.trim_end_matches('\\')
                     } else {
                         cleaned
                     };
-                    cmd.arg("--cd");
-                    cmd.arg(win_dir);
+                    if Path::new(win_dir).is_dir() {
+                        cmd.arg("--cd");
+                        cmd.arg(win_dir);
+                    } else {
+                        cmd.arg("--cd");
+                        cmd.arg("~");
+                    }
                 }
             }
 
@@ -3794,12 +4012,31 @@ pub async fn handle_pty_ws(
     let sid_spawn = session_id.clone();
     let mgr_spawn = Arc::clone(&pty_mgr);
     let ibx_spawn = Arc::clone(&instabox_mgr);
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+
     let Some((session, is_reattach, send_history)) = tokio::task::spawn_blocking(move || {
         mgr_spawn.get_or_create(&sid_spawn, cwd, cols, rows, task_env, &ibx_spawn)
     })
     .await
     .ok()
     .flatten() else {
+        let fallback_ready = serde_json::json!({
+            "type": "ready",
+            "sessionId": session_id,
+            "reattached": false,
+            "prewarmed": false,
+            "hasReplay": false,
+            "claudeState": "none",
+            "cwd": "",
+        })
+        .to_string();
+        let _ = ws_sender.send(Message::Text(fallback_ready)).await;
+        let _ = ws_sender
+            .send(Message::Binary(
+                b"\r\n\x1b[1;31m[mdv] No se pudo iniciar el proceso de terminal (PTY).\x1b[0m\r\n".to_vec(),
+            ))
+            .await;
+        let _ = ws_sender.close().await;
         return;
     };
 
@@ -3824,8 +4061,6 @@ pub async fn handle_pty_ws(
         let rx = session.output_tx.subscribe();
         (snap, rx)
     };
-
-    let (mut ws_sender, mut ws_receiver) = socket.split();
 
     let will_send_replay = send_history && !initial_paused && !history_snapshot.is_empty();
     let initial_claude_state = session.current_claude_state();
@@ -3873,12 +4108,17 @@ pub async fn handle_pty_ws(
     }
 
     let (pause_tx, mut pause_rx) = tokio::sync::watch::channel::<bool>(initial_paused);
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
     let sess_for_send = Arc::clone(&session);
 
     let send_task = tokio::spawn(async move {
         let mut is_paused = *pause_rx.borrow();
         let mut pending_claude_state: Option<ClaudeState> = None;
         let mut pending_cwd: Option<String> = None;
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume initial immediate tick
+        ping_interval.tick().await;
 
         loop {
             if let Some(st) = pending_claude_state.take() {
@@ -3900,6 +4140,40 @@ pub async fn handle_pty_ws(
 
             tokio::select! {
                 biased;
+
+                ctrl_cmd = ctrl_rx.recv() => {
+                    match ctrl_cmd {
+                        Some("pong") => {
+                            if ws_sender.send(Message::Text(r#"{"type":"pong"}"#.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some("sync") => {
+                            if !is_paused {
+                                let (snap, fresh_rx) = {
+                                    let guard = sess_for_send.history.lock().unwrap();
+                                    let s = collect_sanitized_history(&guard);
+                                    let rx = sess_for_send.output_tx.subscribe();
+                                    (s, rx)
+                                };
+                                out_rx = fresh_rx;
+                                let sync_msg = serde_json::json!({
+                                    "type": "sync_reset",
+                                    "hasReplay": !snap.is_empty(),
+                                })
+                                .to_string();
+                                if ws_sender.send(Message::Text(sync_msg)).await.is_err() {
+                                    break;
+                                }
+                                if !snap.is_empty() && ws_sender.send(Message::Binary(snap)).await.is_err() {
+                                    break;
+                                }
+                                sess_for_send.nudge_sigwinch();
+                            }
+                        }
+                        _ => break,
+                    }
+                }
 
                 changed = pause_rx.changed() => {
                     if changed.is_err() {
@@ -3927,6 +4201,8 @@ pub async fn handle_pty_ws(
                         if !snap.is_empty() && ws_sender.send(Message::Binary(snap)).await.is_err() {
                             break;
                         }
+                        pending_claude_state = Some(sess_for_send.current_claude_state());
+                        pending_cwd = Some(sess_for_send.current_cwd_string());
                         sess_for_send.nudge_sigwinch();
                     }
                     is_paused = next_paused;
@@ -4022,6 +4298,12 @@ pub async fn handle_pty_ws(
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+
+                _ = ping_interval.tick() => {
+                    if ws_sender.send(Message::Ping(Vec::new())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -4029,10 +4311,7 @@ pub async fn handle_pty_ws(
     while let Some(Ok(msg)) = ws_receiver.next().await {
         match msg {
             Message::Binary(bin) => {
-                if let Ok(mut w) = session.writer.lock() {
-                    let _ = w.write_all(&bin);
-                    let _ = w.flush();
-                }
+                session.write_input(&bin);
                 session.on_user_input(&bin, &instabox_mgr);
             }
             Message::Text(txt) => {
@@ -4040,10 +4319,7 @@ pub async fn handle_pty_ws(
                     match parsed {
                         PtyClientMsg::Input { data } => {
                             let bytes = data.as_bytes();
-                            if let Ok(mut w) = session.writer.lock() {
-                                let _ = w.write_all(bytes);
-                                let _ = w.flush();
-                            }
+                            session.write_input(bytes);
                             session.on_user_input(bytes, &instabox_mgr);
                         }
                         PtyClientMsg::Resize { cols, rows } => {
@@ -4091,11 +4367,17 @@ pub async fn handle_pty_ws(
                                 session.update_cwd_str(format_instabox_uri(&box_name, &rpath));
                             }
                         }
+                        PtyClientMsg::Ping => {
+                            let _ = ctrl_tx.send("pong");
+                        }
+                        PtyClientMsg::Sync => {
+                            let _ = ctrl_tx.send("sync");
+                        }
                     }
                 }
             }
+            Message::Ping(_) | Message::Pong(_) => {}
             Message::Close(_) => break,
-            _ => {}
         }
     }
 
@@ -4479,5 +4761,73 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
 
         let cleaned = strip_terminal_queries_for_replay(&raw);
         assert_eq!(cleaned, expected);
+    }
+
+    #[test]
+    fn spawns_fallback_shell_when_cwd_does_not_exist_and_evicts_slept_standby() {
+        let pty_mgr = Arc::new(PtyManager::default());
+        let (reload_tx, _) = broadcast::channel(4);
+        let ibx_mgr = Arc::new(InstaboxManager::new(reload_tx));
+        let deleted_cwd = PathBuf::from("/tmp/__mdv_nonexistent_deleted_worktree_dir_998877__");
+        assert!(!deleted_cwd.exists());
+
+        // 1. Deleted/invalid CWD must fall back cleanly to a live shell instead of returning None!
+        let (sess_fb, reattached_fb, _) = pty_mgr
+            .get_or_create(
+                "term-deleted-cwd",
+                deleted_cwd,
+                90,
+                26,
+                TaskPtyEnv {
+                    id: Some("task-del".into()),
+                    code: Some("DEV-404".into()),
+                    ..Default::default()
+                },
+                &ibx_mgr,
+            )
+            .expect("deleted CWD should still spawn a live fallback shell");
+        assert!(!reattached_fb);
+        assert!(sess_fb.check_child_alive());
+
+        // 2. Simulate OS suspend/sleep where monotonic Instant is fresh, but wall-clock jumped >10m:
+        let valid_cwd = safe_fallback_cwd();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if pty_mgr
+                .standby_pool
+                .lock()
+                .map(|p| !p.is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        if let Ok(mut pool) = pty_mgr.standby_pool.lock() {
+            for entry in pool.iter_mut() {
+                entry.created_wall = SystemTime::now() - (STANDBY_MAX_AGE + Duration::from_secs(60));
+            }
+        }
+
+        // Next `get_or_create` must evict the stale post-sleep standby entry (`send_history == false`)!
+        let (sess_post_sleep, reattached_ps, send_hist_ps) = pty_mgr
+            .get_or_create(
+                "term-post-sleep",
+                valid_cwd,
+                90,
+                26,
+                TaskPtyEnv::default(),
+                &ibx_mgr,
+            )
+            .expect("post-sleep terminal must spawn fresh live shell");
+        assert!(!reattached_ps);
+        assert!(
+            !send_hist_ps,
+            "stale post-sleep standby shell must be evicted rather than claimed"
+        );
+        assert!(sess_post_sleep.check_child_alive());
+
+        pty_mgr.kill_all();
     }
 }
