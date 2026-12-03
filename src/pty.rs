@@ -7,12 +7,17 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc::SyncSender,
     Arc, Mutex, OnceLock, RwLock, Weak,
 };
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
+
+fn monotonic_millis() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 const MAX_HISTORY_BYTES: usize = 262_144; // 256 KiB scrollback ring buffer per terminal
 const WSL_DISTRO_CACHE_TTL: Duration = Duration::from_secs(600);
@@ -1041,63 +1046,70 @@ impl ClaudeTracker {
 
     fn feed_visible_byte(&mut self, b: u8, now: Instant) {
         match self.vis_scan {
-            VisScanState::Normal => match b {
-                0x1b => {
-                    self.utf8_lead_b0 = 0;
-                    self.utf8_lead_b1 = 0;
-                    self.vis_scan = VisScanState::SawEsc;
+            VisScanState::Normal => {
+                if self.in_alt_screen {
+                    if b == 0x1b {
+                        self.vis_scan = VisScanState::SawEsc;
+                    }
+                    return;
                 }
-                b'\r' | b'\n' => {
-                    self.utf8_lead_b0 = 0;
-                    self.utf8_lead_b1 = 0;
-                    self.inspect_visible_line(true, now);
-                    self.vis_line_buf.clear();
-                }
-                0x08 | 0x7f => {
-                    self.utf8_lead_b0 = 0;
-                    self.utf8_lead_b1 = 0;
-                    self.vis_line_buf.pop();
-                    self.vis_line_dirty = !self.vis_line_buf.is_empty();
-                }
-                c if c >= 0x20 => {
-                    // O(1) zero-allocation detection of visible non-blank Unicode Braille spinners
-                    // (`U+2801..=U+28FF`: `0xE2`, `0xA0..=0xA3`, `0x80..=0xBF`, excluding blank `U+2800`)
-                    // rendered in the terminal body by secondary tasks / subagents (`⠋ Running Task...`).
-                    if c == 0xE2 {
-                        self.utf8_lead_b0 = 0xE2;
+                match b {
+                    0x1b => {
+                        self.utf8_lead_b0 = 0;
                         self.utf8_lead_b1 = 0;
-                    } else if self.utf8_lead_b0 == 0xE2 && self.utf8_lead_b1 == 0 {
-                        if (0xA0..=0xA3).contains(&c) {
-                            self.utf8_lead_b1 = c;
+                        self.vis_scan = VisScanState::SawEsc;
+                    }
+                    b'\r' | b'\n' => {
+                        self.utf8_lead_b0 = 0;
+                        self.utf8_lead_b1 = 0;
+                        self.inspect_visible_line(true, now);
+                        self.vis_line_buf.clear();
+                    }
+                    0x08 | 0x7f => {
+                        self.utf8_lead_b0 = 0;
+                        self.utf8_lead_b1 = 0;
+                        self.vis_line_buf.pop();
+                        self.vis_line_dirty = !self.vis_line_buf.is_empty();
+                    }
+                    c if c >= 0x20 => {
+                        // O(1) zero-allocation detection of visible non-blank Unicode Braille spinners
+                        // (`U+2801..=U+28FF`: `0xE2`, `0xA0..=0xA3`, `0x80..=0xBF`, excluding blank `U+2800`)
+                        // rendered in the terminal body by secondary tasks / subagents (`⠋ Running Task...`).
+                        if c == 0xE2 {
+                            self.utf8_lead_b0 = 0xE2;
+                            self.utf8_lead_b1 = 0;
+                        } else if self.utf8_lead_b0 == 0xE2 && self.utf8_lead_b1 == 0 {
+                            if (0xA0..=0xA3).contains(&c) {
+                                self.utf8_lead_b1 = c;
+                            } else {
+                                self.utf8_lead_b0 = 0;
+                            }
+                        } else if self.utf8_lead_b0 == 0xE2 && (0xA0..=0xA3).contains(&self.utf8_lead_b1) {
+                            if (0x80..=0xBF).contains(&c) && !(self.utf8_lead_b1 == 0xA0 && c == 0x80) {
+                                if now.duration_since(self.session_created_at) > Duration::from_millis(950)
+                                    && now.duration_since(self.last_resize_at) > Duration::from_millis(380)
+                                {
+                                    self.last_tui_spinner_at = now;
+                                }
+                            }
+                            self.utf8_lead_b0 = 0;
+                            self.utf8_lead_b1 = 0;
                         } else {
                             self.utf8_lead_b0 = 0;
+                            self.utf8_lead_b1 = 0;
                         }
-                    } else if self.utf8_lead_b0 == 0xE2 && (0xA0..=0xA3).contains(&self.utf8_lead_b1) {
-                        if (0x80..=0xBF).contains(&c) && !(self.utf8_lead_b1 == 0xA0 && c == 0x80) {
-                            if !self.in_alt_screen
-                                && now.duration_since(self.session_created_at) > Duration::from_millis(950)
-                                && now.duration_since(self.last_resize_at) > Duration::from_millis(380)
-                            {
-                                self.last_tui_spinner_at = now;
-                            }
-                        }
-                        self.utf8_lead_b0 = 0;
-                        self.utf8_lead_b1 = 0;
-                    } else {
-                        self.utf8_lead_b0 = 0;
-                        self.utf8_lead_b1 = 0;
-                    }
 
-                    if self.vis_line_buf.len() < 320 {
-                        self.vis_line_buf.push(c);
-                        self.vis_line_dirty = true;
+                        if self.vis_line_buf.len() < 320 {
+                            self.vis_line_buf.push(c);
+                            self.vis_line_dirty = true;
+                        }
+                    }
+                    _ => {
+                        self.utf8_lead_b0 = 0;
+                        self.utf8_lead_b1 = 0;
                     }
                 }
-                _ => {
-                    self.utf8_lead_b0 = 0;
-                    self.utf8_lead_b1 = 0;
-                }
-            },
+            }
             VisScanState::SawEsc => match b {
                 b'[' => {
                     self.vis_scan = VisScanState::InCsi;
@@ -1118,34 +1130,47 @@ impl ClaudeTracker {
             }
             VisScanState::InCsi => {
                 if (0x40..=0x7e).contains(&b) {
-                    // ConPTY uses CSI `<row>;1H` / `H` for line starts and CSI `<n>C` for spaces!
-                    match b {
-                        b'H' | b'f' => {
-                            let params = String::from_utf8_lossy(&self.vis_csi_buf);
-                            let col_part = params.split(';').nth(1).unwrap_or("1").trim();
-                            if col_part.is_empty() || col_part == "1" {
+                    if self.in_alt_screen {
+                        if matches!(b, b'h' | b'l')
+                            && matches!(self.vis_csi_buf.as_slice(), b"?1049" | b"?1047" | b"?47")
+                        {
+                            self.in_alt_screen = b == b'h';
+                        }
+                    } else {
+                        // ConPTY uses CSI `<row>;1H` / `H` for line starts and CSI `<n>C` for spaces!
+                        match b {
+                            b'H' | b'f' => {
+                                let col_part = match self.vis_csi_buf.iter().position(|&x| x == b';') {
+                                    Some(idx) => self.vis_csi_buf[idx + 1..].trim_ascii(),
+                                    None => b"1",
+                                };
+                                if col_part.is_empty() || col_part == b"1" {
+                                    self.inspect_visible_line(true, now);
+                                    self.vis_line_buf.clear();
+                                } else if !self.vis_line_buf.ends_with(b" ") && self.vis_line_buf.len() < 320 {
+                                    self.vis_line_buf.push(b' ');
+                                }
+                            }
+                            b'E' | b'B' => {
                                 self.inspect_visible_line(true, now);
                                 self.vis_line_buf.clear();
-                            } else if !self.vis_line_buf.ends_with(b" ") && self.vis_line_buf.len() < 320 {
-                                self.vis_line_buf.push(b' ');
                             }
-                        }
-                        b'E' | b'B' => {
-                            self.inspect_visible_line(true, now);
-                            self.vis_line_buf.clear();
-                        }
-                        b'C' => {
-                            if !self.vis_line_buf.ends_with(b" ") && self.vis_line_buf.len() < 320 {
-                                self.vis_line_buf.push(b' ');
+                            b'C' => {
+                                if !self.vis_line_buf.ends_with(b" ") && self.vis_line_buf.len() < 320 {
+                                    self.vis_line_buf.push(b' ');
+                                }
                             }
-                        }
-                        b'h' | b'l' => {
-                            let params = String::from_utf8_lossy(&self.vis_csi_buf);
-                            if params == "?1049" || params == "?1047" || params == "?47" {
-                                self.in_alt_screen = b == b'h';
+                            b'h' | b'l' => {
+                                if matches!(self.vis_csi_buf.as_slice(), b"?1049" | b"?1047" | b"?47") {
+                                    self.in_alt_screen = b == b'h';
+                                    if self.in_alt_screen {
+                                        self.vis_line_buf.clear();
+                                        self.vis_line_dirty = false;
+                                    }
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     self.vis_csi_buf.clear();
                     self.vis_scan = VisScanState::Normal;
@@ -1177,7 +1202,21 @@ impl ClaudeTracker {
         }
         self.saw_prompt_in_chunk = false;
 
-        for &b in chunk {
+        // Ultra-fast SIMD skip when inside alternate screen (Vim/Neovim/TUI): plain text bytes have zero
+        // effect on OSC or ?1049l state, so jump directly between ESC (0x1b) bytes instead of scanning every char!
+        let mut idx = 0;
+        while idx < chunk.len() {
+            if self.in_alt_screen
+                && self.osc_scan == OscScanState::Normal
+                && self.vis_scan == VisScanState::Normal
+            {
+                match chunk[idx..].iter().position(|&x| x == 0x1b) {
+                    Some(rel) => idx += rel,
+                    None => break,
+                }
+            }
+            let b = chunk[idx];
+            idx += 1;
             match self.osc_scan {
                 OscScanState::Normal => {
                     if b == 0x1b {
@@ -1217,15 +1256,28 @@ impl ClaudeTracker {
             self.feed_visible_byte(b, now);
         }
         // Shell prompts sit at the end of a chunk WITHOUT a trailing newline: inspect only when visible chars changed!
-        if self.vis_scan == VisScanState::Normal && self.vis_line_dirty && !self.vis_line_buf.is_empty() {
+        if !self.in_alt_screen
+            && self.vis_scan == VisScanState::Normal
+            && self.vis_line_dirty
+            && !self.vis_line_buf.is_empty()
+        {
             self.inspect_visible_line(false, now);
         }
 
-        // Track genuine background/command output streams (ignoring shell boot rc, keystroke echoes, prompt redraws, and resize redraws)
+        // Track genuine background/command output streams (ignoring shell boot rc, keystroke echoes, prompt redraws,
+        // resize redraws, and interactive Vim/TUI keystroke redraws in alternate screen!)
         let past_shell_boot = now.duration_since(self.session_created_at) > Duration::from_millis(950);
         let not_resize_redraw = now.duration_since(self.last_resize_at) > Duration::from_millis(380);
         let not_just_enter = now.duration_since(self.last_enter_at) > Duration::from_millis(90) || chunk.len() > 96;
-        if past_shell_boot && non_echo && not_resize_redraw && not_just_enter && !self.saw_prompt_in_chunk {
+        let interactive_alt_redraw =
+            self.in_alt_screen && now.duration_since(self.last_keystroke_at) <= Duration::from_millis(380);
+        if past_shell_boot
+            && non_echo
+            && not_resize_redraw
+            && not_just_enter
+            && !self.saw_prompt_in_chunk
+            && !interactive_alt_redraw
+        {
             self.last_bg_stream_at = now;
             if now.duration_since(self.last_stream_tick_at) >= Duration::from_millis(140) {
                 if now.duration_since(self.last_stream_tick_at) > Duration::from_secs(7) {
@@ -1618,7 +1670,9 @@ pub struct PtySession {
     in_instabox_fast: AtomicBool,
     claude_alive_fast: AtomicBool,
     busy_fast: AtomicBool,
+    in_alt_screen_fast: AtomicBool,
     osc_in_progress: AtomicBool,
+    last_input_ms: AtomicU64,
     current_cwd: Mutex<String>,
     last_dims: Mutex<(u16, u16)>,
     output_tx: broadcast::Sender<PtyEvent>,
@@ -1641,9 +1695,26 @@ impl PtySession {
         if data.is_empty() || self.exited.load(Ordering::Relaxed) {
             return;
         }
+        self.last_input_ms.store(monotonic_millis(), Ordering::Relaxed);
         for chunk in data.chunks(16_384) {
             if self.input_tx.try_send(chunk.to_vec()).is_err() {
                 break;
+            }
+        }
+    }
+
+    fn write_input_owned(&self, data: Vec<u8>) {
+        if data.is_empty() || self.exited.load(Ordering::Relaxed) {
+            return;
+        }
+        self.last_input_ms.store(monotonic_millis(), Ordering::Relaxed);
+        if data.len() <= 16_384 {
+            let _ = self.input_tx.try_send(data);
+        } else {
+            for chunk in data.chunks(16_384) {
+                if self.input_tx.try_send(chunk.to_vec()).is_err() {
+                    break;
+                }
             }
         }
     }
@@ -1730,6 +1801,17 @@ impl PtySession {
     }
 
     fn on_output_chunk(&self, chunk: &[u8]) {
+        // Zero-lock fast path for plain-text output inside alternate screen (Vim/Neovim/TUI)
+        // when no ESC sequence is present and no Claude agent is active!
+        if self.in_alt_screen_fast.load(Ordering::Relaxed)
+            && !self.claude_alive_fast.load(Ordering::Relaxed)
+            && !self.osc_in_progress.load(Ordering::Relaxed)
+            && !self.busy_fast.load(Ordering::Relaxed)
+            && !chunk.contains(&0x1b)
+        {
+            return;
+        }
+
         // Fast path for giant plain-ASCII dumps (>4 KiB with no ESC or `@`): mark output stream active
         // without scanning every byte for OSC sequences when neither Claude nor Instabox is active!
         if chunk.len() > 4096
@@ -1743,7 +1825,9 @@ impl PtySession {
             if let Ok(mut tr) = self.claude_tracker.lock() {
                 let now = Instant::now();
                 tr.last_output_at = now;
-                if now.duration_since(tr.last_resize_at) > Duration::from_millis(380) {
+                if now.duration_since(tr.last_resize_at) > Duration::from_millis(380)
+                    && !tr.in_alt_screen
+                {
                     tr.last_bg_stream_at = now;
                 }
                 let next = tr.evaluate(now);
@@ -1763,14 +1847,32 @@ impl PtySession {
         let mut osc_cwd = None;
         let mut exited_ibx_via_osc = false;
         let mut ready_for_remote_cd = false;
+        let mut entered_alt_screen = false;
         if let Ok(mut tr) = self.claude_tracker.lock() {
             let was_ibx = tr.active_instabox.is_some();
+            let was_alt = tr.in_alt_screen;
             let now = Instant::now();
+            let last_ms = self.last_input_ms.load(Ordering::Relaxed);
+            if last_ms > 0 {
+                let age_ms = monotonic_millis().saturating_sub(last_ms);
+                if age_ms < 5_000 {
+                    let approx_in = now.checked_sub(Duration::from_millis(age_ms)).unwrap_or(now);
+                    if approx_in > tr.last_keystroke_at {
+                        tr.last_keystroke_at = approx_in;
+                    }
+                }
+            }
             tr.ingest_output(chunk, now);
             let now_ibx = tr.active_instabox.is_some();
+            let now_alt = tr.in_alt_screen;
+            if !was_alt && now_alt {
+                entered_alt_screen = true;
+            }
             if was_ibx && !now_ibx {
                 exited_ibx_via_osc = true;
             }
+            self.in_alt_screen_fast
+                .store(now_alt, Ordering::Relaxed);
             self.osc_in_progress
                 .store(tr.osc_scan != OscScanState::Normal, Ordering::Relaxed);
             self.in_instabox_fast
@@ -1799,6 +1901,11 @@ impl PtySession {
             self.busy_fast
                 .store(tr.is_tracking_busy(), Ordering::Relaxed);
         }
+        if entered_alt_screen {
+            if let Ok(mut buf) = self.input_line_buf.lock() {
+                buf.clear();
+            }
+        }
         if ready_for_remote_cd {
             if let Ok(mut cd_guard) = self.pending_remote_cd.lock() {
                 if let Some(target_dir) = cd_guard.take() {
@@ -1822,42 +1929,52 @@ impl PtySession {
     }
 
     fn on_user_input(&self, data: &[u8], instabox_mgr: &InstaboxManager) {
+        let in_alt = self.in_alt_screen_fast.load(Ordering::Relaxed);
+        if in_alt
+            && !self.claude_alive_fast.load(Ordering::Relaxed)
+            && !self.busy_fast.load(Ordering::Relaxed)
+            && !data.contains(&0x03)
+        {
+            return;
+        }
         let mut submitted_ibx: Option<String> = None;
         let mut submitted_cmd_line: Option<String> = None;
-        if let Ok(mut buf) = self.input_line_buf.lock() {
-            let mut in_esc = false;
-            for &b in data {
-                if in_esc {
-                    if b.is_ascii_alphabetic() || b == b'~' {
-                        in_esc = false;
+        if !in_alt {
+            if let Ok(mut buf) = self.input_line_buf.lock() {
+                let mut in_esc = false;
+                for &b in data {
+                    if in_esc {
+                        if b.is_ascii_alphabetic() || b == b'~' {
+                            in_esc = false;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                match b {
-                    0x1b => {
-                        in_esc = true;
-                    }
-                    b'\r' | b'\n' => {
-                        if !buf.is_empty() {
-                            let line = String::from_utf8_lossy(&buf).into_owned();
-                            if let Some(box_name) = parse_instabox_ssh_command(&line) {
-                                submitted_ibx = Some(box_name);
-                            } else {
-                                submitted_cmd_line = Some(line);
+                    match b {
+                        0x1b => {
+                            in_esc = true;
+                        }
+                        b'\r' | b'\n' => {
+                            if !buf.is_empty() {
+                                let line = String::from_utf8_lossy(&buf).into_owned();
+                                if let Some(box_name) = parse_instabox_ssh_command(&line) {
+                                    submitted_ibx = Some(box_name);
+                                } else {
+                                    submitted_cmd_line = Some(line);
+                                }
+                                buf.clear();
                             }
+                        }
+                        0x03 | 0x15 => {
                             buf.clear();
                         }
+                        0x08 | 0x7f => {
+                            buf.pop();
+                        }
+                        c if c >= 0x20 && buf.len() < 220 => {
+                            buf.push(c);
+                        }
+                        _ => {}
                     }
-                    0x03 | 0x15 => {
-                        buf.clear();
-                    }
-                    0x08 | 0x7f => {
-                        buf.pop();
-                    }
-                    c if c >= 0x20 && buf.len() < 220 => {
-                        buf.push(c);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -2548,7 +2665,9 @@ impl PtyManager {
             in_instabox_fast: AtomicBool::new(is_ded_ibx),
             claude_alive_fast: AtomicBool::new(false),
             busy_fast: AtomicBool::new(false),
+            in_alt_screen_fast: AtomicBool::new(false),
             osc_in_progress: AtomicBool::new(false),
+            last_input_ms: AtomicU64::new(0),
             current_cwd: Mutex::new(initial_cwd_str),
             last_dims: Mutex::new((size.cols, size.rows)),
             output_tx,
@@ -2565,18 +2684,23 @@ impl PtyManager {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let chunk = buf[..n].to_vec();
-                            if let Ok(mut hist) = sess_reader.history.lock() {
-                                let needed_drop =
-                                    (hist.len() + chunk.len()).saturating_sub(MAX_HISTORY_BYTES);
-                                if needed_drop > 0 {
-                                    let drop_n = needed_drop.min(hist.len());
-                                    hist.drain(..drop_n);
+                            let slice = &buf[..n];
+                            let was_alt = sess_reader.in_alt_screen_fast.load(Ordering::Relaxed);
+                            sess_reader.on_output_chunk(slice);
+                            let now_alt = sess_reader.in_alt_screen_fast.load(Ordering::Relaxed);
+                            // Preserve shell scrollback & skip history mutex/VecDeque churn while scrolling in Vim/TUIs!
+                            if !was_alt || !now_alt {
+                                if let Ok(mut hist) = sess_reader.history.lock() {
+                                    let needed_drop =
+                                        (hist.len() + slice.len()).saturating_sub(MAX_HISTORY_BYTES);
+                                    if needed_drop > 0 {
+                                        let drop_n = needed_drop.min(hist.len());
+                                        hist.drain(..drop_n);
+                                    }
+                                    hist.extend(slice.iter().copied());
                                 }
-                                hist.extend(chunk.iter().copied());
-                                let _ = sess_reader.output_tx.send(PtyEvent::Output(chunk.clone()));
                             }
-                            sess_reader.on_output_chunk(&chunk);
+                            let _ = sess_reader.output_tx.send(PtyEvent::Output(slice.to_vec()));
                         }
                         Err(_) => break,
                     }
@@ -4105,6 +4229,12 @@ pub async fn handle_pty_ws(
                 pixel_height: 0,
             });
         }
+    } else if send_history
+        && !initial_paused
+        && is_reattach
+        && session.in_alt_screen_fast.load(Ordering::Relaxed)
+    {
+        session.nudge_sigwinch();
     }
 
     let (pause_tx, mut pause_rx) = tokio::sync::watch::channel::<bool>(initial_paused);
@@ -4293,6 +4423,9 @@ pub async fn handle_pty_ws(
                                 {
                                     break;
                                 }
+                                if sess_for_send.in_alt_screen_fast.load(Ordering::Relaxed) {
+                                    sess_for_send.nudge_sigwinch();
+                                }
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -4311,8 +4444,17 @@ pub async fn handle_pty_ws(
     while let Some(Ok(msg)) = ws_receiver.next().await {
         match msg {
             Message::Binary(bin) => {
-                session.write_input(&bin);
-                session.on_user_input(&bin, &instabox_mgr);
+                if bin.len() <= 16_384
+                    && session.in_alt_screen_fast.load(Ordering::Relaxed)
+                    && !session.claude_alive_fast.load(Ordering::Relaxed)
+                    && !session.busy_fast.load(Ordering::Relaxed)
+                    && !bin.contains(&0x03)
+                {
+                    session.write_input_owned(bin);
+                } else {
+                    session.on_user_input(&bin, &instabox_mgr);
+                    session.write_input_owned(bin);
+                }
             }
             Message::Text(txt) => {
                 if let Ok(parsed) = serde_json::from_str::<PtyClientMsg>(&txt) {
@@ -4829,5 +4971,35 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
         assert!(sess_post_sleep.check_child_alive());
 
         pty_mgr.kill_all();
+    }
+
+    #[test]
+    fn alt_screen_vim_scrolling_stays_idle_and_exits_cleanly() {
+        let mut tr = ClaudeTracker::new(None, "/home/dev".into(), None);
+        let t0 = Instant::now();
+        tr.session_created_at = t0 - Duration::from_secs(10);
+
+        // User launches `vim src/main.rs`
+        tr.note_command_submitted("vim src/main.rs", t0);
+        tr.ingest_input(b"\r", t0);
+        tr.ingest_output(b"\x1b[?1049h\x1b[1;1Hfn main() {}\x1b[2;1H~", t0 + Duration::from_millis(20));
+        assert!(tr.in_alt_screen);
+
+        // User scrolls `j` repeatedly 2 seconds later: interactive redraws must NOT flip state to Working!
+        let tj = t0 + Duration::from_secs(2);
+        tr.ingest_input(b"j", tj);
+        let big_vim_frame = format!(
+            "\x1b[1;1H{}\x1b[24;1H-- NORMAL --",
+            "\x1b[38;2;122;162;247mlet x = 42;\x1b[0m\r\n".repeat(30)
+        );
+        tr.ingest_output(big_vim_frame.as_bytes(), tj + Duration::from_millis(8));
+        assert!(tr.in_alt_screen);
+        assert_eq!(tr.evaluate(tj + Duration::from_millis(10)), ClaudeState::None);
+
+        // User quits Vim (`:q\r`), exiting alternate screen (`?1049l`) back to shell prompt
+        let tq = tj + Duration::from_secs(1);
+        tr.ingest_output(b"\x1b[?1049l\r\ndev@box:~/code$ ", tq);
+        assert!(!tr.in_alt_screen);
+        assert_eq!(tr.evaluate(tq + Duration::from_millis(10)), ClaudeState::None);
     }
 }

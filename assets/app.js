@@ -1911,7 +1911,7 @@
       <div class="mdv-pop-head">
         <span>Home de Markdown (Local / Instabox)</span>
         <div class="mdv-pop-head-actions">
-          <kbd class="mdv-kbd">${sc('Alt+H', '⌘L')}</kbd>
+          ${isMacPlatform ? '<kbd class="mdv-kbd">⌘L</kbd>' : ''}
           <button type="button" class="mdv-mini-btn" data-home-pop-refresh title="Actualizar sandboxes y rutas">↻</button>
         </div>
       </div>
@@ -3641,6 +3641,32 @@
   }
 
   const utf8Encoder = new TextEncoder();
+  const ASCII_SINGLE_BUF = new ArrayBuffer(128);
+  const ASCII_SINGLE_U8 = new Uint8Array(ASCII_SINGLE_BUF);
+  const ASCII_BYTE_VIEWS = new Array(128);
+  for (let i = 0; i < 128; i++) {
+    ASCII_SINGLE_U8[i] = i;
+    ASCII_BYTE_VIEWS[i] = new Uint8Array(ASCII_SINGLE_BUF, i, 1);
+  }
+  const COMMON_ESC_SEQ_BYTES = new Map(
+    [
+      '\x1b[A', '\x1b[B', '\x1b[C', '\x1b[D',
+      '\x1bOA', '\x1bOB', '\x1bOC', '\x1bOD',
+      '\x1b[H', '\x1b[F', '\x1b[3~', '\x1b[Z',
+      '\x1bh', '\x1bj', '\x1bk', '\x1bl',
+      '\x1bb', '\x1bf', '\x1bd', '\x1b\x7f'
+    ].map((seq) => [seq, utf8Encoder.encode(seq)])
+  );
+  function encodePtyInputFast(str) {
+    if (str.length === 1) {
+      const code = str.charCodeAt(0);
+      if (code < 128) return ASCII_BYTE_VIEWS[code];
+    } else if (str.length <= 6) {
+      const hit = COMMON_ESC_SEQ_BYTES.get(str);
+      if (hit !== undefined) return hit;
+    }
+    return utf8Encoder.encode(str);
+  }
   let isDraggingSplit = false;
 
   // =========================================================================
@@ -3666,8 +3692,8 @@
     const ctx = canvas.getContext('2d', { alpha: false, desynchronized: false });
     if (!ctx) return null;
 
-    // Opaque 1024x1024 Glyph Sprite Atlas (preserves subpixel DirectWrite/Skia AA & allocates 4x faster on split)
-    const ATLAS_SIZE = 1024;
+    // Opaque 2048x2048 Glyph Sprite Atlas (prevents mid-scroll cache resets on HiDPI TrueColor Vim/Treesitter)
+    const ATLAS_SIZE = 2048;
     const atlasCanvas = document.createElement('canvas');
     atlasCanvas.width = ATLAS_SIZE;
     atlasCanvas.height = ATLAS_SIZE;
@@ -3676,6 +3702,7 @@
     let atlasX = 0;
     let atlasY = 0;
     let atlasRowH = 0;
+    let lastAtlasFont = '';
 
     const CellDataCtor = bufferService.buffer?._nullCell?.constructor;
     const workCell = CellDataCtor ? new CellDataCtor() : null;
@@ -3724,6 +3751,7 @@
       atlasX = 0;
       atlasY = 0;
       atlasRowH = 0;
+      lastAtlasFont = '';
     };
 
     const rebuildFontsAndMetrics = () => {
@@ -3810,7 +3838,7 @@
     const rgbIntToCss = (rgb) => {
       let css = rgbHexCache.get(rgb);
       if (css === undefined) {
-        if (rgbHexCache.size > 2048) rgbHexCache.clear();
+        if (rgbHexCache.size > 8192) rgbHexCache.clear();
         css = `#${(rgb >>> 0).toString(16).padStart(6, '0')}`;
         rgbHexCache.set(rgb, css);
       }
@@ -3927,6 +3955,27 @@
       const isBold = (flags & 1) !== 0;
       const isItalic = (flags & 2) !== 0;
       const isDim = (flags & 4) !== 0;
+      const targetFont = isBold
+        ? isItalic ? fontBoldItalic : fontBold
+        : isItalic ? fontItalic : fontNormal;
+
+      // Fast-path for standard single-cell non-italic printable ASCII (0x21..0x7E):
+      // avoids save()/beginPath()/rect()/clip()/restore() C++ state stack overhead on cache misses!
+      if (chars.length === 1 && spanCells === 1 && !isItalic && !isDim) {
+        const asciiCode = chars.charCodeAt(0);
+        if (asciiCode >= 0x21 && asciiCode <= 0x7e) {
+          if (lastAtlasFont !== targetFont) {
+            atlasCtx.font = targetFont;
+            atlasCtx.textBaseline = 'alphabetic';
+            lastAtlasFont = targetFont;
+          }
+          atlasCtx.fillStyle = fgCss;
+          atlasCtx.fillText(chars, sx + dimensions.device.char.left, sy + textBaselineOffset);
+          entry = { sx, sy, sw: tileW, sh: tileH };
+          glyphMap.set(key, entry);
+          return entry;
+        }
+      }
 
       atlasCtx.save();
       atlasCtx.beginPath();
@@ -3939,9 +3988,8 @@
         chars.length === 1 && spanCells === 1 && drawCustomBoxOrBlock(atlasCtx, chars, sx, sy, tileW, tileH, fgCss);
 
       if (!drewCustom) {
-        atlasCtx.font = isBold
-          ? isItalic ? fontBoldItalic : fontBold
-          : isItalic ? fontItalic : fontNormal;
+        atlasCtx.font = targetFont;
+        lastAtlasFont = targetFont;
         atlasCtx.fillStyle = fgCss;
         atlasCtx.textBaseline = 'alphabetic';
 
@@ -3956,6 +4004,7 @@
             atlasCtx.scale(scale, 1);
             atlasCtx.fillText(chars, 0, 0);
             atlasCtx.restore();
+            lastAtlasFont = '';
             entry = { sx, sy, sw: tileW, sh: tileH };
             glyphMap.set(key, entry);
             return entry;
@@ -3965,30 +4014,10 @@
       }
 
       atlasCtx.restore();
+      lastAtlasFont = '';
       entry = { sx, sy, sw: tileW, sh: tileH };
       glyphMap.set(key, entry);
       return entry;
-    };
-
-    const isCellSelected = (col, bufRow) => {
-      if (!selStart || !selEnd) return false;
-      let [c0, r0] = selStart;
-      let [c1, r1] = selEnd;
-      if (r0 > r1 || (r0 === r1 && c0 > c1)) {
-        const tc = c0; c0 = c1; c1 = tc;
-        const tr = r0; r0 = r1; r1 = tr;
-      }
-      if (r0 === r1 && c0 === c1) return false;
-      if (selColMode) {
-        const minC = Math.min(c0, c1);
-        const maxC = Math.max(c0, c1);
-        return bufRow >= r0 && bufRow <= r1 && col >= minC && col < maxC;
-      }
-      if (bufRow < r0 || bufRow > r1) return false;
-      if (r0 === r1) return col >= c0 && col < c1;
-      if (bufRow === r0) return col >= c0;
-      if (bufRow === r1) return col < c1;
-      return true;
     };
 
     const syncBlinkTimer = () => {
@@ -4038,8 +4067,38 @@
       const curStyle = coreService?.decPrivateModes?.cursorStyle ?? opts.cursorStyle ?? 'block';
       const curInactive = opts.cursorInactiveStyle ?? 'outline';
 
+      // Precompute normalized selection bounds once per renderRows pass instead of per cell
+      let hasSelection = false;
+      let selC0 = 0;
+      let selR0 = 0;
+      let selC1 = 0;
+      let selR1 = 0;
+      if (selStart && selEnd) {
+        selC0 = selStart[0];
+        selR0 = selStart[1];
+        selC1 = selEnd[0];
+        selR1 = selEnd[1];
+        if (selR0 > selR1 || (selR0 === selR1 && selC0 > selC1)) {
+          const tc = selC0; selC0 = selC1; selC1 = tc;
+          const tr = selR0; selR0 = selR1; selR1 = tr;
+        }
+        hasSelection = !(selR0 === selR1 && selC0 === selC1);
+      }
+      const selMinCol = selColMode ? Math.min(selC0, selC1) : 0;
+      const selMaxCol = selColMode ? Math.max(selC0, selC1) : 0;
+
       const sRow = Math.max(0, startRow);
       const eRow = Math.min(rows - 1, endRow);
+      const rowWidthPx = cols * cellW;
+      const ulH = Math.max(1, Math.round(cellH / 16));
+      const dpr = browserService?.dpr || window.devicePixelRatio || 1;
+      let curFillStyle = '';
+      const setFill = (css) => {
+        if (curFillStyle !== css) {
+          curFillStyle = css;
+          ctx.fillStyle = css;
+        }
+      };
 
       for (let vpRow = sRow; vpRow <= eRow; vpRow++) {
         const bufRow = vpRow + buf.ydisp;
@@ -4047,26 +4106,71 @@
         const line = buf.lines.get(bufRow);
 
         // Base clear with theme background (1 single GPU fillRect for the entire row)
-        ctx.fillStyle = defaultBg;
-        ctx.fillRect(0, yPx, cols * cellW, cellH);
+        setFill(defaultBg);
+        ctx.fillRect(0, yPx, rowWidthPx, cellH);
         if (!line) continue;
+
+        const rowHasSelection = hasSelection && bufRow >= selR0 && bufRow <= selR1;
+        const rowIsCursorRow = cursorShown && bufRow === cursorBufRow;
+        const rowHasLinkHover = Boolean(
+          hoverLinkRange && vpRow >= hoverLinkRange.y1 && vpRow <= hoverLinkRange.y2
+        );
+
+        let bgRunColor = '';
+        let bgRunStartPx = 0;
+        let bgRunEndPx = 0;
+        const flushBgRun = () => {
+          if (bgRunColor) {
+            setFill(bgRunColor);
+            ctx.fillRect(bgRunStartPx, yPx, bgRunEndPx - bgRunStartPx, cellH);
+            bgRunColor = '';
+          }
+        };
 
         for (let col = 0; col < cols; col++) {
           line.loadCell(col, workCell);
           const wCells = workCell.getWidth();
           if (wCells === 0) continue;
 
-          const selected = isCellSelected(col, bufRow);
-          const isCursorCell = cursorShown && bufRow === cursorBufRow && col === cursorCol;
+          const isCursorCell = rowIsCursorRow && col === cursorCol;
+          let bgMode = workCell.getBgColorMode();
+          const inv = Boolean(workCell.isInverse());
+
+          // Fast-path for plain default-background blank/space cells (70%+ of typical Vim/code buffers)
+          if (!rowHasSelection && !isCursorCell && !rowHasLinkHover && bgMode === 0 && !inv) {
+            const rawChars = workCell.isInvisible() ? '' : workCell.getChars();
+            if (
+              (!rawChars || rawChars === ' ') &&
+              !workCell.isUnderline() &&
+              !workCell.isStrikethrough() &&
+              !workCell.isOverline()
+            ) {
+              continue;
+            }
+          }
+
+          let selected = false;
+          if (rowHasSelection) {
+            if (selColMode) {
+              selected = col >= selMinCol && col < selMaxCol;
+            } else if (selR0 === selR1) {
+              selected = col >= selC0 && col < selC1;
+            } else if (bufRow === selR0) {
+              selected = col >= selC0;
+            } else if (bufRow === selR1) {
+              selected = col < selC1;
+            } else {
+              selected = true;
+            }
+          }
+
           const isBlockCursorActive =
             isCursorCell &&
             ((isFocused && curStyle === 'block' && blinkVisible) || (!isFocused && curInactive === 'block'));
 
           let fgMode = workCell.getFgColorMode();
           let fgVal = workCell.getFgColor();
-          let bgMode = workCell.getBgColorMode();
           let bgVal = workCell.getBgColor();
-          const inv = Boolean(workCell.isInverse());
           if (inv) {
             const tm = fgMode; fgMode = bgMode; bgMode = tm;
             const tv = fgVal; fgVal = bgVal; bgVal = tv;
@@ -4108,18 +4212,25 @@
 
           if (!chars || chars === ' ') {
             if (cellBg !== defaultBg) {
-              ctx.fillStyle = cellBg;
-              ctx.fillRect(xPx, yPx, spanW, cellH);
+              if (bgRunColor === cellBg && bgRunEndPx === xPx) {
+                bgRunEndPx += spanW;
+              } else {
+                flushBgRun();
+                bgRunColor = cellBg;
+                bgRunStartPx = xPx;
+                bgRunEndPx = xPx + spanW;
+              }
+            } else if (bgRunColor) {
+              flushBgRun();
             }
           } else {
+            if (bgRunColor) flushBgRun();
             let flags = 0;
             if (isBold) flags |= 1;
             if (workCell.isItalic()) flags |= 2;
             if (workCell.isDim()) flags |= 4;
 
-            let span = wCells;
-            // Allow single-cell Nerd Font / PUA glyphs followed by an empty space with identical bg to use 1 cell cleanly
-            const tile = getOrRasterizeGlyph(chars, cellFg, cellBg, flags, span);
+            const tile = getOrRasterizeGlyph(chars, cellFg, cellBg, flags, wCells);
             if (tile) {
               ctx.drawImage(atlasCanvas, tile.sx, tile.sy, tile.sw, tile.sh, xPx, yPx, tile.sw, tile.sh);
             }
@@ -4127,13 +4238,20 @@
 
           // Text decorations (underline / strikethrough / overline / link hover)
           const hasLinkHover =
-            hoverLinkRange &&
-            vpRow >= hoverLinkRange.y1 &&
-            vpRow <= hoverLinkRange.y2 &&
+            rowHasLinkHover &&
             (vpRow > hoverLinkRange.y1 || col >= hoverLinkRange.x1) &&
             (vpRow < hoverLinkRange.y2 || col < hoverLinkRange.x2);
 
-          if (workCell.isUnderline() || hasLinkHover) {
+          const hasUnderline = workCell.isUnderline() || hasLinkHover;
+          const hasStrike = workCell.isStrikethrough();
+          const hasOverline = workCell.isOverline();
+          const hasAltCursor = isCursorCell && !isBlockCursorActive;
+
+          if (hasUnderline || hasStrike || hasOverline || hasAltCursor) {
+            if (bgRunColor) flushBgRun();
+          }
+
+          if (hasUnderline) {
             let ulCss = cellFg;
             if (workCell.isUnderline() && !workCell.isUnderlineColorDefault()) {
               if (workCell.isUnderlineColorRGB()) {
@@ -4142,27 +4260,23 @@
                 ulCss = colors.ansi[workCell.getUnderlineColor()]?.css || cellFg;
               }
             }
-            const ulH = Math.max(1, Math.round(cellH / 16));
-            ctx.fillStyle = ulCss;
+            setFill(ulCss);
             ctx.fillRect(xPx, yPx + cellH - ulH - 1, spanW, ulH);
           }
-          if (workCell.isStrikethrough()) {
-            const stH = Math.max(1, Math.round(cellH / 16));
-            ctx.fillStyle = cellFg;
-            ctx.fillRect(xPx, yPx + Math.floor(cellH / 2), spanW, stH);
+          if (hasStrike) {
+            setFill(cellFg);
+            ctx.fillRect(xPx, yPx + Math.floor(cellH / 2), spanW, ulH);
           }
-          if (workCell.isOverline()) {
-            const ovH = Math.max(1, Math.round(cellH / 16));
-            ctx.fillStyle = cellFg;
-            ctx.fillRect(xPx, yPx, spanW, ovH);
+          if (hasOverline) {
+            setFill(cellFg);
+            ctx.fillRect(xPx, yPx, spanW, ulH);
           }
 
           // Non-block cursors (bar, underline, unfocused outline)
-          if (isCursorCell && !isBlockCursorActive) {
+          if (hasAltCursor) {
             const curCss = colors.cursor?.css || '#7aa2f7';
-            const dpr = browserService?.dpr || window.devicePixelRatio || 1;
             if (isFocused && blinkVisible) {
-              ctx.fillStyle = curCss;
+              setFill(curCss);
               if (curStyle === 'bar') {
                 const bw = Math.max(2, Math.round((opts.cursorWidth || 2) * dpr));
                 ctx.fillRect(xPx, yPx, bw, cellH);
@@ -4172,20 +4286,21 @@
               }
             } else if (!isFocused && curInactive && curInactive !== 'none') {
               const lw = Math.max(1, Math.round(dpr));
-              ctx.strokeStyle = curCss;
-              ctx.lineWidth = lw;
               if (curInactive === 'outline') {
+                ctx.strokeStyle = curCss;
+                ctx.lineWidth = lw;
                 ctx.strokeRect(xPx + lw / 2, yPx + lw / 2, spanW - lw, cellH - lw);
               } else if (curInactive === 'bar') {
-                ctx.fillStyle = curCss;
+                setFill(curCss);
                 ctx.fillRect(xPx, yPx, lw * 2, cellH);
               } else if (curInactive === 'underline') {
-                ctx.fillStyle = curCss;
+                setFill(curCss);
                 ctx.fillRect(xPx, yPx + cellH - lw * 2, spanW, lw * 2);
               }
             }
           }
         }
+        if (bgRunColor) flushBgRun();
       }
 
       lastCursorVpRow = cursorBufRow - buf.ydisp;
@@ -4525,13 +4640,18 @@
     const pendingCommands = [];
     const startupAutoCommands = [];
 
-    // Per-pane RAF + fallback timer output coalescer: small interactive echoes write immediately,
-    // heavy TUI/log bursts coalesce per frame, and setTimeout(32ms) prevents freezes when RAF is throttled!
+    // Per-pane single-VSync output path + burst coalescer:
+    // Interactive frames (up to 64 KiB/frame — covers full TrueColor Vim/Neovim `j`/`k` redraws!) feed xterm.js
+    // synchronously with 0 extra RAF delay so they render on the very next display VSync (120Hz/144Hz ready),
+    // while massive `cat` dumps (>64 KiB/frame) coalesce safely in writeQueue without blocking input!
     const MAX_QUEUED_WRITE_BYTES = 4 * 1024 * 1024;
+    const MAX_SYNC_FRAME_BYTES = 65536;
     let writeQueue = [];
     let writeQueueBytes = 0;
     let writeRaf = 0;
     let writeFallbackTimer = 0;
+    let syncFrameBytes = 0;
+    let syncFrameResetRaf = 0;
     let expectingReplayBinary = false;
     let activeReplayWrites = 0;
 
@@ -4549,6 +4669,11 @@
     const clearPendingWriteQueue = () => {
       writeQueue = [];
       writeQueueBytes = 0;
+      syncFrameBytes = 0;
+      if (syncFrameResetRaf) {
+        cancelAnimationFrame(syncFrameResetRaf);
+        syncFrameResetRaf = 0;
+      }
       activeReplayWrites = 0;
       cancelScheduledWriteFlush();
     };
@@ -4622,8 +4747,20 @@
         term.write(u8, finishReplay);
         return;
       }
-      // Instant fast-path for interactive keystroke echo (< 512 bytes when queue is idle)
-      if (!writeRaf && !writeFallbackTimer && writeQueue.length === 0 && u8.byteLength <= 512) {
+      // Zero-delay synchronous path for interactive echoes & full Vim/Neovim redraws (<= 64 KiB per frame)
+      if (
+        !writeRaf &&
+        !writeFallbackTimer &&
+        writeQueue.length === 0 &&
+        syncFrameBytes + u8.byteLength <= MAX_SYNC_FRAME_BYTES
+      ) {
+        syncFrameBytes += u8.byteLength;
+        if (!syncFrameResetRaf) {
+          syncFrameResetRaf = requestAnimationFrame(() => {
+            syncFrameResetRaf = 0;
+            syncFrameBytes = 0;
+          });
+        }
         term.write(u8);
         return;
       }
@@ -4658,7 +4795,7 @@
 
     const sendRawInput = (str) => {
       if (ws && ws.readyState === WebSocket.OPEN && str) {
-        ws.send(utf8Encoder.encode(str));
+        ws.send(encodePtyInputFast(str));
       }
     };
 
@@ -5032,7 +5169,6 @@
                     'Digit2',
                     'KeyB',
                     'KeyL',
-                    'KeyH',
                     'KeyP',
                     'KeyF',
                     'Comma',
@@ -5056,7 +5192,6 @@
                     'KeyT',
                     'KeyW',
                     'KeyX',
-                    'KeyH',
                     'BracketLeft',
                     'BracketRight',
                     'Equal'
@@ -5092,7 +5227,7 @@
             !ev.shiftKey &&
             !ev.metaKey &&
             !isAltGraph &&
-            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'KeyB', 'KeyH'].includes(ev.code)
+            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'KeyB'].includes(ev.code)
           ) {
             return false;
           }
@@ -5192,19 +5327,23 @@
 
           let ibxScanTimer = null;
           let taskMentionScanTimer = null;
+          const isInAltScreen = () => term?.buffer?.active?.type === 'alternate';
           const scheduleIbxBufferScan = (delayMs = 240) => {
-            if (pane.dedicatedInstabox) return;
-            clearTimeout(ibxScanTimer);
+            if (pane.dedicatedInstabox || ibxScanTimer || isInAltScreen()) return;
             ibxScanTimer = setTimeout(() => {
-              if (!disposed && mySeq === connectSeq) scanXtermBufferForInstabox(pane, socket);
+              ibxScanTimer = null;
+              if (!disposed && mySeq === connectSeq && !isInAltScreen()) {
+                scanXtermBufferForInstabox(pane, socket);
+              }
             }, delayMs);
           };
           const scheduleTaskMentionBufferScan = (delayMs = 580) => {
-            if (pane.taskMeta || pane.worktreeMeta || !hadUserInputOnConn) return;
-            clearTimeout(taskMentionScanTimer);
+            if (pane.taskMeta || pane.worktreeMeta || !hadUserInputOnConn || taskMentionScanTimer || isInAltScreen()) {
+              return;
+            }
             taskMentionScanTimer = setTimeout(() => {
               taskMentionScanTimer = null;
-              if (!disposed && mySeq === connectSeq && activeReplayWrites === 0) {
+              if (!disposed && mySeq === connectSeq && activeReplayWrites === 0 && !isInAltScreen()) {
                 scanXtermBufferForTaskMention(pane);
               }
             }, delayMs);
@@ -5220,9 +5359,11 @@
               const isReplay = expectingReplayBinary;
               expectingReplayBinary = false;
               enqueuePtyOutput(ev.data, isReplay);
-              scheduleIbxBufferScan(240);
-              if (!isReplay) {
-                scheduleTaskMentionBufferScan(580);
+              if (!isInAltScreen()) {
+                scheduleIbxBufferScan(240);
+                if (!isReplay) {
+                  scheduleTaskMentionBufferScan(580);
+                }
               }
               if (!shellReady) {
                 clearTimeout(readyTimer);
@@ -5419,7 +5560,7 @@
           }
           sendRawInput(data);
 
-          if (!pane.taskMeta && !pane.worktreeMeta && data) {
+          if (!pane.taskMeta && !pane.worktreeMeta && data && term.buffer?.active?.type !== 'alternate') {
             const cleanChunk = data.replace(/\x1b\[20[01]~/g, '');
             if (cleanChunk.charCodeAt(0) !== 0x1b) {
               for (let i = 0; i < cleanChunk.length; i++) {
@@ -7660,7 +7801,6 @@
             <h4>Terminales y Tabs</h4>
             <div class="mdv-help-row"><span>Moverse entre paneles y pestañas</span><span><kbd class="mdv-kbd">Alt + ← / ↓ / ↑ / →</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar tab Markdown / Clickup</span><span><kbd class="mdv-kbd">Alt+1/2</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
-            <div class="mdv-help-row"><span>Cambiar Home Local / Instabox</span><span><kbd class="mdv-kbd">Alt+H</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">Alt+B</kbd></span></div>
             <div class="mdv-help-row"><span>Split Right / Down en zona actual</span><span><kbd class="mdv-kbd">Ctrl+Alt+R</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+D</kbd></span></div>
             <div class="mdv-help-row"><span>Forzar nuevo Split Terminal</span><span><kbd class="mdv-kbd">Alt+Shift+R</kbd> / <kbd class="mdv-kbd">Alt+Shift+D</kbd></span></div>
@@ -8100,9 +8240,7 @@
     if (pathAttr) loadDocumentInPane(pane.id, pathAttr, { pushState: true });
   }
 
-  window.addEventListener(
-    'keydown',
-    async (e) => {
+  async function handleGlobalKeydownAsync(e) {
       if (isBrowserPickerOpen()) {
         await handleBrowserPickerKeydown(e);
         return;
@@ -8133,9 +8271,8 @@
           closeHomeMenu({ restoreTerminalFocus: true });
           return;
         }
-        const isToggleHomeShortcut = isMacPlatform
-          ? e.metaKey && !e.ctrlKey && !e.altKey && (e.code === 'KeyL' || e.code === 'KeyH')
-          : e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.code === 'KeyH';
+        const isToggleHomeShortcut =
+          isMacPlatform && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.code === 'KeyL';
         if (!isToggleHomeShortcut) {
           return;
         }
@@ -8336,12 +8473,8 @@
             return;
           }
 
-          // ⌘L or ⌘H / ⌘⇧H => open / close Home Local / Instabox menu
-          if (
-            (!e.shiftKey && (e.code === 'KeyL' || kLow === 'l')) ||
-            e.code === 'KeyH' ||
-            kLow === 'h'
-          ) {
+          // ⌘L => open / close Home Local / Instabox menu
+          if (!e.shiftKey && (e.code === 'KeyL' || kLow === 'l')) {
             e.preventDefault();
             e.stopPropagation();
             toggleHomeMenu();
@@ -8590,12 +8723,6 @@
           e.preventDefault();
           e.stopPropagation();
           toggleSideZone(true);
-          return;
-        }
-        if (e.code === 'KeyH') {
-          e.preventDefault();
-          e.stopPropagation();
-          toggleHomeMenu();
           return;
         }
       }
@@ -9122,6 +9249,31 @@
           closeMarkdownPane(pane.id);
           break;
       }
+  }
+
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      // Zero-Promise synchronous fast-path for terminal typing & Vim navigation
+      if (
+        focusZone === 'terminal' &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        (!modalEl || modalEl.hidden) &&
+        !activeOpenCombobox &&
+        !isBrowserPickerOpen() &&
+        !isSettingsMenuOpen() &&
+        !isHomeMenuOpen() &&
+        !isWslMenuOpen() &&
+        !isIbxMenuOpen() &&
+        !isTermMoreMenuOpen() &&
+        !isCuSessionsMenuOpen() &&
+        !(e.getModifierState && e.getModifierState('AltGraph'))
+      ) {
+        return;
+      }
+      handleGlobalKeydownAsync(e);
     },
     { capture: true }
   );

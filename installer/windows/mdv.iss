@@ -1,5 +1,5 @@
 #define MyAppName "mdv"
-#define MyAppVersion "2.7.1"
+#define MyAppVersion "2.7.2"
 #define MyAppPublisher "Daniel Molina"
 #define MyAppURL "https://github.com/dmolinae/mdv"
 #define MyAppExeName "mdv.exe"

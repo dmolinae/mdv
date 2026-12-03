@@ -1015,7 +1015,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.38.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.39.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1035,7 +1035,7 @@ fn build_html_shell(
       <div id="mdv-home-wrap" class="mdv-home-wrap">
         <div class="mdv-file-badge">
           <span id="mdv-live-dot" class="mdv-live-dot" title="Servidor conectado"></span>
-          <button type="button" id="mdv-home-btn" class="mdv-home-trigger" aria-haspopup="true" aria-expanded="false" title="Cambiar Home Local / Instabox (Alt+H)">
+          <button type="button" id="mdv-home-btn" class="mdv-home-trigger" aria-haspopup="true" aria-expanded="false" title="Cambiar Home Local / Instabox">
             <span id="mdv-home-cloud-icon" class="mdv-home-cloud-icon"{remote_badge_hidden}>☁</span>
             <strong class="mdv-workspace-crumb-main" title="{ws_full}">{ws_name}</strong>
             <span class="mdv-home-caret">▾</span>
@@ -1450,7 +1450,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.38.0"></script>
+  <script src="/assets/app.js?v=2.39.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
