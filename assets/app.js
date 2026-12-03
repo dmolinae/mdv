@@ -1600,6 +1600,17 @@
       return;
     }
 
+    // Proactively prewarm installed WSL distros as soon as the menu opens so switching or splitting is instant!
+    const prewarmBaseCwd =
+      (targetPane && !targetPane.dedicatedInstabox && !parseInstaboxUri(targetPane.liveCwd) && targetPane.liveCwd) ||
+      resolvePreferredCwd() ||
+      '';
+    for (const d of wslState.distros.slice(0, 3)) {
+      if (d?.name) {
+        requestPtyPrewarm({ cwd: prewarmBaseCwd, wslDistro: d.name });
+      }
+    }
+
     const rowsHtml = wslState.distros
       .map((d) => {
         const isCurrent =
@@ -4498,6 +4509,39 @@
     return '';
   }
 
+  const prewarmClientDedupMap = new Map(); // key -> timestamp ms
+  function requestPtyPrewarm({ cwd = '', wslDistro = '' } = {}) {
+    const cleanCwd = String(cwd || '').trim();
+    if (cleanCwd && parseInstaboxUri(cleanCwd)) return;
+    const cleanWsl = String(wslDistro || '').trim();
+    const effectiveCwd = cleanCwd || resolvePreferredCwd() || '';
+    if (effectiveCwd && parseInstaboxUri(effectiveCwd)) return;
+    const effectiveWsl = cleanWsl || resolveCurrentWslDistro() || '';
+    const dedupKey = `${normalizeComparablePath(effectiveCwd)}||${effectiveWsl.toLowerCase()}`;
+    const now = Date.now();
+    const prevTs = prewarmClientDedupMap.get(dedupKey) || 0;
+    if (now - prevTs < 6000) return;
+    if (prewarmClientDedupMap.size > 64) {
+      for (const [k, ts] of prewarmClientDedupMap.entries()) {
+        if (now - ts > 15000) prewarmClientDedupMap.delete(k);
+      }
+    }
+    prewarmClientDedupMap.set(dedupKey, now);
+    const samplePane = activeTermPane();
+    const cols = samplePane?.term?.cols || 90;
+    const rows = samplePane?.term?.rows || 26;
+    fetch('/api/pty/prewarm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cwd: effectiveCwd || undefined,
+        wslDistro: effectiveWsl || undefined,
+        cols,
+        rows
+      })
+    }).catch(() => {});
+  }
+
   function isSyntheticTerminalQueryReply(str) {
     if (!str || str.charCodeAt(0) !== 0x1b) return false;
     return /^\x1b(?:\[[?>=]?[\d;]*c|\[\??\d+;\d+R|\[0n|\[\??[\d;]+\$y|\[[468];\d+;\d+t|\[\?\d*u|\](?:4;\d+|5;\d+|1\d|52;[^;]*);[^\x07\x1b]*(?:\x07|\x1b\\)|P[01]\$r[\s\S]*?\x1b\\|P>\|[\s\S]*?\x1b\\|P![|][\s\S]*?\x1b\\)$/.test(
@@ -4628,7 +4672,9 @@
     let lastSentRows = 0;
     let disposed = false;
     let shellReady = false;
+    let backendShellReady = false;
     let readyTimer = null;
+    let promoteReadyTimer = 0;
     let connectSeq = 0;
     let reconnectTimer = 0;
     let reconnectAttempts = 0;
@@ -4637,7 +4683,8 @@
     let connectedAt = 0;
     let hadUserInputOnConn = false;
     let retriedFallbackCwd = false;
-    const pendingCommands = [];
+    let flushingPendingInput = false;
+    const pendingInputQueue = [];
     const startupAutoCommands = [];
 
     // Per-pane single-VSync output path + burst coalescer:
@@ -4742,6 +4789,9 @@
           finished = true;
           clearTimeout(replayGuard);
           activeReplayWrites = Math.max(0, activeReplayWrites - 1);
+          if (activeReplayWrites === 0 && backendShellReady && !shellReady) {
+            schedulePromoteShellReady(0);
+          }
         };
         const replayGuard = setTimeout(finishReplay, 450);
         term.write(u8, finishReplay);
@@ -4799,12 +4849,164 @@
       }
     };
 
-    const flushPendingCommands = () => {
-      if (disposed || !ws || ws.readyState !== WebSocket.OPEN || !pendingCommands.length) return;
-      pane.fitTerminal();
-      const batch = pendingCommands.splice(0, pendingCommands.length);
-      for (const cmdLine of batch) {
-        sendRawInput(`${cmdLine}\r`);
+    const enqueuePendingInput = (entry) => {
+      if (!entry) return;
+      if (entry.kind === 'raw') {
+        if (!entry.data) return;
+        const last = pendingInputQueue[pendingInputQueue.length - 1];
+        if (last && last.kind === 'raw' && last.data.length + entry.data.length <= 16384) {
+          last.data += entry.data;
+          return;
+        }
+      }
+      if (pendingInputQueue.length >= 256) {
+        const dropIdx = pendingInputQueue.findIndex((it) => it.kind !== 'cmd');
+        if (dropIdx >= 0) pendingInputQueue.splice(dropIdx, 1);
+        else pendingInputQueue.shift();
+      }
+      pendingInputQueue.push(entry);
+    };
+
+    const flushPendingInputQueue = () => {
+      if (
+        flushingPendingInput ||
+        disposed ||
+        !shellReady ||
+        !ws ||
+        ws.readyState !== WebSocket.OPEN ||
+        pendingInputQueue.length === 0
+      ) {
+        return;
+      }
+      flushingPendingInput = true;
+      try {
+        if (!pane.isHidden) {
+          pane.fitTerminal();
+        }
+        while (
+          pendingInputQueue.length > 0 &&
+          !disposed &&
+          shellReady &&
+          ws &&
+          ws.readyState === WebSocket.OPEN
+        ) {
+          const item = pendingInputQueue.shift();
+          if (!item) continue;
+          if (item.kind === 'cmd') {
+            sendRawInput(`${item.cmdLine}\r`);
+          } else if (item.kind === 'paste') {
+            if (term) {
+              term.paste(item.text);
+            } else {
+              sendRawInput(item.text);
+            }
+          } else if (item.kind === 'raw') {
+            sendRawInput(item.data);
+          }
+        }
+      } finally {
+        flushingPendingInput = false;
+      }
+    };
+
+    let promoteWaitStartedAt = 0;
+    let resizeSettledForConn = false;
+    const schedulePromoteShellReady = (delayMs = 0) => {
+      if (disposed || shellReady || !backendShellReady) return;
+      clearTimeout(promoteReadyTimer);
+      promoteReadyTimer = 0;
+      if (!promoteWaitStartedAt) {
+        promoteWaitStartedAt = Date.now();
+      }
+      const runCheck = () => {
+        promoteReadyTimer = 0;
+        if (disposed || shellReady || !backendShellReady) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+        // Wait briefly for initial replay buffer write so xterm processes `?2004h` (bracketed paste)
+        // and prompt escape codes before flushing queued pastes or commands!
+        const waitingReplay =
+          (expectingReplayBinary || activeReplayWrites > 0 || writeQueue.length > 0) &&
+          Date.now() - promoteWaitStartedAt < 380;
+        if (waitingReplay) {
+          promoteReadyTimer = setTimeout(runCheck, 14);
+          return;
+        }
+
+        let dimsJustChanged = false;
+        if (!pane.isHidden) {
+          const prevCols = lastSentCols;
+          const prevRows = lastSentRows;
+          pane.fitTerminal();
+          pane.refreshCanvas();
+          dimsJustChanged =
+            prevCols > 0 &&
+            prevRows > 0 &&
+            (lastSentCols !== prevCols || lastSentRows !== prevRows);
+        }
+
+        if (dimsJustChanged && pendingInputQueue.length > 0 && !resizeSettledForConn) {
+          resizeSettledForConn = true;
+          promoteReadyTimer = setTimeout(runCheck, 24);
+          return;
+        }
+
+        clearTimeout(readyTimer);
+        readyTimer = null;
+        shellReady = true;
+        flushPendingInputQueue();
+      };
+
+      if (delayMs > 0) {
+        promoteReadyTimer = setTimeout(runCheck, delayMs);
+      } else if (!pane.isHidden && document.visibilityState !== 'hidden') {
+        requestAnimationFrame(() => {
+          if (!disposed && !shellReady && backendShellReady) {
+            runCheck();
+          }
+        });
+      } else {
+        promoteReadyTimer = setTimeout(runCheck, 12);
+      }
+    };
+
+    const deliverPasteText = (text) => {
+      if (!text || disposed) return;
+      hadUserInputOnConn = true;
+      if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
+        pane.ensureHealthyConnection({ afterWake: false });
+      }
+      if (
+        shellReady &&
+        ws &&
+        ws.readyState === WebSocket.OPEN &&
+        pendingInputQueue.length === 0
+      ) {
+        if (term) {
+          term.paste(text);
+        } else {
+          sendRawInput(text);
+        }
+      } else {
+        enqueuePendingInput({ kind: 'paste', text });
+      }
+    };
+
+    const deliverUserKeystroke = (seq) => {
+      if (!seq || disposed) return;
+      hadUserInputOnConn = true;
+      if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
+        pane.ensureHealthyConnection({ afterWake: false });
+      }
+      if (
+        shellReady &&
+        ws &&
+        ws.readyState === WebSocket.OPEN &&
+        pendingInputQueue.length === 0
+      ) {
+        sendRawInput(seq);
+      } else {
+        enqueuePendingInput({ kind: 'raw', data: seq });
       }
     };
 
@@ -4874,11 +5076,14 @@
           pane.titleEl.textContent = `WSL (${dirName})`;
         }
         clearTimeout(readyTimer);
+        clearTimeout(promoteReadyTimer);
+        promoteReadyTimer = 0;
         clearTimeout(reconnectTimer);
         reconnectTimer = 0;
         intentionalExit = true;
         connectSeq++;
         shellReady = false;
+        backendShellReady = false;
         closeCurrentSocket();
         await fetch('/api/pty/kill', {
           method: 'POST',
@@ -4959,11 +5164,19 @@
         if (!hadUserInputOnConn && startupAutoCommands.length < 4) {
           startupAutoCommands.push(cmdLine);
         }
-        if (shellReady && ws && ws.readyState === WebSocket.OPEN) {
+        if (
+          shellReady &&
+          ws &&
+          ws.readyState === WebSocket.OPEN &&
+          pendingInputQueue.length === 0
+        ) {
           pane.fitTerminal();
           sendRawInput(`${cmdLine}\r`);
         } else {
-          pendingCommands.push(cmdLine);
+          enqueuePendingInput({ kind: 'cmd', cmdLine });
+          if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
+            pane.ensureHealthyConnection?.({ afterWake: false });
+          }
         }
       },
       fitTerminal(forceSend = false) {
@@ -5041,8 +5254,24 @@
             } else {
               const clipText = await readTextFromClipboard();
               if (clipText && !disposed) {
-                term.paste(clipText);
+                deliverPasteText(clipText);
               }
+            }
+          },
+          true
+        );
+
+        // Guard native OS/browser paste (e.g. Ctrl+V on Windows/Linux) while the shell is still booting
+        // so xterm waits until bracketed paste (`?2004h`) and the prompt are ready!
+        wrapEl.addEventListener(
+          'paste',
+          (ev) => {
+            if (disposed || shellReady) return;
+            const pasted = ev.clipboardData?.getData('text/plain');
+            if (pasted) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              deliverPasteText(pasted);
             }
           },
           true
@@ -5068,7 +5297,7 @@
                 if (ev.type === 'keydown') {
                   ev.preventDefault();
                   ev.stopPropagation();
-                  sendRawInput('\x01');
+                  deliverUserKeystroke('\x01');
                 }
                 return false;
               }
@@ -5076,7 +5305,7 @@
                 if (ev.type === 'keydown') {
                   ev.preventDefault();
                   ev.stopPropagation();
-                  sendRawInput('\x05');
+                  deliverUserKeystroke('\x05');
                 }
                 return false;
               }
@@ -5084,7 +5313,7 @@
                 if (ev.type === 'keydown') {
                   ev.preventDefault();
                   ev.stopPropagation();
-                  sendRawInput('\x15');
+                  deliverUserKeystroke('\x15');
                 }
                 return false;
               }
@@ -5094,7 +5323,7 @@
                 if (ev.type === 'keydown') {
                   ev.preventDefault();
                   ev.stopPropagation();
-                  sendRawInput('\x1bb');
+                  deliverUserKeystroke('\x1bb');
                 }
                 return false;
               }
@@ -5102,7 +5331,7 @@
                 if (ev.type === 'keydown') {
                   ev.preventDefault();
                   ev.stopPropagation();
-                  sendRawInput('\x1bf');
+                  deliverUserKeystroke('\x1bf');
                 }
                 return false;
               }
@@ -5110,7 +5339,7 @@
                 if (ev.type === 'keydown') {
                   ev.preventDefault();
                   ev.stopPropagation();
-                  sendRawInput('\x17');
+                  deliverUserKeystroke('\x17');
                 }
                 return false;
               }
@@ -5138,7 +5367,7 @@
                 if (!ev.shiftKey && (ev.code === 'KeyV' || kLow === 'v')) {
                   if (ev.type === 'keydown') {
                     readTextFromClipboard().then((txt) => {
-                      if (txt && !disposed) term.paste(txt);
+                      if (txt && !disposed) deliverPasteText(txt);
                     });
                   }
                   return false;
@@ -5244,7 +5473,7 @@
             if (ev.code === 'KeyV') {
               if (ev.type === 'keydown') {
                 readTextFromClipboard().then((txt) => {
-                  if (txt && !disposed) term.paste(txt);
+                  if (txt && !disposed) deliverPasteText(txt);
                 });
               }
               return false;
@@ -5291,12 +5520,17 @@
           const wsUrl = `${proto}//${location.host}/ws/pty?${qp.toString()}`;
           intentionalExit = false;
           shellReady = false;
+          backendShellReady = false;
+          promoteWaitStartedAt = 0;
+          resizeSettledForConn = false;
           expectingReplayBinary = false;
           lastSentCols = 0;
           lastSentRows = 0;
           connectedAt = Date.now();
           hadUserInputOnConn = false;
           clearTimeout(readyTimer);
+          clearTimeout(promoteReadyTimer);
+          promoteReadyTimer = 0;
 
           let socket;
           try {
@@ -5316,13 +5550,16 @@
           socket.onopen = () => {
             if (mySeq !== connectSeq || disposed) return;
             reconnectAttempts = 0;
+            // Safety ceiling ONLY if a custom shell emits neither OSC nor visible prompt bytes;
+            // normal readiness is driven deterministically by `msg.shellReady` / `msg.type === 'shell_ready'`!
+            const safetyTimeoutMs = pane.dedicatedInstabox ? 15000 : 4800;
             readyTimer = setTimeout(() => {
               if (mySeq !== connectSeq || disposed) return;
               if (!shellReady) {
-                shellReady = true;
-                flushPendingCommands();
+                backendShellReady = true;
+                schedulePromoteShellReady(0);
               }
-            }, 900);
+            }, safetyTimeoutMs);
           };
 
           let ibxScanTimer = null;
@@ -5365,13 +5602,8 @@
                   scheduleTaskMentionBufferScan(580);
                 }
               }
-              if (!shellReady) {
-                clearTimeout(readyTimer);
-                readyTimer = setTimeout(() => {
-                  if (mySeq !== connectSeq || disposed) return;
-                  shellReady = true;
-                  flushPendingCommands();
-                }, 160);
+              if (!shellReady && backendShellReady && activeReplayWrites === 0) {
+                schedulePromoteShellReady(0);
               }
             } else if (typeof ev.data === 'string') {
               try {
@@ -5406,16 +5638,19 @@
                       remotePath: msg.remotePath
                     });
                   }
-                  if (msg.reattached || msg.prewarmed) {
+                  if (msg.reattached || msg.shellReady) {
                     clearTimeout(readyTimer);
-                    shellReady = true;
+                    readyTimer = null;
+                    backendShellReady = true;
                     if (!pane.isHidden) {
                       requestAnimationFrame(() => {
                         if (disposed || mySeq !== connectSeq) return;
                         pane.fitTerminal(Boolean(msg.reattached || isReconnect));
                         pane.refreshCanvas();
-                        flushPendingCommands();
+                        schedulePromoteShellReady(0);
                       });
+                    } else {
+                      schedulePromoteShellReady(0);
                     }
                   } else if (!pane.isHidden) {
                     requestAnimationFrame(() => {
@@ -5424,6 +5659,11 @@
                       pane.refreshCanvas();
                     });
                   }
+                } else if (msg.type === 'shell_ready') {
+                  clearTimeout(readyTimer);
+                  readyTimer = null;
+                  backendShellReady = true;
+                  schedulePromoteShellReady(0);
                 } else if (msg.type === 'sync_reset') {
                   clearPendingWriteQueue();
                   term.reset();
@@ -5455,8 +5695,11 @@
                     pane.instabox = null;
                     pane.remoteCwd = '';
                     if (pane.ibxBadgeEl) pane.ibxBadgeEl.hidden = true;
-                    if (pendingCommands.length === 0 && startupAutoCommands.length > 0) {
-                      pendingCommands.push(...startupAutoCommands);
+                    const hasQueuedCmd = pendingInputQueue.some((it) => it.kind === 'cmd');
+                    if (!hasQueuedCmd && startupAutoCommands.length > 0) {
+                      for (const cmdLine of startupAutoCommands) {
+                        enqueuePendingInput({ kind: 'cmd', cmdLine });
+                      }
                     }
                     fetch('/api/pty/kill', {
                       method: 'POST',
@@ -5508,12 +5751,15 @@
           socket.onclose = () => {
             if (mySeq !== connectSeq || disposed || intentionalExit) return;
             clearTimeout(readyTimer);
+            clearTimeout(promoteReadyTimer);
+            promoteReadyTimer = 0;
             clearTimeout(ibxScanTimer);
             if (pongDeadlineTimer) {
               clearTimeout(pongDeadlineTimer);
               pongDeadlineTimer = 0;
             }
             shellReady = false;
+            backendShellReady = false;
             const delay = Math.min(2500, 180 * Math.pow(2, Math.min(reconnectAttempts, 4)));
             reconnectAttempts++;
             reconnectTimer = setTimeout(() => {
@@ -5554,11 +5800,37 @@
           if (activeReplayWrites > 0 && isSyntheticTerminalQueryReply(data)) {
             return;
           }
+          // Live terminal capability/CPR queries (`\x1b[6n`, `\x1b[c`) emitted by Zsh/p10k/Fish during boot
+          // must be answered immediately without waiting for `shellReady` so shell startup never stalls!
+          if (isSyntheticTerminalQueryReply(data)) {
+            sendRawInput(data);
+            return;
+          }
           hadUserInputOnConn = true;
-          if (!ws || ws.readyState !== WebSocket.OPEN) {
+          if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
             pane.ensureHealthyConnection({ afterWake: false });
           }
-          sendRawInput(data);
+          if (!shellReady && data === '\x03') {
+            for (let i = pendingInputQueue.length - 1; i >= 0; i--) {
+              if (pendingInputQueue[i].kind !== 'cmd') {
+                pendingInputQueue.splice(i, 1);
+              }
+            }
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              sendRawInput(data);
+            } else {
+              enqueuePendingInput({ kind: 'raw', data });
+            }
+          } else if (
+            !shellReady ||
+            !ws ||
+            ws.readyState !== WebSocket.OPEN ||
+            (pendingInputQueue.length > 0 && !flushingPendingInput)
+          ) {
+            enqueuePendingInput({ kind: 'raw', data });
+          } else {
+            sendRawInput(data);
+          }
 
           if (!pane.taskMeta && !pane.worktreeMeta && data && term.buffer?.active?.type !== 'alternate') {
             const cleanChunk = data.replace(/\x1b\[20[01]~/g, '');
@@ -5622,6 +5894,7 @@
         intentionalExit = true;
         connectSeq++;
         clearTimeout(readyTimer);
+        clearTimeout(promoteReadyTimer);
         clearTimeout(reconnectTimer);
         if (pane.stateStabilizeTimer) clearTimeout(pane.stateStabilizeTimer);
         if (resizeRaf) cancelAnimationFrame(resizeRaf);
@@ -5962,6 +6235,13 @@
       })
       .join('');
     pane.wtSlotEl.hidden = false;
+    const paneWsl = (!pane.instabox && pane.wslDistro) || resolveCurrentWslDistro() || '';
+    for (const wt of list) {
+      if (wt && wt.exists !== false && wt.path) {
+        requestPtyPrewarm({ cwd: wt.path, wslDistro: paneWsl });
+        break;
+      }
+    }
   }
 
   let wtCheckInFlight = false;
@@ -6104,13 +6384,10 @@
       return;
     }
 
-    // Fast path: if worktree already exists and its pane is already open, focus/show it directly
+    // Fast path: if worktree already exists on disk, open or focus its terminal immediately without blocking on `/api/task-worktrees/ensure`!
     if (alreadyExistsHint && wtPath) {
-      const existingOpen = findExistingWorktreePane(srcPane?.taskMeta?.id || '', wtPath, wtRepo);
-      if (existingOpen) {
-        openTaskWorktreeTerminal(srcPaneId, wtPath, wtRepo, { created: false });
-        return;
-      }
+      openTaskWorktreeTerminal(srcPaneId, wtPath, wtRepo, { created: false });
+      return;
     }
 
     btnEl.disabled = true;
@@ -7873,6 +8150,43 @@
       await setWorkspaceHome(val);
     }
   });
+
+  document.addEventListener(
+    'pointerover',
+    (e) => {
+      const wtBtn = e.target.closest?.('[data-open-worktree][data-wt-exists="1"]');
+      if (wtBtn) {
+        const wtPath = wtBtn.getAttribute('data-open-worktree') || '';
+        const srcPaneId = wtBtn.getAttribute('data-source-pane') || '';
+        const srcPane = srcPaneId ? termPanes.get(srcPaneId) : null;
+        const wsl = (!srcPane?.instabox && srcPane?.wslDistro) || resolveCurrentWslDistro() || '';
+        if (wtPath) requestPtyPrewarm({ cwd: wtPath, wslDistro: wsl });
+        return;
+      }
+      const wslBtn = e.target.closest?.('[data-select-wsl-distro], [data-split-wsl-distro]');
+      if (wslBtn) {
+        const dName =
+          wslBtn.getAttribute('data-select-wsl-distro') ||
+          wslBtn.getAttribute('data-split-wsl-distro') ||
+          '';
+        if (dName) {
+          const srcPane =
+            (wslState.targetPaneId && termPanes.get(wslState.targetPaneId)) || activeTermPane();
+          const cwd =
+            (srcPane && !srcPane.dedicatedInstabox && !parseInstaboxUri(srcPane.liveCwd) && srcPane.liveCwd) ||
+            resolvePreferredCwd() ||
+            '';
+          requestPtyPrewarm({ cwd, wslDistro: dName });
+        }
+        return;
+      }
+      const cuItem = e.target.closest?.('.mdv-cu-task-item[data-cu-task-id]');
+      if (cuItem) {
+        requestPtyPrewarm(resolveTaskTerminalSpawnSpec());
+      }
+    },
+    { passive: true }
+  );
 
   // Delegated Clicks
   document.addEventListener('click', async (e) => {
@@ -10356,6 +10670,22 @@
     pop.hidden = true;
     document.body.appendChild(pop);
 
+    pop.addEventListener('pointerover', (ev) => {
+      const itemBtn = ev.target.closest?.('[data-cu-resume-idx]');
+      if (!itemBtn) return;
+      const idx = Number(itemBtn.getAttribute('data-cu-resume-idx'));
+      const taskId = cuSessionsMenuState.taskId;
+      const sessions = cuState.claudeSessionsByTask.get(taskId) || [];
+      const chosen = Number.isInteger(idx) ? sessions[idx] : null;
+      if (chosen) {
+        const fallbackSpec = resolveTaskTerminalSpawnSpec();
+        requestPtyPrewarm({
+          cwd: chosen.cwd || fallbackSpec.cwd,
+          wslDistro: chosen.wslDistro || fallbackSpec.wslDistro
+        });
+      }
+    });
+
     pop.addEventListener('click', async (ev) => {
       const refreshBtn = ev.target.closest('[data-cu-sessions-refresh]');
       if (refreshBtn) {
@@ -10466,6 +10796,13 @@
     } else if (sessions.length === 0) {
       bodyHtml = `<div class="mdv-cu-sessions-empty">No se encontraron conversaciones de Claude asociadas a <strong>${escapeHtmlText(code)}</strong>.</div>`;
     } else {
+      const fallbackSpec = resolveTaskTerminalSpawnSpec();
+      for (const s of sessions.slice(0, 2)) {
+        requestPtyPrewarm({
+          cwd: s.cwd || fallbackSpec.cwd,
+          wslDistro: s.wslDistro || fallbackSpec.wslDistro
+        });
+      }
       bodyHtml = `<div class="mdv-cu-sessions-list">${sessions
         .map((s, idx) => {
           const relTime = s.updatedAt ? formatRelativeUpdated(String(s.updatedAt)) : '';
@@ -11029,6 +11366,8 @@
     } catch {}
 
     renderClickUpViewMode();
+    const spec = resolveTaskTerminalSpawnSpec();
+    requestPtyPrewarm(spec);
     if (cuState.connected) {
       await loadClickUpTasks({ reset: true });
     }

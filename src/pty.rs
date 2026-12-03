@@ -21,7 +21,9 @@ fn monotonic_millis() -> u64 {
 
 const MAX_HISTORY_BYTES: usize = 262_144; // 256 KiB scrollback ring buffer per terminal
 const WSL_DISTRO_CACHE_TTL: Duration = Duration::from_secs(600);
-const STANDBY_MAX_AGE: Duration = Duration::from_secs(600);
+const STANDBY_MAX_AGE: Duration = Duration::from_secs(1800);
+const STANDBY_POOL_MAX: usize = 8;
+const RETARGET_MARKER_TITLE: &[u8] = b"__mdv_rt__";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +86,11 @@ struct ClaudeTracker {
     in_alt_screen: bool,
     awaiting_interactive_input: bool,
     saw_prompt_in_chunk: bool,
+    saw_any_prompt: bool,
+    saw_visible_prompt_end: bool,
+    saw_printable_output: bool,
+    last_prompt_seen_at: Instant,
+    last_raw_chunk_at: Instant,
     pending_osc_cwd: Option<String>,
     dedicated_instabox: bool,
     active_instabox: Option<String>,
@@ -478,6 +485,11 @@ impl ClaudeTracker {
             in_alt_screen: false,
             awaiting_interactive_input: false,
             saw_prompt_in_chunk: false,
+            saw_any_prompt: false,
+            saw_visible_prompt_end: false,
+            saw_printable_output: false,
+            last_prompt_seen_at: past,
+            last_raw_chunk_at: past,
             pending_osc_cwd: None,
             dedicated_instabox: dedicated_instabox.is_some(),
             active_instabox: dedicated_instabox,
@@ -515,10 +527,31 @@ impl ClaudeTracker {
         }
     }
 
-    fn mark_shell_prompt_seen(&mut self) {
+    fn reset_for_retarget(&mut self, now: Instant, reset_remote_prompt: bool) {
+        self.session_created_at = now;
+        self.saw_any_prompt = false;
+        self.saw_visible_prompt_end = false;
+        self.saw_printable_output = false;
+        self.saw_prompt_in_chunk = false;
+        self.shell_cmd_running = false;
+        self.awaiting_interactive_input = false;
+        if reset_remote_prompt {
+            self.saw_remote_prompt = false;
+        }
+        self.osc_scan = OscScanState::Normal;
+        self.osc_buf.clear();
+        self.vis_scan = VisScanState::Normal;
+        self.vis_csi_buf.clear();
+        self.vis_line_buf.clear();
+        self.vis_line_dirty = false;
+    }
+
+    fn mark_shell_prompt_seen(&mut self, now: Instant) {
         self.shell_cmd_running = false;
         self.awaiting_interactive_input = false;
         self.saw_prompt_in_chunk = true;
+        self.saw_any_prompt = true;
+        self.last_prompt_seen_at = now;
         self.stream_ticks_since_idle = 0;
         if !self.claude_alive {
             self.osc_hint = None;
@@ -560,13 +593,25 @@ impl ClaudeTracker {
     }
 
     fn handle_osc_payload(&mut self, now: Instant) {
+        if let Some(rest_133) = self.osc_buf.strip_prefix(b"133;") {
+            let is_a = rest_133.starts_with(b"A");
+            let is_b = rest_133.starts_with(b"B");
+            if is_a || is_b {
+                self.mark_shell_prompt_seen(now);
+                if is_b {
+                    self.saw_visible_prompt_end = true;
+                }
+            }
+            return;
+        }
+
         if let Some(raw_cwd) = self.osc_buf.strip_prefix(b"9;9;") {
             let text = String::from_utf8_lossy(raw_cwd).into_owned();
             if !self.dedicated_instabox {
                 self.active_instabox = None;
                 self.remote_ident_seen = None;
             }
-            self.mark_shell_prompt_seen();
+            self.mark_shell_prompt_seen(now);
             if let Some(p) = normalize_cwd_path(&text, self.wsl_distro.as_deref()) {
                 self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
             }
@@ -583,7 +628,7 @@ impl ClaudeTracker {
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| encoded_path.to_string());
 
-                    self.mark_shell_prompt_seen();
+                    self.mark_shell_prompt_seen(now);
 
                     if !self.dedicated_instabox && self.active_instabox.is_none() {
                         if let Some(auto_box) =
@@ -636,6 +681,9 @@ impl ClaudeTracker {
         let Some(raw_title) = payload else {
             return;
         };
+        if raw_title == RETARGET_MARKER_TITLE {
+            return;
+        }
         let title = String::from_utf8_lossy(raw_title).into_owned();
         match title.trim_start().chars().next() {
             Some(c) if ('\u{2800}'..='\u{28FF}').contains(&c) => {
@@ -675,7 +723,7 @@ impl ClaudeTracker {
 
                 // 2. Parse both `user@host: ~/dir` (Bash) and `user@host:~/dir` (Oh-My-Zsh, no space after `:`)
                 if let Some((shell_user, host, dir_part)) = parse_osc_prompt_title(&title) {
-                    self.mark_shell_prompt_seen();
+                    self.mark_shell_prompt_seen(now);
                     let ident = format!("{}@{}", shell_user, host);
                     let host_ibx = extract_instabox_from_hostname(host, &self.local_hostname);
 
@@ -797,10 +845,16 @@ impl ClaudeTracker {
                             expand_remote_osc_dir(t, r_user, &self.remote_home_hint)
                         {
                             self.saw_remote_prompt = true;
+                            if self.osc_hint.is_none() {
+                                self.mark_shell_prompt_seen(now);
+                            }
                             self.pending_osc_cwd =
                                 Some(format_instabox_uri(box_name, &remote_dir));
                         }
                     } else {
+                        if self.osc_hint.is_none() {
+                            self.mark_shell_prompt_seen(now);
+                        }
                         #[cfg(windows)]
                         if self.wsl_distro.is_some() {
                             if t.starts_with('/') {
@@ -973,7 +1027,10 @@ impl ClaudeTracker {
                         self.remote_ident_seen = None;
                         self.saw_remote_prompt = false;
                     }
-                    self.mark_shell_prompt_seen();
+                    self.mark_shell_prompt_seen(now);
+                    if !is_newline {
+                        self.saw_visible_prompt_end = true;
+                    }
                     if let Some(p) = normalize_cwd_path(&wd_owned, self.wsl_distro.as_deref()) {
                         self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
                     }
@@ -1007,7 +1064,8 @@ impl ClaudeTracker {
         if !is_newline && trimmed.contains('@') {
             let owned = trimmed.to_string();
             if let Some((u, h, d_opt)) = parse_visible_prompt_line(&owned) {
-                self.mark_shell_prompt_seen();
+                self.mark_shell_prompt_seen(now);
+                self.saw_visible_prompt_end = true;
                 self.apply_detected_prompt_host_dir(u, h, d_opt);
                 return;
             }
@@ -1015,7 +1073,7 @@ impl ClaudeTracker {
             let owned = trimmed.to_string();
             if let Some((u, h, d_opt)) = parse_visible_prompt_line(&owned) {
                 // Multi-line prompt header (e.g. Starship / Oh-My-Zsh line 1 before `❯` line 2)
-                self.mark_shell_prompt_seen();
+                self.mark_shell_prompt_seen(now);
                 self.apply_detected_prompt_host_dir(u, h, d_opt);
                 return;
             }
@@ -1023,8 +1081,53 @@ impl ClaudeTracker {
 
         // 4. Detect Starship / Pure / Zsh 2nd-line bare prompt (`❯` or `➜`) at end of chunk
         if !is_newline && (trimmed == "❯" || trimmed == "➜" || trimmed.ends_with(" ❯") || trimmed.ends_with(" ➜")) {
-            self.mark_shell_prompt_seen();
+            self.mark_shell_prompt_seen(now);
+            self.saw_visible_prompt_end = true;
             return;
+        }
+
+        // 4b. Generic resting shell prompt (`~/code $`, `➜  code `, `zsh%`, `sh-3.2#`, `(venv) >`, `main ✗`, `λ`, `»`)
+        let has_trailing_space = line.ends_with(' ');
+        if !is_newline
+            && !self.shell_cmd_running
+            && !self.in_alt_screen
+            && (self.active_instabox.is_none() || self.saw_remote_prompt)
+            && trimmed.len() <= 160
+        {
+            let low = trimmed.to_ascii_lowercase();
+            let looks_question_or_banner = low.ends_with("[y/n]")
+                || low.ends_with("[y/n]:")
+                || low.ends_with("(y/n)")
+                || low.ends_with("(y/n)?")
+                || low.ends_with("(yes/no)?")
+                || low.contains("password:")
+                || low.contains("passphrase")
+                || low.ends_with("continue?")
+                || low.ends_with("...")
+                || low.ends_with('…');
+            if !looks_question_or_banner {
+                let is_resting_prompt = trimmed.ends_with('$')
+                    || trimmed.ends_with('%')
+                    || trimmed.ends_with('#')
+                    || trimmed.ends_with('❯')
+                    || trimmed.ends_with('➜')
+                    || trimmed.ends_with('λ')
+                    || trimmed.ends_with('»')
+                    || trimmed.ends_with('✗')
+                    || trimmed.ends_with('\u{e0b0}')
+                    || (has_trailing_space
+                        && (trimmed.starts_with("➜ ") || trimmed.starts_with("❯ ")))
+                    || (trimmed.len() <= 96
+                        && trimmed.ends_with('>')
+                        && !trimmed.ends_with("->")
+                        && !trimmed.ends_with("=>")
+                        && !trimmed.starts_with('<'));
+                if is_resting_prompt {
+                    self.mark_shell_prompt_seen(now);
+                    self.saw_visible_prompt_end = true;
+                    return;
+                }
+            }
         }
 
         // 5. Detect interactive confirmation / password prompts while a command is running
@@ -1099,6 +1202,9 @@ impl ClaudeTracker {
                             self.utf8_lead_b1 = 0;
                         }
 
+                        if c != b' ' {
+                            self.saw_printable_output = true;
+                        }
                         if self.vis_line_buf.len() < 320 {
                             self.vis_line_buf.push(c);
                             self.vis_line_dirty = true;
@@ -1195,6 +1301,7 @@ impl ClaudeTracker {
         if chunk.is_empty() {
             return;
         }
+        self.last_raw_chunk_at = now;
         let non_echo = chunk.len() > 24
             || now.duration_since(self.last_keystroke_at) > Duration::from_millis(180);
         if non_echo {
@@ -1650,12 +1757,19 @@ enum PtyEvent {
     Output(Vec<u8>),
     ClaudeState(ClaudeState),
     CwdChanged(String),
+    ShellReady,
     Exited,
 }
 
 pub struct PtySession {
     id: RwLock<String>,
     is_standby: AtomicBool,
+    was_standby: AtomicBool,
+    shell_ready: AtomicBool,
+    retarget_suppress_output: AtomicBool,
+    retarget_started_ms: AtomicU64,
+    retarget_scan_buf: Mutex<Vec<u8>>,
+    pending_retarget_cmd: Mutex<Option<String>>,
     mgr_weak: Weak<PtyManager>,
     ibx_weak: Weak<InstaboxManager>,
     shell_pid: Option<u32>,
@@ -1689,6 +1803,167 @@ impl PtySession {
 
     pub fn wsl_distro(&self) -> Option<String> {
         self.wsl_distro.clone()
+    }
+
+    pub fn is_shell_ready(&self) -> bool {
+        self.shell_ready.load(Ordering::Acquire)
+    }
+
+    fn has_pending_retarget(&self) -> bool {
+        self.pending_retarget_cmd
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    fn find_retarget_marker_end(buf: &[u8]) -> Option<usize> {
+        for prefix in [b"\x1b]0;__mdv_rt__".as_slice(), b"\x1b]2;__mdv_rt__".as_slice(), b"\x1b]1;__mdv_rt__".as_slice()] {
+            let mut search_from = 0usize;
+            while search_from + prefix.len() < buf.len() {
+                let Some(rel) = buf[search_from..]
+                    .windows(prefix.len())
+                    .position(|w| w == prefix)
+                else {
+                    break;
+                };
+                let after = search_from + rel + prefix.len();
+                if after < buf.len() && buf[after] == 0x07 {
+                    return Some(after + 1);
+                }
+                if after + 1 < buf.len() && buf[after] == 0x1b && buf[after + 1] == b'\\' {
+                    return Some(after + 2);
+                }
+                search_from = search_from + rel + 1;
+            }
+        }
+        None
+    }
+
+    fn activate_retarget_now(&self, cmd: &str, reset_remote_prompt: bool) {
+        self.retarget_started_ms
+            .store(monotonic_millis(), Ordering::Release);
+        if let Ok(mut sb) = self.retarget_scan_buf.lock() {
+            sb.clear();
+        }
+        self.retarget_suppress_output.store(true, Ordering::SeqCst);
+        self.shell_ready.store(false, Ordering::SeqCst);
+        if let Ok(mut hist) = self.history.lock() {
+            hist.clear();
+        }
+        if let Ok(mut tr) = self.claude_tracker.lock() {
+            tr.reset_for_retarget(Instant::now(), reset_remote_prompt);
+        }
+        self.write_input(cmd.as_bytes());
+    }
+
+    fn begin_retarget(&self, cmd: String, next_cwd_display: String) {
+        let was_ready = self.shell_ready.swap(false, Ordering::SeqCst);
+        if !next_cwd_display.trim().is_empty() {
+            if let Ok(mut guard) = self.current_cwd.lock() {
+                *guard = next_cwd_display.trim().to_string();
+            }
+        }
+        if was_ready {
+            if let Ok(mut pend) = self.pending_retarget_cmd.lock() {
+                *pend = None;
+            }
+            self.activate_retarget_now(&cmd, false);
+        } else {
+            self.retarget_started_ms
+                .store(monotonic_millis(), Ordering::Release);
+            if let Ok(mut hist) = self.history.lock() {
+                hist.clear();
+            }
+            if let Ok(mut pend) = self.pending_retarget_cmd.lock() {
+                *pend = Some(cmd);
+            }
+        }
+    }
+
+    pub fn evaluate_shell_ready(&self, has_child_proc: Option<bool>) -> bool {
+        if self.shell_ready.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.exited.load(Ordering::Relaxed) {
+            return false;
+        }
+
+        let elapsed_retarget_ms =
+            monotonic_millis().saturating_sub(self.retarget_started_ms.load(Ordering::Acquire));
+        let deferred_cmd = if let Ok(mut pend) = self.pending_retarget_cmd.lock() {
+            if pend.is_some() && elapsed_retarget_ms > 1800 {
+                pend.take()
+            } else if pend.is_some() {
+                return false;
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cmd) = deferred_cmd {
+            self.activate_retarget_now(&cmd, false);
+            return false;
+        }
+
+        if self.retarget_suppress_output.load(Ordering::Acquire) {
+            if elapsed_retarget_ms <= 650 {
+                return false;
+            }
+            self.retarget_suppress_output.store(false, Ordering::Release);
+            if let Ok(mut sb) = self.retarget_scan_buf.lock() {
+                sb.clear();
+            }
+        }
+
+        if self
+            .pending_remote_cd
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+
+        let ready = if let Ok(tr) = self.claude_tracker.lock() {
+            let now = Instant::now();
+            let age = now.duration_since(tr.session_created_at);
+            if tr.dedicated_instabox {
+                (tr.saw_remote_prompt
+                    && (tr.saw_visible_prompt_end
+                        || (now.duration_since(tr.last_prompt_seen_at)
+                            >= Duration::from_millis(85)
+                            && now.duration_since(tr.last_raw_chunk_at)
+                                >= Duration::from_millis(85))))
+                    || (tr.saw_printable_output
+                        && age >= Duration::from_millis(2500)
+                        && now.duration_since(tr.last_raw_chunk_at) >= Duration::from_millis(900))
+                    || age >= Duration::from_secs(12)
+            } else if has_child_proc == Some(true)
+                && !tr.saw_visible_prompt_end
+                && age < Duration::from_millis(3500)
+            {
+                false
+            } else {
+                tr.saw_visible_prompt_end
+                    || (tr.saw_any_prompt
+                        && now.duration_since(tr.last_prompt_seen_at) >= Duration::from_millis(85)
+                        && now.duration_since(tr.last_raw_chunk_at) >= Duration::from_millis(85))
+                    || (tr.saw_printable_output
+                        && has_child_proc != Some(true)
+                        && age >= Duration::from_millis(350)
+                        && now.duration_since(tr.last_raw_chunk_at) >= Duration::from_millis(480))
+                    || (has_child_proc != Some(true) && age >= Duration::from_millis(3200))
+                    || age >= Duration::from_millis(4500)
+            }
+        } else {
+            false
+        };
+
+        if ready && !self.shell_ready.swap(true, Ordering::AcqRel) {
+            let _ = self.output_tx.send(PtyEvent::ShellReady);
+        }
+        ready
     }
 
     fn write_input(&self, data: &[u8]) {
@@ -1847,6 +2122,7 @@ impl PtySession {
         let mut osc_cwd = None;
         let mut exited_ibx_via_osc = false;
         let mut ready_for_remote_cd = false;
+        let mut ready_for_local_retarget = false;
         let mut entered_alt_screen = false;
         if let Ok(mut tr) = self.claude_tracker.lock() {
             let was_ibx = tr.active_instabox.is_some();
@@ -1881,6 +2157,9 @@ impl PtySession {
             if tr.saw_remote_prompt {
                 ready_for_remote_cd = true;
             }
+            if tr.saw_visible_prompt_end || tr.saw_any_prompt {
+                ready_for_local_retarget = true;
+            }
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = self.shell_pid;
@@ -1906,15 +2185,30 @@ impl PtySession {
                 buf.clear();
             }
         }
+        if ready_for_local_retarget {
+            let deferred_cmd = self
+                .pending_retarget_cmd
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(cmd) = deferred_cmd {
+                self.activate_retarget_now(&cmd, false);
+                return;
+            }
+        }
         if ready_for_remote_cd {
-            if let Ok(mut cd_guard) = self.pending_remote_cd.lock() {
-                if let Some(target_dir) = cd_guard.take() {
-                    let cmd_str = format!(
-                        "cd {} 2>/dev/null && clear\r",
-                        crate::instabox::shell_single_quote(&target_dir)
-                    );
-                    self.write_input(cmd_str.as_bytes());
-                }
+            let target_opt = self
+                .pending_remote_cd
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(target_dir) = target_opt {
+                let cmd_str = format!(
+                    " cd -- {} 2>/dev/null; printf '\\033[2J\\033[3J\\033[H\\033]0;__mdv_rt__\\007'\r",
+                    crate::instabox::shell_single_quote(&target_dir)
+                );
+                self.activate_retarget_now(&cmd_str, true);
+                return;
             }
         }
         if let Some(cwd_val) = osc_cwd {
@@ -2031,6 +2325,9 @@ impl PtySession {
                 .map(|pid| scan_children_tree(pid, m))
                 .unwrap_or((false, None, false))
         });
+        if !self.is_shell_ready() {
+            self.evaluate_shell_ready(scan_res.as_ref().map(|(_, _, has_child)| *has_child));
+        }
         if scan_res.is_none()
             && !self.busy_fast.load(Ordering::Relaxed)
             && !self.claude_alive_fast.load(Ordering::Relaxed)
@@ -2112,6 +2409,9 @@ impl PtySession {
 
     #[cfg(not(target_os = "linux"))]
     fn refresh_non_linux(&self) {
+        if !self.is_shell_ready() {
+            self.evaluate_shell_ready(None);
+        }
         if !self.busy_fast.load(Ordering::Relaxed)
             && !self.claude_alive_fast.load(Ordering::Relaxed)
         {
@@ -2166,6 +2466,8 @@ impl PtySession {
 
 struct StandbyEntry {
     session: Arc<PtySession>,
+    spawn_cwd: PathBuf,
+    spawn_wsl: Option<String>,
     spawn_cwd_key: String,
     distro_key: String,
     created_at: Instant,
@@ -2318,11 +2620,40 @@ pub struct PtyManager {
     sessions: Mutex<HashMap<String, Arc<PtySession>>>,
     standby_pool: Mutex<Vec<StandbyEntry>>,
     prewarm_inflight: Mutex<std::collections::HashSet<(String, String)>>,
+    primary_target: Mutex<Option<(PathBuf, Option<String>)>>,
     standby_seq: AtomicUsize,
     monitor_started: AtomicBool,
 }
 
 impl PtyManager {
+    pub fn set_primary_prewarm_target(&self, cwd: PathBuf, wsl_distro: Option<String>) {
+        let cwd_str = cwd.to_string_lossy();
+        if cwd_str.is_empty() || parse_instabox_spec(&cwd_str).is_some() {
+            return;
+        }
+        let norm_wsl = wsl_distro
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Ok(mut guard) = self.primary_target.lock() {
+            *guard = Some((cwd, norm_wsl));
+        }
+    }
+
+    fn primary_target_snapshot(&self) -> Option<(PathBuf, Option<String>)> {
+        self.primary_target.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn is_primary_pool_entry(&self, entry_cwd_key: &str, entry_distro_key: &str) -> bool {
+        let Some((ref prim_cwd, ref prim_wsl)) = self.primary_target_snapshot() else {
+            return false;
+        };
+        let prim_cwd_key = normalize_standby_cwd_key(&prim_cwd.to_string_lossy());
+        let prim_distro_key = predict_standby_distro_key(prim_cwd, prim_wsl.as_deref());
+        entry_distro_key == prim_distro_key && standby_cwd_keys_match(entry_cwd_key, &prim_cwd_key)
+    }
+
     pub fn active_count(&self) -> usize {
         self.sessions
             .lock()
@@ -2466,6 +2797,27 @@ impl PtyManager {
                         mgr.purge_stale_standby(true);
                     } else if tick % 10 == 0 {
                         mgr.purge_stale_standby(false);
+                    }
+
+                    // Keep primary workspace standby shell warm even after OS suspend/resume or >30m idle!
+                    if woke_from_suspend || tick % 10 == 0 {
+                        if let Some((prim_cwd, prim_wsl)) = mgr.primary_target_snapshot() {
+                            let pool_empty = mgr
+                                .standby_pool
+                                .lock()
+                                .map(|p| p.is_empty())
+                                .unwrap_or(false);
+                            if pool_empty {
+                                mgr.schedule_prewarm(
+                                    prim_cwd,
+                                    prim_wsl,
+                                    90,
+                                    26,
+                                    Arc::clone(&ibx_mgr_mon),
+                                    Duration::from_millis(40),
+                                );
+                            }
+                        }
                     }
 
                     let active_sessions: Vec<Arc<PtySession>> = mgr
@@ -2647,6 +2999,12 @@ impl PtyManager {
         let session = Arc::new(PtySession {
             id: RwLock::new(initial_id.to_string()),
             is_standby: AtomicBool::new(is_standby),
+            was_standby: AtomicBool::new(is_standby),
+            shell_ready: AtomicBool::new(false),
+            retarget_suppress_output: AtomicBool::new(false),
+            retarget_started_ms: AtomicU64::new(0),
+            retarget_scan_buf: Mutex::new(Vec::new()),
+            pending_retarget_cmd: Mutex::new(None),
             mgr_weak: Arc::downgrade(self),
             ibx_weak: Arc::downgrade(instabox_mgr),
             shell_pid,
@@ -2684,9 +3042,76 @@ impl PtyManager {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let slice = &buf[..n];
+                            let raw_slice = &buf[..n];
+
+                            // Case A: Standby shell claimed before initial `.zshrc` prompt finished.
+                            // Feed output only into `on_output_chunk` until initial prompt triggers `activate_retarget_now`!
+                            if sess_reader.has_pending_retarget() {
+                                sess_reader.on_output_chunk(raw_slice);
+                                sess_reader.evaluate_shell_ready(None);
+                                continue;
+                            }
+
+                            // Case B: Invisible retarget in progress (`cd ...; printf '...__mdv_rt__'`).
+                            // Suppress echoed `cd` and pre-retarget prompt until `__mdv_rt__` marker arrives!
+                            let post_marker_tail: Option<Vec<u8>> =
+                                if sess_reader.retarget_suppress_output.load(Ordering::Acquire) {
+                                    let elapsed_ms = monotonic_millis().saturating_sub(
+                                        sess_reader.retarget_started_ms.load(Ordering::Acquire),
+                                    );
+                                    if elapsed_ms > 650 {
+                                        sess_reader
+                                            .retarget_suppress_output
+                                            .store(false, Ordering::Release);
+                                        if let Ok(mut sb) = sess_reader.retarget_scan_buf.lock() {
+                                            sb.clear();
+                                        }
+                                        Some(raw_slice.to_vec())
+                                    } else if let Ok(mut sb) = sess_reader.retarget_scan_buf.lock()
+                                    {
+                                        if sb.len() + raw_slice.len() > 32_768 {
+                                            let keep_from = sb.len().saturating_sub(256);
+                                            sb.drain(..keep_from);
+                                        }
+                                        sb.extend_from_slice(raw_slice);
+                                        if let Some(end_idx) =
+                                            PtySession::find_retarget_marker_end(&sb)
+                                        {
+                                            let rem = sb[end_idx..].to_vec();
+                                            sb.clear();
+                                            sess_reader
+                                                .retarget_suppress_output
+                                                .store(false, Ordering::Release);
+                                            Some(rem)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        Some(raw_slice.to_vec())
+                                    }
+                                } else {
+                                    None
+                                };
+
+                            let slice: &[u8] = match post_marker_tail {
+                                Some(ref rem) if rem.is_empty() => continue,
+                                Some(ref rem) => rem.as_slice(),
+                                None if sess_reader
+                                    .retarget_suppress_output
+                                    .load(Ordering::Acquire) =>
+                                {
+                                    continue;
+                                }
+                                None => raw_slice,
+                            };
+
                             let was_alt = sess_reader.in_alt_screen_fast.load(Ordering::Relaxed);
                             sess_reader.on_output_chunk(slice);
+                            // If `on_output_chunk` just initiated `pending_remote_cd` or `pending_retarget_cmd`
+                            // retargeting (`retarget_suppress_output == true`), don't emit the pre-cd prompt!
+                            if sess_reader.retarget_suppress_output.load(Ordering::Acquire) {
+                                continue;
+                            }
                             let now_alt = sess_reader.in_alt_screen_fast.load(Ordering::Relaxed);
                             // Preserve shell scrollback & skip history mutex/VecDeque churn while scrolling in Vim/TUIs!
                             if !was_alt || !now_alt {
@@ -2701,6 +3126,9 @@ impl PtyManager {
                                 }
                             }
                             let _ = sess_reader.output_tx.send(PtyEvent::Output(slice.to_vec()));
+                            if !sess_reader.is_shell_ready() {
+                                sess_reader.evaluate_shell_ready(None);
+                            }
                         }
                         Err(_) => break,
                     }
@@ -2745,20 +3173,35 @@ impl PtyManager {
         if cwd_str.is_empty() || parse_instabox_spec(&cwd_str).is_some() {
             return;
         }
+        #[cfg(unix)]
+        let cwd = if cwd.is_dir() || wsl_distro.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+            cwd
+        } else {
+            safe_fallback_cwd()
+        };
+        let cwd_str = cwd.to_string_lossy().into_owned();
         let cwd_key = normalize_standby_cwd_key(&cwd_str);
         let distro_key = predict_standby_distro_key(&cwd, wsl_distro.as_deref());
+        let desired_depth = if self.is_primary_pool_entry(&cwd_key, &distro_key) {
+            2usize
+        } else {
+            1usize
+        };
 
         if let Ok(mut pool) = self.standby_pool.lock() {
             pool.retain(|e| !e.session.exited.load(Ordering::Relaxed));
-            let already_ready = pool.iter().any(|e| {
-                e.distro_key == distro_key
-                    && (standby_cwd_keys_match(&e.spawn_cwd_key, &cwd_key)
-                        || standby_cwd_keys_match(
-                            &normalize_standby_cwd_key(&e.session.current_cwd_string()),
-                            &cwd_key,
-                        ))
-            });
-            if already_ready {
+            let matching_count = pool
+                .iter()
+                .filter(|e| {
+                    e.distro_key == distro_key
+                        && (standby_cwd_keys_match(&e.spawn_cwd_key, &cwd_key)
+                            || standby_cwd_keys_match(
+                                &normalize_standby_cwd_key(&e.session.current_cwd_string()),
+                                &cwd_key,
+                            ))
+                })
+                .count();
+            if matching_count >= desired_depth {
                 return;
             }
         }
@@ -2778,27 +3221,31 @@ impl PtyManager {
                     std::thread::sleep(delay);
                 }
                 // Re-check after delay in case another prewarm or split already satisfied it
-                let still_needed = mgr
+                let existing_count = mgr
                     .standby_pool
                     .lock()
                     .map(|pool| {
-                        !pool.iter().any(|e| {
-                            !e.session.exited.load(Ordering::Relaxed)
-                                && e.distro_key == distro_key
-                                && (standby_cwd_keys_match(&e.spawn_cwd_key, &cwd_key)
-                                    || standby_cwd_keys_match(
-                                        &normalize_standby_cwd_key(&e.session.current_cwd_string()),
-                                        &cwd_key,
-                                    ))
-                        })
+                        pool.iter()
+                            .filter(|e| {
+                                !e.session.exited.load(Ordering::Relaxed)
+                                    && e.distro_key == distro_key
+                                    && (standby_cwd_keys_match(&e.spawn_cwd_key, &cwd_key)
+                                        || standby_cwd_keys_match(
+                                            &normalize_standby_cwd_key(
+                                                &e.session.current_cwd_string(),
+                                            ),
+                                            &cwd_key,
+                                        ))
+                            })
+                            .count()
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(desired_depth);
 
-                if still_needed {
+                if existing_count < desired_depth {
                     let seq = mgr.standby_seq.fetch_add(1, Ordering::Relaxed) + 1;
                     let temp_id = format!("__standby_{}", seq);
                     let env = TaskPtyEnv {
-                        wsl_distro,
+                        wsl_distro: wsl_distro.clone(),
                         ..Default::default()
                     };
                     let warm_cols = cols.clamp(60, 110);
@@ -2806,7 +3253,7 @@ impl PtyManager {
                     if let Some(sess) = mgr.spawn_raw_session(
                         &temp_id,
                         true,
-                        cwd,
+                        cwd.clone(),
                         warm_cols,
                         warm_rows,
                         env,
@@ -2816,6 +3263,11 @@ impl PtyManager {
                             .wsl_distro()
                             .unwrap_or_default()
                             .to_ascii_lowercase();
+                        let entry_distro_key = if actual_distro.is_empty() {
+                            distro_key.clone()
+                        } else {
+                            actual_distro
+                        };
                         let now_wall = SystemTime::now();
                         let mut evicted: Vec<Arc<PtySession>> = Vec::new();
                         if let Ok(mut pool) = mgr.standby_pool.lock() {
@@ -2827,18 +3279,23 @@ impl PtyManager {
                                     evicted.push(pool.remove(i).session);
                                 }
                             }
-                            while pool.len() >= 4 {
-                                let oldest = pool.remove(0);
+                            while pool.len() >= STANDBY_POOL_MAX {
+                                // Evict oldest non-primary entry first so `cd` navigation never evicts workspace_dir!
+                                let victim_idx = pool
+                                    .iter()
+                                    .position(|e| {
+                                        !mgr.is_primary_pool_entry(&e.spawn_cwd_key, &e.distro_key)
+                                    })
+                                    .unwrap_or(0);
+                                let oldest = pool.remove(victim_idx);
                                 evicted.push(oldest.session);
                             }
                             pool.push(StandbyEntry {
                                 session: sess,
-                                spawn_cwd_key: cwd_key,
-                                distro_key: if actual_distro.is_empty() {
-                                    distro_key
-                                } else {
-                                    actual_distro
-                                },
+                                spawn_cwd: cwd.clone(),
+                                spawn_wsl: wsl_distro.clone(),
+                                spawn_cwd_key: cwd_key.clone(),
+                                distro_key: entry_distro_key,
                                 created_at: Instant::now(),
                                 created_wall: now_wall,
                             });
@@ -2856,6 +3313,17 @@ impl PtyManager {
 
                 if let Ok(mut inf) = mgr.prewarm_inflight.lock() {
                     inf.remove(&inflight_key);
+                }
+                // If primary workspace pool has 1 slot filled, top up the 2nd standby slot right after!
+                if desired_depth > 1 && existing_count == 0 {
+                    mgr.schedule_prewarm(
+                        cwd,
+                        wsl_distro,
+                        cols,
+                        rows,
+                        instabox_mgr,
+                        Duration::from_millis(80),
+                    );
                 }
             });
     }
@@ -2907,10 +3375,27 @@ impl PtyManager {
         }
 
         if eligible_for_standby {
-            let req_cwd_key = normalize_standby_cwd_key(&cwd.to_string_lossy());
-            let req_distro_key = predict_standby_distro_key(&cwd, task_env.wsl_distro.as_deref());
+            #[cfg(unix)]
+            let effective_req_cwd = if cwd.is_dir()
+                || task_env
+                    .wsl_distro
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some()
+            {
+                cwd.clone()
+            } else {
+                safe_fallback_cwd()
+            };
+            #[cfg(not(unix))]
+            let effective_req_cwd = cwd.clone();
+
+            let req_cwd_key = normalize_standby_cwd_key(&effective_req_cwd.to_string_lossy());
+            let req_distro_key =
+                predict_standby_distro_key(&effective_req_cwd, task_env.wsl_distro.as_deref());
             let now_wall = SystemTime::now();
-            let mut claimed: Option<Arc<PtySession>> = None;
+            let mut claimed: Option<(StandbyEntry, bool)> = None;
             let mut evicted: Vec<Arc<PtySession>> = Vec::new();
             if let Ok(mut pool) = self.standby_pool.lock() {
                 let mut i = 0;
@@ -2921,15 +3406,50 @@ impl PtyManager {
                         evicted.push(pool.remove(i).session);
                     }
                 }
-                if let Some(pos) = pool.iter().position(|e| {
-                    e.distro_key == req_distro_key
-                        && (standby_cwd_keys_match(&e.spawn_cwd_key, &req_cwd_key)
-                            || standby_cwd_keys_match(
-                                &normalize_standby_cwd_key(&e.session.current_cwd_string()),
-                                &req_cwd_key,
-                            ))
-                }) {
-                    claimed = Some(pool.remove(pos).session);
+                // Tier 1: Exact CWD + Distro match (preferring already shell-ready entry)
+                let tier1_pos = pool
+                    .iter()
+                    .position(|e| {
+                        e.session.is_shell_ready()
+                            && e.distro_key == req_distro_key
+                            && (standby_cwd_keys_match(&e.spawn_cwd_key, &req_cwd_key)
+                                || standby_cwd_keys_match(
+                                    &normalize_standby_cwd_key(&e.session.current_cwd_string()),
+                                    &req_cwd_key,
+                                ))
+                    })
+                    .or_else(|| {
+                        pool.iter().position(|e| {
+                            e.distro_key == req_distro_key
+                                && (standby_cwd_keys_match(&e.spawn_cwd_key, &req_cwd_key)
+                                    || standby_cwd_keys_match(
+                                        &normalize_standby_cwd_key(&e.session.current_cwd_string()),
+                                        &req_cwd_key,
+                                    ))
+                        })
+                    });
+
+                if let Some(pos) = tier1_pos {
+                    claimed = Some((pool.remove(pos), false));
+                } else {
+                    // Tier 2: Any warm shell in the exact same distro_key -> retarget CWD invisibly!
+                    // Prefer an already shell-ready non-primary entry, then any shell-ready entry, then any matching distro entry.
+                    let tier2_pos = pool
+                        .iter()
+                        .position(|e| {
+                            e.distro_key == req_distro_key
+                                && e.session.is_shell_ready()
+                                && !self.is_primary_pool_entry(&e.spawn_cwd_key, &e.distro_key)
+                        })
+                        .or_else(|| {
+                            pool.iter().position(|e| {
+                                e.distro_key == req_distro_key && e.session.is_shell_ready()
+                            })
+                        })
+                        .or_else(|| pool.iter().position(|e| e.distro_key == req_distro_key));
+                    if let Some(pos) = tier2_pos {
+                        claimed = Some((pool.remove(pos), true));
+                    }
                 }
             }
             if !evicted.is_empty() {
@@ -2944,24 +3464,56 @@ impl PtyManager {
                 });
             }
 
-            if let Some(sess) = claimed {
+            if let Some((entry, needs_retarget)) = claimed {
+                let sess = entry.session;
                 if let Ok(mut id_guard) = sess.id.write() {
                     *id_guard = session_id.to_string();
                 }
                 sess.is_standby.store(false, Ordering::SeqCst);
+                sess.was_standby.store(true, Ordering::Release);
+                if needs_retarget {
+                    let (retarget_cmd, display_cwd) = build_retarget_shell_command(
+                        &effective_req_cwd,
+                        sess.wsl_distro().as_deref(),
+                        &task_env,
+                    );
+                    sess.begin_retarget(retarget_cmd, display_cwd);
+                }
                 if let Ok(mut map) = self.sessions.lock() {
                     map.insert(session_id.to_string(), Arc::clone(&sess));
                 }
                 self.ensure_monitor_thread(instabox_mgr);
-                self.schedule_prewarm(
-                    cwd,
-                    task_env.wsl_distro,
-                    cols,
-                    rows,
-                    Arc::clone(instabox_mgr),
-                    Duration::from_millis(160),
-                );
-                return Some((sess, false, true));
+                if needs_retarget {
+                    // Immediately replenish the consumed standby origin (e.g. primary workspace_dir)
+                    // AND prewarm the newly opened directory!
+                    self.schedule_prewarm(
+                        entry.spawn_cwd,
+                        entry.spawn_wsl,
+                        cols,
+                        rows,
+                        Arc::clone(instabox_mgr),
+                        Duration::ZERO,
+                    );
+                    self.schedule_prewarm(
+                        effective_req_cwd,
+                        task_env.wsl_distro,
+                        cols,
+                        rows,
+                        Arc::clone(instabox_mgr),
+                        Duration::from_millis(40),
+                    );
+                    return Some((sess, false, false));
+                } else {
+                    self.schedule_prewarm(
+                        effective_req_cwd,
+                        task_env.wsl_distro,
+                        cols,
+                        rows,
+                        Arc::clone(instabox_mgr),
+                        Duration::ZERO,
+                    );
+                    return Some((sess, false, true));
+                }
             }
         }
 
@@ -2987,11 +3539,165 @@ impl PtyManager {
                 cols,
                 rows,
                 Arc::clone(instabox_mgr),
-                Duration::from_millis(120),
+                Duration::ZERO,
             );
         }
 
         Some((session, false, false))
+    }
+}
+
+fn format_posix_retarget_command(target_dir: &str, task_env: &TaskPtyEnv) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(6);
+    for (k, v_opt) in [
+        ("CLICKUP_TASK_ID", task_env.id.as_deref()),
+        ("CLICKUP_TASK_CODE", task_env.code.as_deref()),
+        ("CLICKUP_TASK_NAME", task_env.name.as_deref()),
+        ("CLICKUP_TASK_URL", task_env.url.as_deref()),
+    ] {
+        if let Some(v) = v_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(format!(
+                "export {}={}",
+                k,
+                crate::instabox::shell_single_quote(v)
+            ));
+        }
+    }
+    let cd_cmd = if target_dir == "~" {
+        "cd ~ 2>/dev/null".to_string()
+    } else if let Some(rel) = target_dir.strip_prefix("~/") {
+        format!(
+            "cd ~/{} 2>/dev/null",
+            crate::instabox::shell_single_quote(rel)
+        )
+    } else {
+        format!(
+            "cd -- {} 2>/dev/null",
+            crate::instabox::shell_single_quote(target_dir)
+        )
+    };
+    parts.push(cd_cmd);
+    parts.push("printf '\\033[2J\\033[3J\\033[H\\033]0;__mdv_rt__\\007'".to_string());
+    // Leading space prevents recording in Bash (HISTCONTROL=ignoreboth/ignorespace),
+    // Zsh (HIST_IGNORE_SPACE), and Fish history!
+    format!(" {}\r", parts.join("; "))
+}
+
+fn format_powershell_retarget_command(target_dir: &str, task_env: &TaskPtyEnv) -> String {
+    let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let mut parts: Vec<String> = Vec::with_capacity(6);
+    for (k, v_opt) in [
+        ("CLICKUP_TASK_ID", task_env.id.as_deref()),
+        ("CLICKUP_TASK_CODE", task_env.code.as_deref()),
+        ("CLICKUP_TASK_NAME", task_env.name.as_deref()),
+        ("CLICKUP_TASK_URL", task_env.url.as_deref()),
+    ] {
+        if let Some(v) = v_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(format!("$env:{}={}", k, ps_quote(v)));
+        }
+    }
+    parts.push(format!(
+        "Set-Location -LiteralPath {} -ErrorAction SilentlyContinue",
+        ps_quote(target_dir)
+    ));
+    parts.push(
+        "[Console]::Write(\"$([char]27)[2J$([char]27)[3J$([char]27)[H$([char]27)]0;__mdv_rt__$([char]7)\")"
+            .to_string(),
+    );
+    format!(" {}\r", parts.join("; "))
+}
+
+fn build_retarget_shell_command(
+    cwd: &Path,
+    active_wsl_distro: Option<&str>,
+    task_env: &TaskPtyEnv,
+) -> (String, String) {
+    #[cfg(unix)]
+    {
+        let _ = format_powershell_retarget_command;
+        let host_distro = current_host_wsl_distro();
+        let is_cross_wsl = active_wsl_distro
+            .map(|req| {
+                host_distro
+                    .as_deref()
+                    .map(|hd| !hd.eq_ignore_ascii_case(req))
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false);
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let target_dir = if is_cross_wsl {
+            if cwd_str.starts_with("/mnt/") && cwd.is_dir() {
+                cwd_str.clone()
+            } else {
+                "~".to_string()
+            }
+        } else if cwd.is_dir() {
+            cwd_str.clone()
+        } else {
+            safe_fallback_cwd().to_string_lossy().into_owned()
+        };
+        let display_cwd = if target_dir == "~" {
+            cwd_str
+        } else {
+            target_dir.clone()
+        };
+        (format_posix_retarget_command(&target_dir, task_env), display_cwd)
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(distro_name) = active_wsl_distro.filter(|s| !s.trim().is_empty()) {
+            let cwd_str = cwd.to_string_lossy().into_owned();
+            let target_linux_dir = if let Some((unc_distro, linux_path)) = parse_wsl_unc_path(cwd) {
+                if distro_name.eq_ignore_ascii_case(&unc_distro) || linux_path.starts_with("/mnt/")
+                {
+                    linux_path
+                } else {
+                    "~".to_string()
+                }
+            } else {
+                let cleaned = cwd_str.strip_prefix(r"\\?\").unwrap_or(&cwd_str).trim();
+                let bytes = cleaned.as_bytes();
+                if cleaned == "~" || cleaned.starts_with("~/") || cleaned.starts_with('/') {
+                    cleaned.to_string()
+                } else if bytes.len() >= 2
+                    && bytes[1] == b':'
+                    && bytes[0].is_ascii_alphabetic()
+                {
+                    let win_dir = if cleaned.len() > 3 {
+                        cleaned.trim_end_matches('\\')
+                    } else {
+                        cleaned
+                    };
+                    if Path::new(win_dir).is_dir() {
+                        let drive = (bytes[0] as char).to_ascii_lowercase();
+                        let rest = win_dir[2..].replace('\\', "/");
+                        let tail = rest.trim_matches('/');
+                        if tail.is_empty() {
+                            format!("/mnt/{}", drive)
+                        } else {
+                            format!("/mnt/{}/{}", drive, tail)
+                        }
+                    } else {
+                        "~".to_string()
+                    }
+                } else {
+                    "~".to_string()
+                }
+            };
+            return (
+                format_posix_retarget_command(&target_linux_dir, task_env),
+                cwd_str,
+            );
+        }
+
+        let target_win = if cwd.is_dir() && !cwd.to_string_lossy().starts_with(r"\\") {
+            cwd.to_string_lossy().into_owned()
+        } else {
+            safe_fallback_cwd().to_string_lossy().into_owned()
+        };
+        let cmd = format_powershell_retarget_command(&target_win, task_env);
+        (cmd, target_win)
     }
 }
 
@@ -4068,7 +4774,12 @@ fn strip_terminal_queries_for_replay(raw: &[u8]) -> Vec<u8> {
                     j += 1;
                 }
                 if let Some((payload_end, seq_end)) = term_end {
-                    if !is_osc_terminal_query(&raw[payload_start..payload_end]) {
+                    let osc_payload = &raw[payload_start..payload_end];
+                    let is_retarget_marker = matches!(
+                        osc_payload,
+                        b"0;__mdv_rt__" | b"1;__mdv_rt__" | b"2;__mdv_rt__"
+                    );
+                    if !is_retarget_marker && !is_osc_terminal_query(osc_payload) {
                         out.extend_from_slice(&raw[i..seq_end]);
                     }
                     i = seq_end;
@@ -4174,19 +4885,27 @@ pub async fn handle_pty_ws(
         false
     };
 
-    // Snapshot buffered history (with stale terminal queries stripped) and subscribe atomically
-    let (history_snapshot, mut out_rx) = {
+    let is_prewarmed =
+        (send_history && !is_reattach) || session.was_standby.load(Ordering::Acquire);
+
+    // Snapshot buffered history (with stale terminal queries stripped) and subscribe atomically.
+    // Also capture early prompt bytes emitted on fast cold spawns before the WS attached!
+    let (history_snapshot, mut out_rx, initial_shell_ready) = {
         let guard = session.history.lock().unwrap();
-        let snap: Vec<u8> = if send_history && !initial_paused {
-            collect_sanitized_history(&guard)
-        } else {
-            Vec::new()
-        };
+        let suppressing = session.retarget_suppress_output.load(Ordering::Acquire)
+            || session.has_pending_retarget();
+        let snap: Vec<u8> =
+            if !initial_paused && !suppressing && (send_history || !guard.is_empty()) {
+                collect_sanitized_history(&guard)
+            } else {
+                Vec::new()
+            };
         let rx = session.output_tx.subscribe();
-        (snap, rx)
+        let ready_now = session.is_shell_ready() || session.evaluate_shell_ready(None);
+        (snap, rx, ready_now)
     };
 
-    let will_send_replay = send_history && !initial_paused && !history_snapshot.is_empty();
+    let will_send_replay = !initial_paused && !history_snapshot.is_empty();
     let initial_claude_state = session.current_claude_state();
     let initial_cwd = session.current_cwd_string();
     let (init_ibx, init_rpath) = match parse_instabox_spec(&initial_cwd) {
@@ -4197,7 +4916,8 @@ pub async fn handle_pty_ws(
         "type": "ready",
         "sessionId": session.session_id(),
         "reattached": is_reattach,
-        "prewarmed": send_history && !is_reattach,
+        "prewarmed": is_prewarmed,
+        "shellReady": initial_shell_ready,
         "hasReplay": will_send_replay,
         "claudeState": initial_claude_state.as_str(),
         "cwd": initial_cwd,
@@ -4217,7 +4937,7 @@ pub async fn handle_pty_ws(
         }
     }
 
-    if send_history && !initial_paused && dims_changed_on_attach {
+    if (send_history || is_prewarmed) && !initial_paused && dims_changed_on_attach {
         if let Ok(mut tr) = session.claude_tracker.lock() {
             tr.note_resize(Instant::now());
         }
@@ -4245,6 +4965,7 @@ pub async fn handle_pty_ws(
         let mut is_paused = *pause_rx.borrow();
         let mut pending_claude_state: Option<ClaudeState> = None;
         let mut pending_cwd: Option<String> = None;
+        let mut sent_shell_ready = initial_shell_ready;
         let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Consume initial immediate tick
@@ -4348,6 +5069,7 @@ pub async fn handle_pty_ws(
                             // into a single WebSocket binary frame (0ms added latency on single-key echo!).
                             let mut batch = first_bytes;
                             let mut saw_exit = false;
+                            let mut saw_shell_ready = false;
                             while batch.len() < 65_536 {
                                 match out_rx.try_recv() {
                                     Ok(PtyEvent::Output(more)) => {
@@ -4358,6 +5080,9 @@ pub async fn handle_pty_ws(
                                     }
                                     Ok(PtyEvent::CwdChanged(cwd_val)) => {
                                         pending_cwd = Some(cwd_val);
+                                    }
+                                    Ok(PtyEvent::ShellReady) => {
+                                        saw_shell_ready = true;
                                     }
                                     Ok(PtyEvent::Exited) => {
                                         saw_exit = true;
@@ -4370,6 +5095,16 @@ pub async fn handle_pty_ws(
                             }
                             if ws_sender.send(Message::Binary(batch)).await.is_err() {
                                 break;
+                            }
+                            if saw_shell_ready && !sent_shell_ready {
+                                sent_shell_ready = true;
+                                if ws_sender
+                                    .send(Message::Text(r#"{"type":"shell_ready"}"#.to_string()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                             if saw_exit {
                                 let _ = ws_sender
@@ -4393,6 +5128,18 @@ pub async fn handle_pty_ws(
                             let payload = build_cwd_ws_json("cwd", &cwd_val).to_string();
                             if ws_sender.send(Message::Text(payload)).await.is_err() {
                                 break;
+                            }
+                        }
+                        Ok(PtyEvent::ShellReady) => {
+                            if !sent_shell_ready {
+                                sent_shell_ready = true;
+                                if ws_sender
+                                    .send(Message::Text(r#"{"type":"shell_ready"}"#.to_string()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
                         Ok(PtyEvent::Exited) => {
@@ -4429,6 +5176,19 @@ pub async fn handle_pty_ws(
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+
+                _ = tokio::time::sleep(Duration::from_millis(90)), if !sent_shell_ready => {
+                    if sess_for_send.is_shell_ready() || sess_for_send.evaluate_shell_ready(None) {
+                        sent_shell_ready = true;
+                        if ws_sender
+                            .send(Message::Text(r#"{"type":"shell_ready"}"#.to_string()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
 
@@ -5001,5 +5761,246 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
         tr.ingest_output(b"\x1b[?1049l\r\ndev@box:~/code$ ", tq);
         assert!(!tr.in_alt_screen);
         assert_eq!(tr.evaluate(tq + Duration::from_millis(10)), ClaudeState::None);
+    }
+
+    #[test]
+    fn conpty_clear_and_precmd_osc_wait_for_visible_prompt_before_shell_ready() {
+        let t0 = Instant::now();
+        let mut tr = ClaudeTracker::new(
+            None,
+            "/data/home".to_string(),
+            Some("Ubuntu-22.04".to_string()),
+        );
+        tr.local_hostname = "WIN11-PC".to_string();
+
+        // 1. Windows ConPTY startup screen clear + exe window title must NOT count as printable output or prompt!
+        tr.ingest_output(
+            b"\x1b[2J\x1b[m\x1b[H\x1b]0;C:\\Windows\\System32\\wsl.exe\x07\x1b[?25h",
+            t0,
+        );
+        assert!(!tr.saw_printable_output);
+        assert!(!tr.saw_any_prompt);
+        assert!(!tr.saw_visible_prompt_end);
+
+        // 2. Oh-My-Zsh `precmd` emits `OSC 2;user@host:~/code` BEFORE `agnoster`/`p10k` finishes rendering prompt:
+        let t1 = t0 + Duration::from_millis(400);
+        tr.ingest_output(b"\x1b]2;daniel@WIN11-PC:~/code\x07", t1);
+        assert!(tr.saw_any_prompt);
+        assert!(!tr.saw_visible_prompt_end);
+
+        // 3. Visible resting prompt arrives (`➜  code `) -> `saw_visible_prompt_end` becomes true immediately!
+        let t2 = t1 + Duration::from_millis(35);
+        tr.ingest_output("\x1b[32m\u{279c}\x1b[0m  code ".as_bytes(), t2);
+        assert!(tr.saw_visible_prompt_end);
+
+        // 4. Retarget marker `__mdv_rt__` resets readiness cleanly and strips from replay history:
+        tr.reset_for_retarget(t2 + Duration::from_millis(10), false);
+        assert!(!tr.saw_any_prompt);
+        assert!(!tr.saw_visible_prompt_end);
+        assert!(!tr.saw_printable_output);
+
+        let cleaned = strip_terminal_queries_for_replay(b"\x1b]0;__mdv_rt__\x07prompt$ ");
+        assert_eq!(cleaned, b"prompt$ ");
+
+        let ps_cmd = format_powershell_retarget_command(
+            r"C:\Users\O'Neil\code",
+            &TaskPtyEnv {
+                code: Some("DEV-99".into()),
+                ..Default::default()
+            },
+        );
+        assert!(ps_cmd.starts_with(" $env:CLICKUP_TASK_CODE='DEV-99'; Set-Location -LiteralPath 'C:\\Users\\O''Neil\\code'"));
+        assert!(ps_cmd.contains("__mdv_rt__"));
+    }
+
+    #[test]
+    fn standby_tier2_retargets_novel_cwd_invisibly_and_signals_shell_ready() {
+        let (reload_tx, _) = broadcast::channel::<String>(8);
+        let ibx_mgr = Arc::new(InstaboxManager::new(reload_tx));
+        let pty_mgr = Arc::new(PtyManager::default());
+
+        let base_tmp = std::env::temp_dir().join(format!("__mdv_rt_test_{}__", std::process::id()));
+        let dir_a = base_tmp.join("workspace_root");
+        let dir_b = base_tmp.join("worktree_dev_42");
+        let _ = std::fs::create_dir_all(&dir_a);
+        let _ = std::fs::create_dir_all(&dir_b);
+
+        pty_mgr.set_primary_prewarm_target(dir_a.clone(), None);
+        pty_mgr.schedule_prewarm(
+            dir_a.clone(),
+            None,
+            90,
+            26,
+            Arc::clone(&ibx_mgr),
+            Duration::ZERO,
+        );
+
+        // Wait until at least 1 standby shell in `dir_a` reaches `is_shell_ready()`
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let ready = pty_mgr
+                .standby_pool
+                .lock()
+                .map(|p| p.iter().any(|e| e.session.is_shell_ready()))
+                .unwrap_or(false);
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Claim for a brand-new worktree directory `dir_b` that was NEVER pre-warmed!
+        let claim_start = Instant::now();
+        let (sess_wt, reattached, send_hist) = pty_mgr
+            .get_or_create(
+                "term-wt-42",
+                dir_b.clone(),
+                90,
+                26,
+                TaskPtyEnv {
+                    id: Some("task42".into()),
+                    code: Some("DEV-42".into()),
+                    ..Default::default()
+                },
+                &ibx_mgr,
+            )
+            .expect("worktree terminal should claim standby via Tier-2 retarget");
+        let claim_elapsed = claim_start.elapsed();
+
+        assert!(!reattached);
+        assert!(!send_hist, "Tier-2 retarget suppresses stale dir_a history");
+        assert!(sess_wt.was_standby.load(Ordering::Acquire));
+        assert!(
+            claim_elapsed < Duration::from_millis(25),
+            "Tier-2 standby claim should be instantaneous (<25ms), got {:?}",
+            claim_elapsed
+        );
+
+        // Wait for retarget `cd` + `__mdv_rt__` marker + new prompt -> `is_shell_ready()`
+        let ready_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < ready_deadline && !sess_wt.is_shell_ready() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            sess_wt.is_shell_ready(),
+            "retargeted shell must become shell_ready after landing in dir_b"
+        );
+
+        // Verify the echoed `cd` / `__mdv_rt__` command was completely suppressed from history
+        let hist_bytes: Vec<u8> = sess_wt
+            .history
+            .lock()
+            .map(|h| h.iter().copied().collect())
+            .unwrap_or_default();
+        let hist_text = String::from_utf8_lossy(&hist_bytes);
+        assert!(
+            !hist_text.contains("__mdv_rt__") && !hist_text.contains("CLICKUP_TASK_CODE"),
+            "internal retarget command leaked into visible terminal history: {:?}",
+            hist_text
+        );
+
+        // Verify shell actually landed in `dir_b` and received `CLICKUP_TASK_CODE`
+        sess_wt.write_input(b" printf 'CWD=%s|CODE=%s\\n' \"$PWD\" \"$CLICKUP_TASK_CODE\"\r");
+        let verify_deadline = Instant::now() + Duration::from_secs(3);
+        let expected_needle = format!("CWD={}|CODE=DEV-42", dir_b.to_string_lossy());
+        let mut verified = false;
+        while Instant::now() < verify_deadline {
+            let cur_hist: Vec<u8> = sess_wt
+                .history
+                .lock()
+                .map(|h| h.iter().copied().collect())
+                .unwrap_or_default();
+            if String::from_utf8_lossy(&cur_hist).contains(&expected_needle) {
+                verified = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(verified, "shell should be in {:?} with CLICKUP_TASK_CODE=DEV-42", dir_b);
+
+        pty_mgr.kill_all();
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn primary_workspace_standby_survives_many_transient_cd_prewarms() {
+        let (reload_tx, _) = broadcast::channel::<String>(8);
+        let ibx_mgr = Arc::new(InstaboxManager::new(reload_tx));
+        let pty_mgr = Arc::new(PtyManager::default());
+
+        let base_tmp = std::env::temp_dir().join(format!("__mdv_prim_test_{}__", std::process::id()));
+        let primary_dir = base_tmp.join("primary_ws");
+        let _ = std::fs::create_dir_all(&primary_dir);
+
+        pty_mgr.set_primary_prewarm_target(primary_dir.clone(), None);
+        pty_mgr.schedule_prewarm(
+            primary_dir.clone(),
+            None,
+            90,
+            26,
+            Arc::clone(&ibx_mgr),
+            Duration::ZERO,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if pty_mgr
+                .standby_pool
+                .lock()
+                .map(|p| !p.is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Prewarm 10 transient directories (exceeding STANDBY_POOL_MAX = 8):
+        for idx in 0..10 {
+            let sub = base_tmp.join(format!("sub_{}", idx));
+            let _ = std::fs::create_dir_all(&sub);
+            pty_mgr.schedule_prewarm(
+                sub,
+                None,
+                90,
+                26,
+                Arc::clone(&ibx_mgr),
+                Duration::ZERO,
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let settle = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < settle {
+            if pty_mgr
+                .prewarm_inflight
+                .lock()
+                .map(|s| s.is_empty())
+                .unwrap_or(true)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        // Primary workspace directory must STILL hit Tier-1 (`send_history == true`) without having been evicted!
+        let (_, reattached, send_hist) = pty_mgr
+            .get_or_create(
+                "term-primary-clickup",
+                primary_dir.clone(),
+                90,
+                26,
+                TaskPtyEnv::default(),
+                &ibx_mgr,
+            )
+            .expect("primary workspace terminal should claim Tier-1 standby");
+        assert!(!reattached);
+        assert!(
+            send_hist,
+            "primary workspace_dir standby shell must be protected from eviction by transient cd prewarms"
+        );
+
+        pty_mgr.kill_all();
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

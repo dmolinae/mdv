@@ -155,18 +155,29 @@ html.is-native-win .mdv-topbar {
   flex-shrink: 0;
 }
 
-.mdv-topbar-left,
+.mdv-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 0%;
+  min-width: 0;
+}
+
 .mdv-topbar-right {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .mdv-file-badge {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 0.86rem;
   color: var(--text-muted);
   white-space: nowrap;
@@ -2090,9 +2101,11 @@ html, body {
 .mdv-pane-bar {
   display: none;
   min-height: calc(34px * var(--ui-scale, 1));
-  padding: 0 12px;
+  padding: 0 10px 0 12px;
+  gap: 8px;
   align-items: center;
   justify-content: space-between;
+  overflow: hidden;
   background: color-mix(in srgb, var(--bg-surface) 88%, var(--bg-app));
   border-bottom: 1px solid var(--border-subtle);
   border-top: 2px solid transparent;
@@ -2109,12 +2122,24 @@ html, body {
   background: color-mix(in srgb, var(--bg-elevated) 78%, var(--bg-surface));
 }
 
-.mdv-pane-bar-left,
-.mdv-pane-bar-right {
+.mdv-pane-bar-left {
   display: flex;
   align-items: center;
   gap: 7px;
+  flex: 1 1 0%;
   min-width: 0;
+  overflow: hidden;
+}
+
+.mdv-pane-bar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  margin-left: auto;
+  max-width: calc(100% - 28px);
 }
 
 .mdv-pane-dot {
@@ -2131,6 +2156,8 @@ html, body {
 }
 
 .mdv-pane-title {
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 0.78rem;
   font-weight: 600;
   color: var(--text-muted);
@@ -2154,7 +2181,10 @@ html, body {
   font-family: inherit;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
+  flex-shrink: 0;
+  white-space: nowrap;
   cursor: pointer;
   transition: all 0.14s;
 }
@@ -2623,6 +2653,10 @@ html, body {
 .mdv-filename-sub {
   color: var(--text-muted);
   font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mdv-workspace {
@@ -2741,6 +2775,9 @@ html, body {
   background: color-mix(in srgb, var(--task-status-color) 18%, transparent);
   border: 1px solid color-mix(in srgb, var(--task-status-color) 48%, transparent);
   white-space: nowrap;
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
   flex-shrink: 0;
   transition: color 0.2s, background 0.2s, border-color 0.2s;
 }
@@ -2768,6 +2805,14 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.mdv-pane-wt-slot::-webkit-scrollbar {
+  display: none;
 }
 
 .mdv-pane-wt-slot[hidden] {
@@ -2781,6 +2826,9 @@ html, body {
   font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
   font-weight: 650;
   white-space: nowrap;
+  max-width: 12.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 [data-theme="light"] .mdv-wt-btn {

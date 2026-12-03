@@ -1015,7 +1015,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.39.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.39.1" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1450,7 +1450,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.39.0"></script>
+  <script src="/assets/app.js?v=2.39.1"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -1483,6 +1483,20 @@ async fn index_handler(
 ) -> impl IntoResponse {
     let page = tokio::task::spawn_blocking(move || {
         let ws_loc = state.workspace_loc();
+        if let instabox::FsLocation::Local(ref ws_dir) = ws_loc {
+            let wsl_pref = Some(load_user_config().wsl_distro).filter(|s| !s.is_empty());
+            state
+                .pty_mgr
+                .set_primary_prewarm_target(ws_dir.clone(), wsl_pref.clone());
+            state.pty_mgr.schedule_prewarm(
+                ws_dir.clone(),
+                wsl_pref,
+                90,
+                26,
+                Arc::clone(&state.instabox_mgr),
+                Duration::ZERO,
+            );
+        }
         let explicit_target = q
             .file
             .as_deref()
@@ -1601,6 +1615,20 @@ async fn api_tree_handler(
             workspace::clear_markdown_dir_cache();
         }
         let ws_loc = state.workspace_loc();
+        if let instabox::FsLocation::Local(ref ws_dir) = ws_loc {
+            let wsl_pref = Some(load_user_config().wsl_distro).filter(|s| !s.is_empty());
+            state
+                .pty_mgr
+                .set_primary_prewarm_target(ws_dir.clone(), wsl_pref.clone());
+            state.pty_mgr.schedule_prewarm(
+                ws_dir.clone(),
+                wsl_pref,
+                90,
+                26,
+                Arc::clone(&state.instabox_mgr),
+                Duration::ZERO,
+            );
+        }
         let raw_dir = q.dir.as_deref().map(str::trim).unwrap_or("");
         let active_loc = q
             .active
@@ -1725,6 +1753,20 @@ async fn api_tree_search_handler(
 ) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         let ws_loc = state.workspace_loc();
+        if let instabox::FsLocation::Local(ref ws_dir) = ws_loc {
+            let wsl_pref = Some(load_user_config().wsl_distro).filter(|s| !s.is_empty());
+            state
+                .pty_mgr
+                .set_primary_prewarm_target(ws_dir.clone(), wsl_pref.clone());
+            state.pty_mgr.schedule_prewarm(
+                ws_dir.clone(),
+                wsl_pref,
+                90,
+                26,
+                Arc::clone(&state.instabox_mgr),
+                Duration::ZERO,
+            );
+        }
         let query = q.q.as_deref().unwrap_or("").trim();
         let active_str = q.active.as_deref().unwrap_or("");
 
@@ -1780,6 +1822,20 @@ async fn api_doc_handler(
 ) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         let ws_loc = state.workspace_loc();
+        if let instabox::FsLocation::Local(ref ws_dir) = ws_loc {
+            let wsl_pref = Some(load_user_config().wsl_distro).filter(|s| !s.is_empty());
+            state
+                .pty_mgr
+                .set_primary_prewarm_target(ws_dir.clone(), wsl_pref.clone());
+            state.pty_mgr.schedule_prewarm(
+                ws_dir.clone(),
+                wsl_pref,
+                90,
+                26,
+                Arc::clone(&state.instabox_mgr),
+                Duration::ZERO,
+            );
+        }
         let explicit_file = q.file.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let explicit_loc = explicit_file.and_then(instabox::FsLocation::parse);
         let want_tree = q.refresh_tree == Some(1) || explicit_file.is_none();
@@ -2052,13 +2108,17 @@ async fn api_set_workspace_home_handler(
                 let ws_str = new_ws_loc.to_uri_or_path();
                 let _ = update_user_config(|c| c.last_home = ws_str.clone());
                 let ws_name = new_ws_loc.workspace_display_name();
+                let wsl_pref = Some(load_user_config().wsl_distro).filter(|s| !s.is_empty());
+                state
+                    .pty_mgr
+                    .set_primary_prewarm_target(canonical.clone(), wsl_pref.clone());
                 state.pty_mgr.schedule_prewarm(
                     canonical.clone(),
-                    Some(load_user_config().wsl_distro).filter(|s| !s.is_empty()),
+                    wsl_pref,
                     90,
                     26,
                     Arc::clone(&state.instabox_mgr),
-                    Duration::from_millis(40),
+                    Duration::ZERO,
                 );
 
                 if let Some(target) = default_md.filter(|p| p.is_file()) {
@@ -2352,13 +2412,17 @@ async fn api_prefs_handler(
         state.media_mgr.shutdown();
     }
     if let Some(distro) = new_wsl {
+        let ws_dir = state.workspace_dir();
+        state
+            .pty_mgr
+            .set_primary_prewarm_target(ws_dir.clone(), Some(distro.clone()));
         state.pty_mgr.schedule_prewarm(
-            state.workspace_dir(),
+            ws_dir,
             Some(distro),
             90,
             26,
             Arc::clone(&state.instabox_mgr),
-            Duration::from_millis(40),
+            Duration::ZERO,
         );
     }
     Json(saved)
@@ -2419,6 +2483,55 @@ async fn api_pty_kill_handler(
 ) -> impl IntoResponse {
     let killed = state.pty_mgr.kill_session(payload.session_id.trim());
     Json(serde_json::json!({ "ok": true, "killed": killed }))
+}
+
+#[derive(Deserialize)]
+struct PrewarmPtyPayload {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default, alias = "wslDistro")]
+    wsl_distro: Option<String>,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+}
+
+async fn api_pty_prewarm_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PrewarmPtyPayload>,
+) -> impl IntoResponse {
+    let raw_cwd = payload
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(c) = raw_cwd {
+        if instabox::parse_instabox_spec(c).is_some() {
+            return Json(serde_json::json!({ "ok": true, "skipped": "instabox" }));
+        }
+    }
+    let target_cwd = raw_cwd
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.workspace_dir());
+    let wsl_pref = payload
+        .wsl_distro
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some(load_user_config().wsl_distro).filter(|s| !s.is_empty()));
+    let cols = payload.cols.unwrap_or(90);
+    let rows = payload.rows.unwrap_or(26);
+    state.pty_mgr.schedule_prewarm(
+        target_cwd,
+        wsl_pref,
+        cols,
+        rows,
+        Arc::clone(&state.instabox_mgr),
+        Duration::ZERO,
+    );
+    Json(serde_json::json!({ "ok": true }))
 }
 
 #[derive(Deserialize)]
@@ -2829,7 +2942,7 @@ async fn api_ensure_task_worktree_handler(
                 90,
                 26,
                 Arc::clone(&state.instabox_mgr),
-                Duration::from_millis(10),
+                Duration::ZERO,
             );
             Json(serde_json::json!({
                 "ok": true,
@@ -3936,14 +4049,21 @@ fn main() {
             instabox_mgr,
         });
 
-        state.pty_mgr.schedule_prewarm(
-            state.workspace_dir(),
-            Some(load_user_config().wsl_distro).filter(|s| !s.is_empty()),
-            90,
-            26,
-            Arc::clone(&state.instabox_mgr),
-            Duration::from_millis(60),
-        );
+        {
+            let init_ws_dir = state.workspace_dir();
+            let init_wsl = Some(load_user_config().wsl_distro).filter(|s| !s.is_empty());
+            state
+                .pty_mgr
+                .set_primary_prewarm_target(init_ws_dir.clone(), init_wsl.clone());
+            state.pty_mgr.schedule_prewarm(
+                init_ws_dir,
+                init_wsl,
+                90,
+                26,
+                Arc::clone(&state.instabox_mgr),
+                Duration::ZERO,
+            );
+        }
 
         // Run blocking filesystem live-reload watchers on a dedicated OS thread (never on Tokio async workers!)
         // so PTY WebSocket keystrokes and output stay 100% jitter-free.
@@ -4041,6 +4161,7 @@ fn main() {
                 get(api_get_workspace_state_handler).post(api_save_workspace_state_handler),
             )
             .route("/api/pty/kill", post(api_pty_kill_handler))
+            .route("/api/pty/prewarm", post(api_pty_prewarm_handler))
             .route(
                 "/api/clipboard",
                 get(api_get_clipboard_handler).post(api_set_clipboard_handler),
