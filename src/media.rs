@@ -19,6 +19,8 @@ use crate::AppState;
 pub struct MediaNowPlayingResponse {
     pub ok: bool,
     pub supported: bool,
+    pub has_session: bool,
+    pub did_act: bool,
     pub playing: bool,
     pub status: String,
     pub title: String,
@@ -34,6 +36,8 @@ impl MediaNowPlayingResponse {
         Self {
             ok: true,
             supported,
+            has_session: false,
+            did_act: false,
             playing: false,
             status: "stopped".to_string(),
             title: String::new(),
@@ -87,9 +91,19 @@ struct PsMediaBridge {
     line_rx: mpsc::Receiver<String>,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct MacFallbackState {
+    playing: bool,
+    last_hw_running: Option<bool>,
+    last_manual_action_at: Option<std::time::Instant>,
+}
+
 #[derive(Default)]
 pub struct MediaManager {
     ps_bridge: Mutex<Option<PsMediaBridge>>,
+    #[cfg(target_os = "macos")]
+    mac_fallback: Mutex<MacFallbackState>,
 }
 
 impl Drop for MediaManager {
@@ -122,6 +136,9 @@ pub fn prettify_source_app(raw: &str) -> String {
     if low.contains("firefox") || low.contains("308046b0af4a39cb") {
         return "Firefox".to_string();
     }
+    if low.contains("safari") {
+        return "Safari".to_string();
+    }
     if low.contains("zen") {
         return "Zen".to_string();
     }
@@ -140,6 +157,9 @@ pub fn prettify_source_app(raw: &str) -> String {
     if low.contains("vlc") {
         return "VLC".to_string();
     }
+    if low.contains("iina") {
+        return "IINA".to_string();
+    }
     if low.contains("foobar") {
         return "foobar2000".to_string();
     }
@@ -153,6 +173,92 @@ pub fn prettify_source_app(raw: &str) -> String {
         .trim_end_matches(".exe")
         .trim_end_matches(".EXE");
     base.to_string()
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_localized_f64(raw: &str) -> f64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("missing value") {
+        return 0.0;
+    }
+    if let Ok(v) = trimmed.parse::<f64>() {
+        return if v.is_finite() { v } else { 0.0 };
+    }
+    let normalized = trimmed.replace(',', ".");
+    normalized
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacAppMediaSnapshot {
+    pub playing: bool,
+    pub status: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub source_app: String,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_applescript_output(
+    raw_stdout: &str,
+    source_app: &str,
+    is_spotify: bool,
+    action: &str,
+) -> Option<MacAppMediaSnapshot> {
+    let clean = raw_stdout.trim_end_matches(&['\r', '\n'][..]);
+    if clean.is_empty() || clean == "NOT_RUNNING" {
+        return None;
+    }
+    let mut lines = clean.split('\n');
+    let raw_state = lines.next()?.trim().to_ascii_lowercase();
+    let pos_raw = lines.next().unwrap_or("0");
+    let dur_raw = lines.next().unwrap_or("0");
+    let title = lines.next().unwrap_or("").trim().to_string();
+    let artist = lines.next().unwrap_or("").trim().to_string();
+    let album = lines.next().unwrap_or("").trim().to_string();
+
+    let mut status = if raw_state == "playing" || raw_state.contains("kpsp") && raw_stdout.lines().next().unwrap_or("").contains("kPSP") {
+        "playing".to_string()
+    } else if raw_state == "paused" || raw_state.contains("kpsp") {
+        "paused".to_string()
+    } else {
+        "stopped".to_string()
+    };
+
+    // Guard against Spotify / Apple Music network-stream buffering lag right after explicit play/pause
+    if action == "play" && (status == "paused" || !title.is_empty()) {
+        status = "playing".to_string();
+    } else if action == "pause" && status == "playing" {
+        status = "paused".to_string();
+    }
+
+    let playing = status == "playing";
+    let mut dur_sec = parse_localized_f64(dur_raw).max(0.0);
+    if is_spotify && dur_sec > 1000.0 {
+        dur_sec /= 1000.0;
+    }
+    let mut pos_sec = parse_localized_f64(pos_raw).max(0.0);
+    if dur_sec > 0.0 && pos_sec > dur_sec {
+        pos_sec = dur_sec;
+    }
+
+    Some(MacAppMediaSnapshot {
+        playing,
+        status,
+        title,
+        artist,
+        album,
+        source_app: source_app.to_string(),
+        position_sec: (pos_sec * 10.0).round() / 10.0,
+        duration_sec: (dur_sec * 10.0).round() / 10.0,
+    })
 }
 
 const PS_SMTC_BRIDGE_SCRIPT: &str = r#"
@@ -200,11 +306,13 @@ while ($true) {
   $sess = Pick-Session $mgr
   $didAct = $false
   if ($null -ne $sess) {
-    if ($cmd -eq 'play_pause') { $didAct = [bool](Await-Op ($sess.TryTogglePlayPauseAsync()) ([bool])) }
+    if ($cmd -eq 'play') { $didAct = [bool](Await-Op ($sess.TryPlayAsync()) ([bool])) }
+    elseif ($cmd -eq 'pause') { $didAct = [bool](Await-Op ($sess.TryPauseAsync()) ([bool])) }
+    elseif ($cmd -eq 'play_pause') { $didAct = [bool](Await-Op ($sess.TryTogglePlayPauseAsync()) ([bool])) }
     elseif ($cmd -eq 'next') { $didAct = [bool](Await-Op ($sess.TrySkipNextAsync()) ([bool])) }
     elseif ($cmd -eq 'prev') { $didAct = [bool](Await-Op ($sess.TrySkipPreviousAsync()) ([bool])) }
     if ($cmd -ne 'status') {
-      Start-Sleep -Milliseconds 140
+      Start-Sleep -Milliseconds 150
       $sess = Pick-Session $mgr
     }
   }
@@ -216,6 +324,8 @@ while ($true) {
   }
   $pb = $sess.GetPlaybackInfo()
   $stCode = if ($null -ne $pb) { [int]$pb.PlaybackStatus } else { 0 }
+  if ($cmd -eq 'play' -and $didAct) { $stCode = 4 }
+  elseif ($cmd -eq 'pause' -and $didAct) { $stCode = 5 }
   $stStr = if ($stCode -eq 4) { 'playing' } elseif ($stCode -eq 5) { 'paused' } else { 'stopped' }
   $props = Await-Op ($sess.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
   $tl = $sess.GetTimelineProperties()
@@ -286,7 +396,7 @@ fn locate_windows_powershell_51() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn send_win32_media_key_fallback(action: &str) {
+fn send_win32_media_key_fallback(action: &str) -> bool {
     const VK_MEDIA_NEXT_TRACK: u8 = 0xB0;
     const VK_MEDIA_PREV_TRACK: u8 = 0xB1;
     const VK_MEDIA_PLAY_PAUSE: u8 = 0xB3;
@@ -299,15 +409,16 @@ fn send_win32_media_key_fallback(action: &str) {
     }
 
     let vk = match action {
-        "play_pause" => VK_MEDIA_PLAY_PAUSE,
+        "play" | "pause" | "play_pause" => VK_MEDIA_PLAY_PAUSE,
         "next" => VK_MEDIA_NEXT_TRACK,
         "prev" => VK_MEDIA_PREV_TRACK,
-        _ => return,
+        _ => return false,
     };
     unsafe {
         keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, 0);
         keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
     }
+    true
 }
 
 impl MediaManager {
@@ -404,23 +515,25 @@ impl MediaManager {
 
     pub fn execute(&self, action: &str) -> MediaNowPlayingResponse {
         let clean_action = match action {
-            "play_pause" | "next" | "prev" => action,
+            "play" | "pause" | "play_pause" | "next" | "prev" => action,
             _ => "status",
         };
 
         if let Some(ps_exe) = locate_windows_powershell_51() {
             if let Some(raw) = self.query_ps_bridge(&ps_exe, clean_action) {
+                let has_session = raw.has_session.unwrap_or(!raw.title.is_empty());
+                #[allow(unused_mut)]
+                let mut did_act = raw.did_act.unwrap_or(false);
                 #[cfg(windows)]
-                if clean_action != "status"
-                    && !raw.did_act.unwrap_or(false)
-                    && !raw.has_session.unwrap_or(false)
-                {
-                    send_win32_media_key_fallback(clean_action);
+                if clean_action != "status" && !did_act && !has_session {
+                    did_act = send_win32_media_key_fallback(clean_action);
                 }
-                let _ = (raw.ok, raw.has_session, raw.did_act);
+                let _ = raw.ok;
                 return MediaNowPlayingResponse {
                     ok: true,
                     supported: raw.supported || true,
+                    has_session,
+                    did_act,
                     playing: raw.playing,
                     status: if raw.status.is_empty() {
                         "stopped".to_string()
@@ -437,14 +550,16 @@ impl MediaManager {
             }
             #[cfg(windows)]
             if clean_action != "status" {
-                send_win32_media_key_fallback(clean_action);
-                return MediaNowPlayingResponse::idle(true);
+                let did_act = send_win32_media_key_fallback(clean_action);
+                let mut resp = MediaNowPlayingResponse::idle(true);
+                resp.did_act = did_act;
+                return resp;
             }
         }
 
         #[cfg(target_os = "macos")]
         {
-            return execute_macos_media(clean_action);
+            return self.execute_macos_media(clean_action);
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -457,125 +572,440 @@ impl MediaManager {
             MediaNowPlayingResponse::idle(true)
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn execute_macos_media(&self, action: &str) -> MediaNowPlayingResponse {
+        let spotify_running = is_macos_process_running("Spotify");
+        let music_running = is_macos_process_running("Music");
+
+        let mut chosen: Option<MacAppMediaSnapshot> = None;
+        let mut did_act = false;
+
+        if spotify_running && !music_running {
+            if let Some(snap) = query_or_control_macos_app("Spotify", "Spotify", true, action) {
+                if snap.status != "stopped" || !snap.title.is_empty() {
+                    did_act = action != "status";
+                    chosen = Some(snap);
+                }
+            }
+        } else if music_running && !spotify_running {
+            if let Some(snap) = query_or_control_macos_app("Music", "Apple Music", false, action) {
+                if snap.status != "stopped" || !snap.title.is_empty() {
+                    did_act = action != "status";
+                    chosen = Some(snap);
+                }
+            }
+        } else if spotify_running && music_running {
+            let sp = query_or_control_macos_app("Spotify", "Spotify", true, "status");
+            let mu = query_or_control_macos_app("Music", "Apple Music", false, "status");
+
+            let target: Option<(&str, &str, bool, MacAppMediaSnapshot)> =
+                if let Some(s) = sp.as_ref().filter(|s| s.playing) {
+                    Some(("Spotify", "Spotify", true, s.clone()))
+                } else if let Some(m) = mu.as_ref().filter(|m| m.playing) {
+                    Some(("Music", "Apple Music", false, m.clone()))
+                } else if let Some(s) = sp
+                    .as_ref()
+                    .filter(|s| s.status == "paused" || !s.title.is_empty())
+                {
+                    Some(("Spotify", "Spotify", true, s.clone()))
+                } else if let Some(m) = mu
+                    .as_ref()
+                    .filter(|m| m.status == "paused" || !m.title.is_empty())
+                {
+                    Some(("Music", "Apple Music", false, m.clone()))
+                } else {
+                    None
+                };
+
+            if let Some((app_id, label, is_sp, initial_snap)) = target {
+                if action == "status" {
+                    chosen = Some(initial_snap);
+                } else if let Some(updated) =
+                    query_or_control_macos_app(app_id, label, is_sp, action)
+                {
+                    did_act = true;
+                    chosen = Some(updated);
+                }
+            }
+        }
+
+        if let Some(snap) = chosen {
+            if let Ok(mut fb) = self.mac_fallback.lock() {
+                fb.playing = snap.playing;
+                fb.last_hw_running = Some(snap.playing);
+                fb.last_manual_action_at = None;
+            }
+            return MediaNowPlayingResponse {
+                ok: true,
+                supported: true,
+                has_session: true,
+                did_act,
+                playing: snap.playing,
+                status: snap.status,
+                title: snap.title,
+                artist: snap.artist,
+                album: snap.album,
+                source_app: snap.source_app,
+                position_sec: snap.position_sec,
+                duration_sec: snap.duration_sec,
+            };
+        }
+
+        // System-wide Now Playing fallback (MediaRemote + CoreAudio):
+        // Controls browsers (YouTube, Spotify Web, SoundCloud in Chrome/Safari/Arc/Brave/Firefox),
+        // VLC, IINA, Tidal, or Spotify/Music when AppleEvents TCC permission is unavailable.
+        let mut fallback_playing = false;
+        if action != "status" {
+            did_act = macos_native::send_media_remote_command(action);
+            if let Ok(mut fb) = self.mac_fallback.lock() {
+                match action {
+                    "play" => fb.playing = true,
+                    "pause" => fb.playing = false,
+                    "play_pause" => fb.playing = !fb.playing,
+                    "next" | "prev" => {
+                        if !fb.playing {
+                            fb.playing = macos_native::is_audio_output_running();
+                        }
+                    }
+                    _ => {}
+                }
+                fb.last_manual_action_at = Some(std::time::Instant::now());
+                fallback_playing = fb.playing;
+            }
+        } else {
+            let hw_running = macos_native::is_audio_output_running();
+            if let Ok(mut fb) = self.mac_fallback.lock() {
+                let in_grace = fb
+                    .last_manual_action_at
+                    .map(|t| t.elapsed() < Duration::from_millis(2800))
+                    .unwrap_or(false);
+                if !in_grace {
+                    if fb.last_manual_action_at.take().is_some() {
+                        // Settle after manual action: if user pressed Play and 2.8s later
+                        // no audio stream is active anywhere on the Mac, reset to paused;
+                        // otherwise record hardware baseline without clobbering manual Pause.
+                        if fb.playing && !hw_running {
+                            fb.playing = false;
+                        }
+                        fb.last_hw_running = Some(hw_running);
+                    } else if fb.last_hw_running != Some(hw_running) {
+                        fb.last_hw_running = Some(hw_running);
+                        fb.playing = hw_running;
+                    }
+                }
+                fallback_playing = fb.playing;
+            }
+        }
+
+        let fallback_source = if spotify_running {
+            "Spotify".to_string()
+        } else if music_running {
+            "Apple Music".to_string()
+        } else {
+            String::new()
+        };
+        let fallback_title = if !fallback_source.is_empty() {
+            fallback_source.clone()
+        } else if fallback_playing {
+            "Audio del sistema".to_string()
+        } else {
+            String::new()
+        };
+
+        MediaNowPlayingResponse {
+            ok: true,
+            supported: true,
+            has_session: false,
+            did_act,
+            playing: fallback_playing,
+            status: if fallback_playing {
+                "playing".to_string()
+            } else if !fallback_title.is_empty() {
+                "paused".to_string()
+            } else {
+                "stopped".to_string()
+            },
+            title: fallback_title,
+            artist: String::new(),
+            album: String::new(),
+            source_app: fallback_source,
+            position_sec: 0.0,
+            duration_sec: 0.0,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn execute_macos_media(action: &str) -> MediaNowPlayingResponse {
-    let jxa = format!(
-        r#"
-const se = Application('System Events');
-const act = '{act}';
-function readPlayer(procName, appName, isSpotify) {{
-  try {{
-    if (se.processes.whose({{ name: procName }}).length === 0) return null;
-    const app = Application(appName);
-    const st = String(app.playerState());
-    if (st !== 'playing' && st !== 'paused') {{
-      return {{ status: 'stopped', playing: false, title: '', artist: '', album: '', sourceApp: appName === 'Music' ? 'Apple Music' : 'Spotify', positionSec: 0, durationSec: 0, appRef: app, procName: procName, appName: appName, isSpotify: isSpotify }};
-    }}
-    const tr = app.currentTrack;
-    const pos = Number(app.playerPosition() || 0);
-    let dur = Number(tr.duration() || 0);
-    if (isSpotify && dur > 1000) dur = dur / 1000.0;
-    return {{
-      status: st,
-      playing: st === 'playing',
-      title: String(tr.name() || ''),
-      artist: String(tr.artist() || ''),
-      album: String(tr.album() || ''),
-      sourceApp: appName === 'Music' ? 'Apple Music' : 'Spotify',
-      positionSec: Math.max(0, Math.round(pos * 10) / 10),
-      durationSec: Math.max(0, Math.round(dur * 10) / 10),
-      appRef: app,
-      procName: procName,
-      appName: appName,
-      isSpotify: isSpotify
-    }};
-  }} catch (e) {{
-    return null;
-  }}
-}}
-let sp = readPlayer('Spotify', 'Spotify', true);
-let mu = readPlayer('Music', 'Music', false);
-let chosen = (sp && sp.status === 'playing') ? sp : (mu && mu.status === 'playing') ? mu : (sp && sp.status === 'paused') ? sp : (mu && mu.status === 'paused') ? mu : (sp || mu);
-if (act !== 'status' && chosen && chosen.appRef) {{
-  try {{
-    if (act === 'play_pause') chosen.appRef.playpause();
-    else if (act === 'next') chosen.appRef.nextTrack();
-    else if (act === 'prev') chosen.appRef.previousTrack();
-    delay(0.14);
-    chosen = readPlayer(chosen.procName, chosen.appName, Boolean(chosen.isSpotify)) || chosen;
-  }} catch (e) {{}}
-}}
-if (!chosen) {{
-  JSON.stringify({{ ok: true, supported: true, playing: false, status: 'stopped', title: '', artist: '', album: '', sourceApp: '', positionSec: 0, durationSec: 0 }});
-}} else {{
-  JSON.stringify({{
-    ok: true,
-    supported: true,
-    playing: Boolean(chosen.playing),
-    status: chosen.status || 'stopped',
-    title: chosen.title || '',
-    artist: chosen.artist || '',
-    album: chosen.album || '',
-    sourceApp: chosen.sourceApp || '',
-    positionSec: chosen.positionSec || 0,
-    durationSec: chosen.durationSec || 0
-  }});
-}}
-"#,
+fn is_macos_process_running(exact_name: &str) -> bool {
+    Command::new("/usr/bin/pgrep")
+        .args(["-x", exact_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn query_or_control_macos_app(
+    app_name: &str,
+    display_source: &str,
+    is_spotify: bool,
+    action: &str,
+) -> Option<MacAppMediaSnapshot> {
+    let script = format!(
+        r#"if not (application "{app}" is running) then return "NOT_RUNNING"
+tell application "{app}"
+  set act to "{act}"
+  if act is "play" then
+    play
+  else if act is "pause" then
+    pause
+  else if act is "play_pause" then
+    if player state is playing then
+      pause
+    else
+      play
+    end if
+  else if act is "next" then
+    next track
+  else if act is "prev" then
+    previous track
+  end if
+
+  if act is "play" then
+    repeat 6 times
+      if player state is playing then exit repeat
+      delay 0.07
+    end repeat
+  else if act is "pause" then
+    repeat 6 times
+      if player state is not playing then exit repeat
+      delay 0.07
+    end repeat
+  else if act is not "status" then
+    delay 0.16
+  end if
+
+  set st to "stopped"
+  set pSt to player state
+  if pSt is playing then
+    set st to "playing"
+  else if pSt is paused then
+    set st to "paused"
+  end if
+
+  set tName to ""
+  set tArtist to ""
+  set tAlbum to ""
+  set tDur to 0
+  set pPos to 0
+  if st is not "stopped" then
+    try
+      set tName to (name of current track) as text
+    end try
+    try
+      set tArtist to (artist of current track) as text
+    end try
+    try
+      set tAlbum to (album of current track) as text
+    end try
+    try
+      set tDur to (duration of current track) as real
+    end try
+    try
+      set pPos to (player position) as real
+    end try
+  end if
+
+  return st & linefeed & (pPos as text) & linefeed & (tDur as text) & linefeed & tName & linefeed & tArtist & linefeed & tAlbum
+end tell"#,
+        app = app_name,
         act = action
     );
 
-    if let Ok(out) = Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", &jxa])
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-    {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if let Ok(raw) = serde_json::from_str::<RawBridgeResponse>(txt.trim()) {
-                return MediaNowPlayingResponse {
-                    ok: true,
-                    supported: true,
-                    playing: raw.playing,
-                    status: if raw.status.is_empty() {
-                        "stopped".to_string()
-                    } else {
-                        raw.status
-                    },
-                    title: raw.title.trim().to_string(),
-                    artist: raw.artist.trim().to_string(),
-                    album: raw.album.trim().to_string(),
-                    source_app: prettify_source_app(&raw.source_app),
-                    position_sec: raw.position_sec.max(0.0),
-                    duration_sec: raw.duration_sec.max(0.0),
-                };
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    parse_macos_applescript_output(&txt, display_source, is_spotify, action)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_native {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    const RTLD_LAZY: c_int = 0x1;
+
+    const MR_CMD_PLAY: u32 = 0;
+    const MR_CMD_PAUSE: u32 = 1;
+    const MR_CMD_TOGGLE_PLAY_PAUSE: u32 = 2;
+    const MR_CMD_NEXT_TRACK: u32 = 4;
+    const MR_CMD_PREVIOUS_TRACK: u32 = 5;
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_DEVICE_UNKNOWN: u32 = 0;
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
+    const K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_RUNNING_SOMEWHERE: u32 = u32::from_be_bytes(*b"gone");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type MrSendCommandFn = unsafe extern "C" fn(command: u32, user_info: *const c_void) -> u8;
+    type AudioObjectGetPropertyDataFn = unsafe extern "C" fn(
+        object_id: u32,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_data_size: u32,
+        qualifier_data: *const c_void,
+        data_size: *mut u32,
+        out_data: *mut c_void,
+    ) -> i32;
+
+    fn mr_send_command_fn() -> Option<MrSendCommandFn> {
+        static FN_PTR: OnceLock<usize> = OnceLock::new();
+        let addr = *FN_PTR.get_or_init(|| unsafe {
+            let path = b"/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote\0";
+            let handle = dlopen(path.as_ptr() as *const c_char, RTLD_LAZY);
+            if handle.is_null() {
+                return 0;
             }
+            let sym = b"MRMediaRemoteSendCommand\0";
+            dlsym(handle, sym.as_ptr() as *const c_char) as usize
+        });
+        if addr == 0 {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<usize, MrSendCommandFn>(addr) })
         }
     }
 
-    MediaNowPlayingResponse::idle(true)
+    fn audio_get_property_fn() -> Option<AudioObjectGetPropertyDataFn> {
+        static FN_PTR: OnceLock<usize> = OnceLock::new();
+        let addr = *FN_PTR.get_or_init(|| unsafe {
+            let path = b"/System/Library/Frameworks/CoreAudio.framework/CoreAudio\0";
+            let handle = dlopen(path.as_ptr() as *const c_char, RTLD_LAZY);
+            if handle.is_null() {
+                return 0;
+            }
+            let sym = b"AudioObjectGetPropertyData\0";
+            dlsym(handle, sym.as_ptr() as *const c_char) as usize
+        });
+        if addr == 0 {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<usize, AudioObjectGetPropertyDataFn>(addr) })
+        }
+    }
+
+    pub fn send_media_remote_command(action: &str) -> bool {
+        let Some(send_fn) = mr_send_command_fn() else {
+            return false;
+        };
+        let primary_cmd = match action {
+            "play" => MR_CMD_PLAY,
+            "pause" => MR_CMD_PAUSE,
+            "play_pause" => MR_CMD_TOGGLE_PLAY_PAUSE,
+            "next" => MR_CMD_NEXT_TRACK,
+            "prev" => MR_CMD_PREVIOUS_TRACK,
+            _ => return false,
+        };
+        unsafe {
+            if send_fn(primary_cmd, std::ptr::null()) != 0 {
+                return true;
+            }
+            if primary_cmd == MR_CMD_PLAY || primary_cmd == MR_CMD_PAUSE {
+                return send_fn(MR_CMD_TOGGLE_PLAY_PAUSE, std::ptr::null()) != 0;
+            }
+            false
+        }
+    }
+
+    pub fn is_audio_output_running() -> bool {
+        let Some(get_prop) = audio_get_property_fn() else {
+            return false;
+        };
+        unsafe {
+            let mut device_id: u32 = K_AUDIO_DEVICE_UNKNOWN;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let dev_addr = AudioObjectPropertyAddress {
+                selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let st = get_prop(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &dev_addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                &mut device_id as *mut u32 as *mut c_void,
+            );
+            if st != 0 || device_id == K_AUDIO_DEVICE_UNKNOWN {
+                return false;
+            }
+
+            let mut running: u32 = 0;
+            size = std::mem::size_of::<u32>() as u32;
+            let run_addr = AudioObjectPropertyAddress {
+                selector: K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_RUNNING_SOMEWHERE,
+                scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let run_st = get_prop(
+                device_id,
+                &run_addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                &mut running as *mut u32 as *mut c_void,
+            );
+            run_st == 0 && running != 0
+        }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn execute_linux_mpris(action: &str) -> MediaNowPlayingResponse {
+    let mut did_act = false;
     if action != "status" {
         let pctl_cmd = match action {
+            "play" => Some("play"),
+            "pause" => Some("pause"),
             "play_pause" => Some("play-pause"),
             "next" => Some("next"),
             "prev" => Some("previous"),
             _ => None,
         };
         if let Some(sub) = pctl_cmd {
-            let _ = Command::new("playerctl")
+            did_act = Command::new("playerctl")
                 .arg(sub)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
-            std::thread::sleep(Duration::from_millis(120));
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            std::thread::sleep(Duration::from_millis(140));
         }
     }
 
@@ -593,20 +1023,30 @@ fn execute_linux_mpris(action: &str) -> MediaNowPlayingResponse {
     };
 
     if !out.status.success() {
-        return MediaNowPlayingResponse::idle(true);
+        let mut idle = MediaNowPlayingResponse::idle(true);
+        idle.did_act = did_act;
+        return idle;
     }
 
     let line = String::from_utf8_lossy(&out.stdout);
     let cols: Vec<&str> = line.trim_end_matches(&['\r', '\n'][..]).split('\t').collect();
     if cols.len() < 3 {
-        return MediaNowPlayingResponse::idle(true);
+        let mut idle = MediaNowPlayingResponse::idle(true);
+        idle.did_act = did_act;
+        return idle;
     }
 
     let raw_status = cols.first().copied().unwrap_or("").trim().to_ascii_lowercase();
-    let playing = raw_status == "playing";
+    let playing = if action == "play" && did_act {
+        true
+    } else if action == "pause" && did_act {
+        false
+    } else {
+        raw_status == "playing"
+    };
     let status = if playing {
         "playing".to_string()
-    } else if raw_status == "paused" {
+    } else if raw_status == "paused" || (action == "pause" && did_act) {
         "paused".to_string()
     } else {
         "stopped".to_string()
@@ -621,6 +1061,8 @@ fn execute_linux_mpris(action: &str) -> MediaNowPlayingResponse {
     MediaNowPlayingResponse {
         ok: true,
         supported: true,
+        has_session: true,
+        did_act,
         playing,
         status,
         title,
@@ -667,5 +1109,34 @@ mod tests {
 
         let enc = encode_powershell_utf16le_base64("ok");
         assert_eq!(enc, "bwBrAA==");
+    }
+
+    #[test]
+    fn parses_macos_applescript_output_with_comma_decimals_and_buffering_guard() {
+        // Spanish/European locale decimal commas + Spotify ms duration + buffering lag after explicit "play"
+        let raw_sp = "paused\n42,75\n215400\nDe Música Ligera\nSoda Stereo\nCanción Animal\n";
+        let snap = parse_macos_applescript_output(raw_sp, "Spotify", true, "play").unwrap();
+        assert!(snap.playing);
+        assert_eq!(snap.status, "playing");
+        assert_eq!(snap.title, "De Música Ligera");
+        assert_eq!(snap.artist, "Soda Stereo");
+        assert_eq!(snap.album, "Canción Animal");
+        assert_eq!(snap.position_sec, 42.8);
+        assert_eq!(snap.duration_sec, 215.4);
+
+        // Apple Music raw kPSP / seconds duration + explicit "pause" guard
+        let raw_mu = "kPSP\n18.2\n198.6\nLet It Happen\nTame Impala\nCurrents";
+        let paused_snap =
+            parse_macos_applescript_output(raw_mu, "Apple Music", false, "pause").unwrap();
+        assert!(!paused_snap.playing);
+        assert_eq!(paused_snap.status, "paused");
+        assert_eq!(paused_snap.duration_sec, 198.6);
+
+        let playing_snap =
+            parse_macos_applescript_output(raw_mu, "Apple Music", false, "status").unwrap();
+        assert!(playing_snap.playing);
+        assert_eq!(playing_snap.status, "playing");
+
+        assert!(parse_macos_applescript_output("NOT_RUNNING\n", "Spotify", true, "status").is_none());
     }
 }

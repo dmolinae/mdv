@@ -698,6 +698,18 @@ fn install_release_binary_blocking(tag: &str) -> Result<InstallOutcome, String> 
                         .stderr(Stdio::null())
                         .status();
                 }
+                let _ = Command::new("/usr/bin/plutil")
+                    .args([
+                        "-replace",
+                        "NSAppleEventsUsageDescription",
+                        "-string",
+                        "mdv utiliza Apple Events para mostrar y controlar la reproducción actual en Spotify y Apple Music.",
+                    ])
+                    .arg(&plist_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
             if let Some(app_bundle) = contents_dir.parent() {
                 let _ = Command::new("/usr/bin/codesign")

@@ -26,6 +26,8 @@
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>mdv utiliza Apple Events para mostrar y controlar la reproducción actual en Spotify y Apple Music.</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

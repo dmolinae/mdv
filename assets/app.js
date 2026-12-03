@@ -306,6 +306,50 @@
   const initCfg = window.__MDV_INITIAL__ || {};
   const isMacPlatform =
     initCfg.platform === 'macos' || /Mac|iPhone|iPad/i.test(navigator.platform || '');
+  const sc = (winLabel, macLabel) => (isMacPlatform ? macLabel : winLabel);
+
+  function applyPlatformShortcutLabels() {
+    if (!isMacPlatform) return;
+    if (btnHome) {
+      btnHome.title = 'Cambiar Home Local / Instabox (⌘L)';
+    }
+    if (btnTermV) {
+      btnTermV.title = 'Dividir Terminal a la derecha (⌘D o ⌘R)';
+      const k = btnTermV.querySelector('.mdv-kbd');
+      if (k) k.textContent = '⌘D';
+    }
+    if (btnTermH) {
+      btnTermH.title = 'Dividir Terminal abajo (⌘⇧D o ⌘E)';
+      const k = btnTermH.querySelector('.mdv-kbd');
+      if (k) k.textContent = '⌘⇧D';
+    }
+    if (btnTermZoomMenu) {
+      btnTermZoomMenu.title = 'Maximizar o restaurar terminal actual (⌘⏎)';
+      const k = btnTermZoomMenu.querySelector('.mdv-kbd');
+      if (k) k.textContent = '⌘⏎';
+    }
+    document.querySelectorAll('[data-top-tab="markdown"]').forEach((el) => {
+      el.title = 'Abrir tab Markdown (⌘1)';
+    });
+    document.querySelectorAll('[data-top-tab="clickup"]').forEach((el) => {
+      el.title = 'Abrir tab Clickup (⌘2)';
+    });
+    if (btnToggleSideZone) {
+      btnToggleSideZone.title = 'Mostrar/ocultar panel lateral (⌘B)';
+    }
+    if (fileFilterEl) {
+      fileFilterEl.placeholder = 'Filtrar .md... (⌘P)';
+    }
+    if (btnSearch) {
+      btnSearch.title = 'Buscar en documento (⌘F o /)';
+    }
+    if (btnSettings) {
+      btnSettings.title = 'Preferencias y ayuda (⌘,)';
+    }
+    if (btnWinClose) {
+      btnWinClose.title = 'Cerrar (⌘Q)';
+    }
+  }
   const initialHtml = initialHtmlHolder ? initialHtmlHolder.innerHTML : '';
   initialHtmlHolder?.remove();
 
@@ -528,8 +572,8 @@
         zBtn.classList.toggle('is-active', isZoomed);
         zBtn.setAttribute('aria-pressed', isZoomed ? 'true' : 'false');
         zBtn.title = isZoomed
-          ? 'Restaurar vista dividida de terminales (Ctrl+Shift+X)'
-          : 'Maximizar terminal al tamaño completo (Ctrl+Shift+X)';
+          ? `Restaurar vista dividida de terminales (${sc('Ctrl+Shift+X', '⌘⏎')})`
+          : `Maximizar terminal al tamaño completo (${sc('Ctrl+Shift+X', '⌘⏎')})`;
       }
     }
     if (btnTermZoomMenu) {
@@ -580,7 +624,7 @@
     requestAnimationFrame(() => {
       pane.fitTerminal();
     });
-    showToast('Terminal maximizada (Ctrl+Shift+X para restaurar)');
+    showToast(`Terminal maximizada (${sc('Ctrl+Shift+X', '⌘⏎')} para restaurar)`);
   }
 
   function updateZoneCounts() {
@@ -1499,6 +1543,7 @@
     if (
       activeOpenCombobox &&
       (activeOpenCombobox === wslCombobox ||
+        activeOpenCombobox === uiScaleCombobox ||
         activeOpenCombobox === fontPtCombobox ||
         activeOpenCombobox === termFontCombobox ||
         activeOpenCombobox === themeCombobox)
@@ -1866,7 +1911,7 @@
       <div class="mdv-pop-head">
         <span>Home de Markdown (Local / Instabox)</span>
         <div class="mdv-pop-head-actions">
-          <kbd class="mdv-kbd">Alt+H</kbd>
+          <kbd class="mdv-kbd">${sc('Alt+H', '⌘L')}</kbd>
           <button type="button" class="mdv-mini-btn" data-home-pop-refresh title="Actualizar sandboxes y rutas">↻</button>
         </div>
       </div>
@@ -2288,7 +2333,18 @@
       e.preventDefault();
       e.stopPropagation();
       if (bpState.browsers.length > 0) {
-        await launchBrowserFromPicker(bpState.selectedIndex, Boolean(e.shiftKey));
+        await launchBrowserFromPicker(bpState.selectedIndex, Boolean(e.shiftKey || (isMacPlatform && e.metaKey)));
+      }
+      return;
+    }
+
+    if (isMacPlatform && e.metaKey && !e.ctrlKey && !e.altKey && kLow === 'c') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (bpState.url) {
+        await copyTextToClipboard(bpState.url);
+        showToast('Enlace copiado al portapapeles');
+        closeBrowserPicker({ restoreTerminalFocus: true });
       }
       return;
     }
@@ -2895,7 +2951,7 @@
         taskMeta && !worktreeMeta
           ? `<button type="button" class="mdv-pane-btn" data-pane-hide="${id}" title="Ocultar terminal en 2° plano (toggle)">—</button>`
           : '';
-      const zoomBtn = `<button type="button" class="mdv-pane-btn mdv-pane-zoom-btn" data-pane-zoom="${id}" title="Maximizar terminal al tamaño completo (Ctrl+Shift+X)" aria-label="Maximizar terminal" aria-pressed="false"><svg class="mdv-icon-pane-expand" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 1.5h3v3M4.5 10.5h-3v-3M10.5 1.5 6.8 5.2M1.5 10.5l3.7-3.7"/></svg><svg class="mdv-icon-pane-restore" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 4.5h-3v-3M1.5 7.5h3v3M7.5 4.5l3.3-3.3M4.5 7.5l-3.3 3.3"/></svg></button>`;
+      const zoomBtn = `<button type="button" class="mdv-pane-btn mdv-pane-zoom-btn" data-pane-zoom="${id}" title="Maximizar terminal al tamaño completo (${sc('Ctrl+Shift+X', '⌘⏎')})" aria-label="Maximizar terminal" aria-pressed="false"><svg class="mdv-icon-pane-expand" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 1.5h3v3M4.5 10.5h-3v-3M10.5 1.5 6.8 5.2M1.5 10.5l3.7-3.7"/></svg><svg class="mdv-icon-pane-restore" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 4.5h-3v-3M1.5 7.5h3v3M7.5 4.5l3.3-3.3M4.5 7.5l-3.3 3.3"/></svg></button>`;
       return `
         <div class="mdv-pane-bar">
           <div class="mdv-pane-bar-left">
@@ -2911,7 +2967,7 @@
             ${wtSlot}
             ${hideBtn}
             ${zoomBtn}
-            <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="terminal" title="Cerrar esta terminal (Ctrl+Shift+W / Ctrl+Alt+W)">✕</button>
+            <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="terminal" title="Cerrar esta terminal (${sc('Ctrl+Shift+W / Ctrl+Alt+W', '⌘W')})">✕</button>
           </div>
         </div>`;
     }
@@ -2923,9 +2979,9 @@
         </div>
         <div class="mdv-pane-bar-right">
           <button type="button" class="mdv-pane-btn${syncScroll ? ' is-active' : ''}" data-pane-sync title="Sincronizar scroll Markdown (Espacio y)">Sync</button>
-          <button type="button" class="mdv-pane-btn" data-pane-action="md-right" data-target-pane="${id}" title="Split MD a la derecha (Ctrl+Alt+R)">+|</button>
-          <button type="button" class="mdv-pane-btn" data-pane-action="md-down" data-target-pane="${id}" title="Split MD abajo (Ctrl+Alt+D)">+—</button>
-          <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="markdown" title="Cerrar este panel MD (q)">✕</button>
+          <button type="button" class="mdv-pane-btn" data-pane-action="md-right" data-target-pane="${id}" title="Split MD a la derecha (${sc('Ctrl+Alt+R', '⌘D / ⌘R')})">+|</button>
+          <button type="button" class="mdv-pane-btn" data-pane-action="md-down" data-target-pane="${id}" title="Split MD abajo (${sc('Ctrl+Alt+D', '⌘⇧D / ⌘E')})">+—</button>
+          <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="markdown" title="Cerrar este panel MD (${sc('q', '⌘W o q')})">✕</button>
         </div>
       </div>`;
   }
@@ -3154,6 +3210,320 @@
         return;
       }
     }
+  }
+
+  // =========================================================================
+  // PER-TERMINAL TASK ID MENTION DETECTOR & INLINE ASSOCIATION DIALOG
+  // =========================================================================
+  const EXTRA_NOISE_TASK_PREFIXES = new Set([
+    'MAX', 'MIN', 'ERR', 'EXIT', 'CODE', 'PID', 'UID', 'GID', 'CVE', 'PR', 'MR', 'VER', 'API', 'URL', 'CLI'
+  ]);
+  const verifiedTaskLookupCache = new Map(); // tokenLower -> { task: obj | null, ts: number }
+  const taskLookupInFlightByToken = new Map(); // tokenLower -> Promise<obj | null>
+
+  function isLikelyUuidSpan(text, matchIndex, matchLen) {
+    const before = text.slice(Math.max(0, matchIndex - 9), matchIndex);
+    const after = text.slice(matchIndex + matchLen, matchIndex + matchLen + 14);
+    if (/[0-9a-fA-F]{4,}-$/.test(before)) return true;
+    if (/^-[0-9a-fA-F]{4,}/.test(after)) return true;
+    return false;
+  }
+
+  function extractTaskMentionCandidates(rawText) {
+    const text = String(rawText || '');
+    if (text.length < 3) return [];
+    const found = new Map(); // lower -> rawToken
+
+    // 1. Explicit ClickUp task URLs (`https://app.clickup.com/t/...`)
+    const urlRe = /clickup\.com\/t\/(?:[0-9]+\/)?([A-Za-z0-9_-]{3,48})/gi;
+    let m;
+    while ((m = urlRe.exec(text)) !== null) {
+      const tok = m[1].replace(/^#+/, '').trim();
+      if (tok.length >= 3) {
+        found.set(tok.toLowerCase(), tok);
+      }
+    }
+
+    // 2. Match against already-loaded ClickUp tasks (`customId` or exact `id`)
+    const knownTasks = getMergedAllKnownTasks();
+    if (knownTasks.length > 0) {
+      const lowText = text.toLowerCase();
+      for (const t of knownTasks) {
+        if (t?.customId) {
+          const cid = String(t.customId).trim().replace(/^#/, '');
+          const cidLow = cid.toLowerCase();
+          if (cid.length >= 3 && lowText.includes(cidLow)) {
+            const esc = cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const boundaryRe = new RegExp(`(?:^|[^A-Za-z0-9_-])#?${esc}(?=$|[^A-Za-z0-9_-])`, 'i');
+            if (boundaryRe.test(text)) {
+              found.set(cidLow, cid);
+            }
+          }
+        }
+        if (t?.id) {
+          const tid = String(t.id).trim();
+          const tidLow = tid.toLowerCase();
+          if (tid.length >= 6 && /[a-z]/i.test(tid) && /\d/.test(tid) && lowText.includes(tidLow)) {
+            const esc = tid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const boundaryRe = new RegExp(`(?:^|[^A-Za-z0-9_-])#?${esc}(?=$|[^A-Za-z0-9_-])`, 'i');
+            if (boundaryRe.test(text)) {
+              found.set(tidLow, tid);
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Explicit ALL-CAPS ticket codes (`PROJ-123`) or `#86a4xyz12` ClickUp IDs
+    const codeRe = /\b([A-Z]{2,10})-(\d{1,7})\b/g;
+    while ((m = codeRe.exec(text)) !== null) {
+      const prefix = m[1];
+      const digits = m[2];
+      const full = `${prefix}-${digits}`;
+      if (NOISE_TASK_CODE_PREFIXES.has(prefix) || EXTRA_NOISE_TASK_PREFIXES.has(prefix)) continue;
+      if (/^[0-9A-F]+$/.test(prefix) && isLikelyUuidSpan(text, m.index, full.length)) continue;
+      found.set(full.toLowerCase(), full);
+    }
+
+    const hashIdRe = /(?:^|[\s(])#([a-z0-9]{7,12})\b/gi;
+    while ((m = hashIdRe.exec(text)) !== null) {
+      const hid = m[1];
+      // Require both letters and digits and avoid pure hex commit SHAs unless known
+      if (/[g-z]/i.test(hid) && /\d/.test(hid)) {
+        found.set(hid.toLowerCase(), hid);
+      }
+    }
+
+    return Array.from(found.values());
+  }
+
+  async function resolveVerifiedTaskForMention(rawToken) {
+    const clean = String(rawToken || '').trim().replace(/^#+/, '');
+    if (!clean) return null;
+    const key = clean.toLowerCase();
+
+    const localHit = getMergedAllKnownTasks().find(
+      (t) =>
+        String(t?.id || '').toLowerCase() === key ||
+        String(t?.customId || '').replace(/^#+/, '').toLowerCase() === key
+    );
+    if (localHit) {
+      verifiedTaskLookupCache.set(key, { task: localHit, ts: Date.now() });
+      return localHit;
+    }
+
+    const cached = verifiedTaskLookupCache.get(key);
+    if (cached && Date.now() - cached.ts < 90000) {
+      return cached.task;
+    }
+
+    const canQueryBackend = Boolean(
+      cuState.connected || initCfg.clickup?.connected || initCfg.clickup?.hasSavedToken
+    );
+    if (!canQueryBackend) return null;
+
+    if (taskLookupInFlightByToken.has(key)) {
+      return taskLookupInFlightByToken.get(key);
+    }
+
+    const req = (async () => {
+      try {
+        const params = new URLSearchParams({ q: clean });
+        if (cuState.selectedTeamId) params.set('teamId', cuState.selectedTeamId);
+        const res = await fetch(`/api/clickup/task-lookup?${params.toString()}`, {
+          cache: 'no-store'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.found && data?.task?.id) {
+          verifiedTaskLookupCache.set(key, { task: data.task, ts: Date.now() });
+          return data.task;
+        }
+        verifiedTaskLookupCache.set(key, { task: null, ts: Date.now() });
+        return null;
+      } catch {
+        return null;
+      } finally {
+        taskLookupInFlightByToken.delete(key);
+      }
+    })();
+
+    taskLookupInFlightByToken.set(key, req);
+    return req;
+  }
+
+  function renderPaneTaskAssociationPrompt(pane, task, matchedToken = '') {
+    if (!pane?.taskPromptEl || pane.taskMeta || pane.worktreeMeta || !task?.id) return;
+    const tidLow = String(task.id).toLowerCase();
+    const cidLow = String(task.customId || '').replace(/^#+/, '').toLowerCase();
+    if (
+      pane.dismissedTaskKeys?.has(tidLow) ||
+      (cidLow && pane.dismissedTaskKeys?.has(cidLow))
+    ) {
+      return;
+    }
+    if (pane.pendingTaskOffer?.task?.id === task.id && !pane.taskPromptEl.hidden) {
+      return;
+    }
+
+    const code = task.customId || `#${task.id}`;
+    const safeColor = sanitizeCssColor(task.statusColor);
+    const colorAttr = safeColor
+      ? ` style="--task-status-color:${escapeHtmlAttr(safeColor)}" data-has-status-color="1"`
+      : '';
+
+    pane.pendingTaskOffer = { task, matchedToken };
+    pane.taskPromptEl.innerHTML = `
+      <div class="mdv-term-task-prompt-head">
+        <span class="mdv-term-task-prompt-label">
+          <span class="mdv-term-task-prompt-dot"></span>
+          <span>¿Asociar esta terminal a la tarea?</span>
+        </span>
+        <button type="button" class="mdv-term-task-prompt-close" data-pane-assoc-dismiss="${escapeHtmlAttr(pane.id)}" title="Ignorar sugerencia" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="mdv-term-task-prompt-card">
+        <span class="mdv-term-task-badge"${colorAttr}>${escapeHtmlText(code)}</span>
+        <span class="mdv-term-task-prompt-name" title="${escapeHtmlAttr(task.name || code)}">${escapeHtmlText(task.name || code)}</span>
+        ${task.status ? `<span class="mdv-term-task-prompt-status">${escapeHtmlText(task.status)}</span>` : ''}
+      </div>
+      <div class="mdv-term-task-prompt-actions">
+        <button type="button" class="mdv-pane-btn" data-pane-assoc-dismiss="${escapeHtmlAttr(pane.id)}">No asociar</button>
+        <button type="button" class="mdv-pane-btn is-primary-accent" data-pane-assoc-accept="${escapeHtmlAttr(pane.id)}">Asociar</button>
+      </div>`;
+    pane.taskPromptEl.hidden = false;
+  }
+
+  function dismissPaneTaskAssociationPrompt(pane, { remember = true } = {}) {
+    if (!pane) return;
+    const offer = pane.pendingTaskOffer;
+    if (remember && offer?.task) {
+      pane.dismissedTaskKeys?.add(String(offer.task.id || '').toLowerCase());
+      if (offer.task.customId) {
+        pane.dismissedTaskKeys?.add(String(offer.task.customId).replace(/^#+/, '').toLowerCase());
+      }
+      if (offer.matchedToken) {
+        pane.dismissedTaskKeys?.add(String(offer.matchedToken).replace(/^#+/, '').toLowerCase());
+      }
+    }
+    pane.pendingTaskOffer = null;
+    if (pane.taskPromptEl) {
+      pane.taskPromptEl.hidden = true;
+      pane.taskPromptEl.innerHTML = '';
+    }
+  }
+
+  function associateExistingPaneWithTask(pane, task) {
+    if (!pane || !task?.id || pane.taskMeta || pane.worktreeMeta) return;
+    dismissPaneTaskAssociationPrompt(pane, { remember: false });
+
+    const code = task.customId || `#${task.id}`;
+    pane.taskMeta = {
+      id: task.id,
+      code,
+      name: task.name || code,
+      url: task.url || '',
+      status: task.status || '',
+      statusColor: task.statusColor || ''
+    };
+    pane.section.setAttribute('data-task-id', task.id);
+
+    const barLeft = pane.section.querySelector('.mdv-pane-bar-left');
+    const barRight = pane.section.querySelector('.mdv-pane-bar-right');
+    if (barLeft) {
+      const existingBadge = barLeft.querySelector('[data-pane-task-badge]');
+      if (!existingBadge) {
+        const glyph = barLeft.querySelector('.mdv-term-glyph');
+        const badgeSpan = document.createElement('span');
+        badgeSpan.className = 'mdv-term-task-badge is-clickable';
+        badgeSpan.setAttribute('data-pane-task-badge', pane.id);
+        badgeSpan.textContent = code;
+        if (glyph) {
+          glyph.replaceWith(badgeSpan);
+        } else {
+          barLeft.insertBefore(badgeSpan, pane.titleEl || barLeft.firstChild);
+        }
+      }
+    }
+    if (pane.titleEl) {
+      pane.titleEl.textContent = task.name || code;
+    }
+    if (pane.setHomeBtnEl) {
+      pane.setHomeBtnEl.hidden = true;
+    }
+    if (barRight) {
+      if (!pane.wtSlotEl) {
+        const wtSpan = document.createElement('span');
+        wtSpan.className = 'mdv-pane-wt-slot';
+        wtSpan.setAttribute('data-pane-wt-slot', '');
+        wtSpan.hidden = true;
+        barRight.insertBefore(wtSpan, pane.zoomBtnEl || barRight.firstChild);
+        pane.wtSlotEl = wtSpan;
+      }
+      if (!barRight.querySelector('[data-pane-hide]')) {
+        const hideBtn = document.createElement('button');
+        hideBtn.type = 'button';
+        hideBtn.className = 'mdv-pane-btn';
+        hideBtn.setAttribute('data-pane-hide', pane.id);
+        hideBtn.title = 'Ocultar terminal en 2° plano (toggle)';
+        hideBtn.textContent = '—';
+        barRight.insertBefore(hideBtn, pane.zoomBtnEl || barRight.firstChild);
+      }
+    }
+    applyPaneTaskBadgeColor(pane);
+
+    cuState.pinnedTasks.set(task.id, task);
+    const prevMappedId = taskTerminals.get(task.id);
+    if (!prevMappedId || !termPanes.has(prevMappedId)) {
+      taskTerminals.set(task.id, pane.id);
+    }
+
+    refreshSetHomeButtons();
+    syncTaskCardAfterTermChange(task.id);
+    syncFocusedTerminalTaskHighlight({ scrollCard: false });
+    scheduleRefreshTaskWorktrees(25, { force: true });
+    fetchGitHubPrsForTasks([task], { refresh: false });
+    fetchTaskClaudeSessions([task]);
+    scheduleSaveWorkspaceState();
+    showToast(`Terminal asociada a ${code}`);
+  }
+
+  async function inspectTextForPaneTaskMention(pane, text, { fromUserInput = false } = {}) {
+    if (!pane || pane.taskMeta || pane.worktreeMeta || pane.isHidden) return;
+    if (pane.pendingTaskOffer && pane.taskPromptEl && !pane.taskPromptEl.hidden) return;
+
+    const candidates = extractTaskMentionCandidates(text);
+    if (!candidates.length) return;
+    // Ignore bulk listings in terminal output (e.g. `git branch -a`, `git log`, task tables)
+    if (!fromUserInput && candidates.length > 2) return;
+
+    for (const rawCand of candidates.slice(0, 2)) {
+      const candKey = rawCand.replace(/^#+/, '').toLowerCase();
+      if (pane.dismissedTaskKeys?.has(candKey)) continue;
+      const task = await resolveVerifiedTaskForMention(rawCand);
+      if (!task || pane.taskMeta || pane.worktreeMeta) continue;
+      const tidKey = String(task.id || '').toLowerCase();
+      if (pane.dismissedTaskKeys?.has(tidKey)) continue;
+      renderPaneTaskAssociationPrompt(pane, task, rawCand);
+      return;
+    }
+  }
+
+  function scanXtermBufferForTaskMention(pane) {
+    if (!pane || pane.taskMeta || pane.worktreeMeta || pane.isHidden || !pane.term?.buffer?.active) {
+      return;
+    }
+    if (pane.pendingTaskOffer && pane.taskPromptEl && !pane.taskPromptEl.hidden) return;
+    const buf = pane.term.buffer.active;
+    const maxRow = Math.min(buf.length - 1, (buf.baseY || 0) + (buf.cursorY || 0));
+    const minRow = Math.max(0, maxRow - 10);
+    const recentLines = [];
+    for (let r = minRow; r <= maxRow; r++) {
+      const lineObj = buf.getLine(r);
+      if (!lineObj) continue;
+      const s = lineObj.translateToString(true).trim();
+      if (s) recentLines.push(s);
+    }
+    if (!recentLines.length) return;
+    inspectTextForPaneTaskMention(pane, recentLines.join('\n'), { fromUserInput: false });
   }
 
   async function setWorkspaceHome(newHomeDir) {
@@ -4089,15 +4459,17 @@
       )}
       <div class="mdv-terminal-wrap">
         <div class="mdv-terminal-mount"></div>
+        <div class="mdv-term-task-prompt" data-pane-task-prompt hidden></div>
       </div>`;
 
     const wrapEl = section.querySelector('.mdv-terminal-wrap');
     const mountEl = section.querySelector('.mdv-terminal-mount');
+    const taskPromptEl = section.querySelector('[data-pane-task-prompt]');
     const titleEl = section.querySelector('[data-pane-title]');
     const activityPillEl = section.querySelector('[data-pane-activity]');
     const wslBadgeEl = section.querySelector('[data-pane-wsl-badge]');
     const ibxBadgeEl = section.querySelector('[data-pane-ibx-badge]');
-    const wtSlotEl = section.querySelector('[data-pane-wt-slot]');
+    let wtSlotEl = section.querySelector('[data-pane-wt-slot]');
     const setHomeBtnEl = section.querySelector('[data-pane-set-home]');
     const zoomBtnEl = section.querySelector('[data-pane-zoom]');
 
@@ -4319,6 +4691,9 @@
       taskMeta: taskMeta || null,
       worktreeMeta: worktreeMeta || null,
       worktrees: [],
+      taskPromptEl,
+      dismissedTaskKeys: new Set(),
+      pendingTaskOffer: null,
       activityPillEl,
       wslBadgeEl,
       ibxBadgeEl,
@@ -4544,6 +4919,156 @@
             return true;
           }
           const kLow = ev.key ? ev.key.toLowerCase() : '';
+
+          if (isMacPlatform) {
+            // macOS editable terminal line & word navigation:
+            //   Cmd + Left / Right => Start / End of editable prompt line (\x01 / \x05)
+            //   Cmd + Backspace    => Delete to start of line (\x15)
+            //   Opt + Left / Right => Backward / Forward one word (\x1bb / \x1bf)
+            //   Opt + Backspace    => Delete previous word (\x17)
+            if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+              if (ev.code === 'ArrowLeft') {
+                if (ev.type === 'keydown') {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  sendRawInput('\x01');
+                }
+                return false;
+              }
+              if (ev.code === 'ArrowRight') {
+                if (ev.type === 'keydown') {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  sendRawInput('\x05');
+                }
+                return false;
+              }
+              if (ev.code === 'Backspace') {
+                if (ev.type === 'keydown') {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  sendRawInput('\x15');
+                }
+                return false;
+              }
+            }
+            if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+              if (ev.code === 'ArrowLeft') {
+                if (ev.type === 'keydown') {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  sendRawInput('\x1bb');
+                }
+                return false;
+              }
+              if (ev.code === 'ArrowRight') {
+                if (ev.type === 'keydown') {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  sendRawInput('\x1bf');
+                }
+                return false;
+              }
+              if (ev.code === 'Backspace') {
+                if (ev.type === 'keydown') {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  sendRawInput('\x17');
+                }
+                return false;
+              }
+              // Let all other Option+key combinations (@, |, #, ~, [, ], {, }) type naturally on Mac!
+              return true;
+            }
+            if (ev.metaKey && !ev.ctrlKey) {
+              if (
+                ev.altKey &&
+                !ev.shiftKey &&
+                ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.code)
+              ) {
+                return false;
+              }
+              if (!ev.altKey) {
+                if (!ev.shiftKey && (ev.code === 'KeyC' || kLow === 'c')) {
+                  if (term.hasSelection()) {
+                    if (ev.type === 'keydown') {
+                      copyTextToClipboard(term.getSelection());
+                      term.clearSelection();
+                    }
+                  }
+                  return false;
+                }
+                if (!ev.shiftKey && (ev.code === 'KeyV' || kLow === 'v')) {
+                  if (ev.type === 'keydown') {
+                    readTextFromClipboard().then((txt) => {
+                      if (txt && !disposed) term.paste(txt);
+                    });
+                  }
+                  return false;
+                }
+                if (!ev.shiftKey && (ev.code === 'KeyK' || kLow === 'k')) {
+                  if (ev.type === 'keydown') {
+                    term.clear();
+                  }
+                  return false;
+                }
+                if (!ev.shiftKey && (ev.code === 'KeyA' || kLow === 'a')) {
+                  if (ev.type === 'keydown') {
+                    term.selectAll();
+                  }
+                  return false;
+                }
+                if (
+                  !ev.shiftKey &&
+                  [
+                    'KeyQ',
+                    'KeyD',
+                    'KeyR',
+                    'KeyE',
+                    'KeyT',
+                    'KeyW',
+                    'Enter',
+                    'Digit1',
+                    'Digit2',
+                    'KeyB',
+                    'KeyL',
+                    'KeyH',
+                    'KeyP',
+                    'KeyF',
+                    'Comma',
+                    'Slash',
+                    'BracketLeft',
+                    'BracketRight',
+                    'Equal',
+                    'Minus',
+                    'Digit0',
+                    'NumpadAdd',
+                    'NumpadSubtract',
+                    'Numpad0'
+                  ].includes(ev.code)
+                ) {
+                  return false;
+                }
+                if (
+                  ev.shiftKey &&
+                  [
+                    'KeyD',
+                    'KeyT',
+                    'KeyW',
+                    'KeyX',
+                    'KeyH',
+                    'BracketLeft',
+                    'BracketRight',
+                    'Equal'
+                  ].includes(ev.code)
+                ) {
+                  return false;
+                }
+              }
+            }
+            return true;
+          }
+
           const isCtrlAlt = (ev.ctrlKey && ev.altKey && !ev.metaKey) || (isAltGraph && !ev.metaKey);
           if (
             isCtrlAlt &&
@@ -4571,7 +5096,7 @@
           ) {
             return false;
           }
-          if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey) {
+          if (ev.ctrlKey && eShiftOrCopy(ev)) {
             if (ev.code === 'KeyW' || kLow === 'w' || ev.code === 'KeyX' || kLow === 'x') {
               return false;
             }
@@ -4590,42 +5115,12 @@
               return false;
             }
           }
-          if (isMacPlatform && ev.metaKey && !ev.ctrlKey && !ev.altKey) {
-            if (isNativeMacHost && !ev.shiftKey && (ev.code === 'KeyQ' || kLow === 'q')) {
-              return false;
-            }
-            if (ev.shiftKey && (ev.code === 'KeyW' || kLow === 'w' || ev.code === 'KeyX' || kLow === 'x')) {
-              return false;
-            }
-            if (!ev.shiftKey && (ev.code === 'KeyP' || kLow === 'p')) {
-              return false;
-            }
-            if (!ev.shiftKey && (ev.code === 'KeyC' || kLow === 'c')) {
-              if (term.hasSelection()) {
-                if (ev.type === 'keydown') {
-                  copyTextToClipboard(term.getSelection());
-                  term.clearSelection();
-                }
-              }
-              return false;
-            }
-            if (!ev.shiftKey && (ev.code === 'KeyV' || kLow === 'v')) {
-              if (ev.type === 'keydown') {
-                readTextFromClipboard().then((txt) => {
-                  if (txt && !disposed) term.paste(txt);
-                });
-              }
-              return false;
-            }
-            if (!ev.shiftKey && (ev.code === 'KeyK' || kLow === 'k')) {
-              if (ev.type === 'keydown') {
-                term.clear();
-              }
-              return false;
-            }
-          }
           return true;
         });
+
+        function eShiftOrCopy(ev) {
+          return Boolean(ev.shiftKey && !ev.altKey && !ev.metaKey);
+        }
 
         const connectShell = ({ isReconnect = false } = {}) => {
           if (disposed) return;
@@ -4696,11 +5191,22 @@
           };
 
           let ibxScanTimer = null;
+          let taskMentionScanTimer = null;
           const scheduleIbxBufferScan = (delayMs = 240) => {
             if (pane.dedicatedInstabox) return;
             clearTimeout(ibxScanTimer);
             ibxScanTimer = setTimeout(() => {
               if (!disposed && mySeq === connectSeq) scanXtermBufferForInstabox(pane, socket);
+            }, delayMs);
+          };
+          const scheduleTaskMentionBufferScan = (delayMs = 580) => {
+            if (pane.taskMeta || pane.worktreeMeta || !hadUserInputOnConn) return;
+            clearTimeout(taskMentionScanTimer);
+            taskMentionScanTimer = setTimeout(() => {
+              taskMentionScanTimer = null;
+              if (!disposed && mySeq === connectSeq && activeReplayWrites === 0) {
+                scanXtermBufferForTaskMention(pane);
+              }
             }, delayMs);
           };
 
@@ -4715,6 +5221,9 @@
               expectingReplayBinary = false;
               enqueuePtyOutput(ev.data, isReplay);
               scheduleIbxBufferScan(240);
+              if (!isReplay) {
+                scheduleTaskMentionBufferScan(580);
+              }
               if (!shellReady) {
                 clearTimeout(readyTimer);
                 readyTimer = setTimeout(() => {
@@ -4898,6 +5407,8 @@
         }
 
         // Send raw UTF-8 binary frames on every keystroke (0 JSON stringify/parse overhead!)
+        let userInputTaskBuf = '';
+        let userInputTaskTimer = 0;
         term.onData((data) => {
           if (activeReplayWrites > 0 && isSyntheticTerminalQueryReply(data)) {
             return;
@@ -4907,10 +5418,47 @@
             pane.ensureHealthyConnection({ afterWake: false });
           }
           sendRawInput(data);
+
+          if (!pane.taskMeta && !pane.worktreeMeta && data) {
+            const cleanChunk = data.replace(/\x1b\[20[01]~/g, '');
+            if (cleanChunk.charCodeAt(0) !== 0x1b) {
+              for (let i = 0; i < cleanChunk.length; i++) {
+                const code = cleanChunk.charCodeAt(i);
+                if (code === 0x7f || code === 0x08) {
+                  userInputTaskBuf = userInputTaskBuf.slice(0, -1);
+                } else if (code === 0x03 || code === 0x15) {
+                  userInputTaskBuf = '';
+                } else if (code === 0x0d || code === 0x0a) {
+                  const snapshot = userInputTaskBuf.trim();
+                  userInputTaskBuf = '';
+                  if (snapshot.length >= 3) {
+                    clearTimeout(userInputTaskTimer);
+                    userInputTaskTimer = 0;
+                    inspectTextForPaneTaskMention(pane, snapshot, { fromUserInput: true });
+                  }
+                } else if (code >= 0x20) {
+                  userInputTaskBuf += cleanChunk[i];
+                  if (userInputTaskBuf.length > 512) {
+                    userInputTaskBuf = userInputTaskBuf.slice(-384);
+                  }
+                }
+              }
+              if (userInputTaskBuf.length >= 3) {
+                clearTimeout(userInputTaskTimer);
+                const delay = cleanChunk.length >= 5 ? 180 : 720;
+                userInputTaskTimer = setTimeout(() => {
+                  userInputTaskTimer = 0;
+                  if (!disposed && !pane.taskMeta && !pane.worktreeMeta && userInputTaskBuf.trim().length >= 3) {
+                    inspectTextForPaneTaskMention(pane, userInputTaskBuf, { fromUserInput: true });
+                  }
+                }, delay);
+              }
+            }
+          }
         });
 
         term.onTitleChange((newTitle) => {
-          if (!taskMeta && !worktreeMeta && titleEl && newTitle && titleEl.textContent !== newTitle) {
+          if (!pane.taskMeta && !pane.worktreeMeta && titleEl && newTitle && titleEl.textContent !== newTitle) {
             pane.hasCustomOscTitle = true;
             titleEl.textContent = newTitle;
           }
@@ -6292,6 +6840,7 @@
       return Boolean(initCfg.defaultMusicWidget);
     })(),
     collapsed: localStorage.getItem('mdv-music-collapsed') === '1',
+    hasSession: false,
     playing: false,
     status: 'stopped',
     title: '',
@@ -6305,6 +6854,9 @@
   let musicPollTimer = 0;
   let musicTickTimer = 0;
   let musicPollInFlight = false;
+  let musicControlInFlight = false;
+  let musicActionSeq = 0;
+  let musicHoldStateUntil = 0;
 
   function updateMusicProgressDom() {
     if (!musicProgressBarEl) return;
@@ -6321,17 +6873,33 @@
     musicProgressBarEl.style.width = `${pct.toFixed(1)}%`;
   }
 
-  function renderNowPlayingState(data) {
+  function renderNowPlayingState(data, { fromControlAction = '' } = {}) {
     if (!data || typeof data !== 'object') return;
-    musicState.playing = Boolean(data.playing);
-    musicState.status = String(data.status || (musicState.playing ? 'playing' : 'stopped'));
+    if (typeof data.hasSession === 'boolean') {
+      musicState.hasSession = data.hasSession;
+    }
+    const now = Date.now();
+    if (fromControlAction && data.didAct === false && !data.hasSession) {
+      musicHoldStateUntil = 0;
+    }
+    const holdActive = !fromControlAction && now < musicHoldStateUntil;
+    if (fromControlAction === 'play' && data.didAct !== false) {
+      musicState.playing = true;
+      musicState.status = 'playing';
+    } else if (fromControlAction === 'pause' && data.didAct !== false) {
+      musicState.playing = false;
+      musicState.status = 'paused';
+    } else if (!holdActive) {
+      musicState.playing = Boolean(data.playing);
+      musicState.status = String(data.status || (musicState.playing ? 'playing' : 'stopped'));
+    }
     musicState.title = String(data.title || '').trim();
     musicState.artist = String(data.artist || '').trim();
     musicState.album = String(data.album || '').trim();
     musicState.sourceApp = String(data.sourceApp || '').trim();
     musicState.positionSec = Math.max(0, Number(data.positionSec || 0));
     musicState.durationSec = Math.max(0, Number(data.durationSec || 0));
-    musicState.lastSyncAt = Date.now();
+    musicState.lastSyncAt = now;
 
     if (!musicWidgetEl) return;
     const hasTrack = Boolean(musicState.title);
@@ -6339,7 +6907,11 @@
     musicWidgetEl.classList.toggle('has-track', hasTrack);
 
     if (musicTitleEl) {
-      musicTitleEl.textContent = hasTrack ? musicState.title : 'Sin reproducción';
+      musicTitleEl.textContent = hasTrack
+        ? musicState.title
+        : musicState.playing
+          ? 'Reproduciendo'
+          : 'Sin reproducción';
     }
     if (musicArtistEl) {
       musicArtistEl.textContent = musicState.artist;
@@ -6351,7 +6923,7 @@
       tipParts.push(musicState.artist ? `${musicState.title} — ${musicState.artist}` : musicState.title);
       if (musicState.album) tipParts.push(`Álbum: ${musicState.album}`);
     } else {
-      tipParts.push('Sin pista activa detectada');
+      tipParts.push(musicState.playing ? 'Audio en reproducción' : 'Sin pista activa detectada');
     }
     if (musicState.sourceApp) {
       tipParts.push(`Fuente: ${musicState.sourceApp}`);
@@ -6367,11 +6939,19 @@
   }
 
   async function pollNowPlaying() {
-    if (!musicState.enabled || document.visibilityState === 'hidden' || musicPollInFlight) return;
+    if (
+      !musicState.enabled ||
+      document.visibilityState === 'hidden' ||
+      musicPollInFlight ||
+      musicControlInFlight
+    ) {
+      return;
+    }
+    const seqAtStart = musicActionSeq;
     musicPollInFlight = true;
     try {
       const res = await fetch('/api/media/now-playing', { cache: 'no-store' });
-      if (res.ok) {
+      if (res.ok && seqAtStart === musicActionSeq && !musicControlInFlight) {
         const data = await res.json();
         renderNowPlayingState(data);
       }
@@ -6381,27 +6961,46 @@
     }
   }
 
-  async function sendMusicControlAction(action) {
-    if (!action) return;
-    if (action === 'play_pause') {
-      musicState.playing = !musicState.playing;
+  async function sendMusicControlAction(rawAction) {
+    if (!rawAction) return;
+    const action =
+      rawAction === 'play_pause' ? (musicState.playing ? 'pause' : 'play') : rawAction;
+    const seq = ++musicActionSeq;
+
+    if (action === 'play' || action === 'pause') {
+      const nextPlaying = action === 'play';
+      musicState.playing = nextPlaying;
+      musicState.status = nextPlaying ? 'playing' : 'paused';
       musicState.lastSyncAt = Date.now();
+      musicHoldStateUntil = Date.now() + 2400;
       musicWidgetEl?.classList.toggle('is-playing', musicState.playing);
+      updateMusicProgressDom();
+    } else {
+      musicHoldStateUntil = Date.now() + 900;
     }
+
+    musicControlInFlight = true;
     try {
       const res = await fetch('/api/media/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action })
       });
-      if (res.ok) {
+      if (res.ok && seq === musicActionSeq) {
         const data = await res.json();
-        renderNowPlayingState(data);
+        renderNowPlayingState(data, { fromControlAction: action });
       }
-    } catch {}
+    } catch {
+    } finally {
+      if (seq === musicActionSeq) {
+        musicControlInFlight = false;
+      }
+    }
     setTimeout(() => {
-      if (musicState.enabled) pollNowPlaying();
-    }, 450);
+      if (musicState.enabled && seq === musicActionSeq) {
+        pollNowPlaying();
+      }
+    }, 950);
   }
 
   function stopMusicPolling() {
@@ -7042,13 +7641,21 @@
       modalEl.hidden = true;
       return;
     }
-    modalBodyEl.innerHTML = `
-      <div data-help-sheet>
-        <h3 class="mdv-help-title">
-          <span>Atajos: Terminales (Principal) | Panel Lateral [Markdown · Clickup]</span>
-          <span class="mdv-kbd">Esc / ?</span>
-        </h3>
-        <div class="mdv-help-grid">
+    const termShortcutsHtml = isMacPlatform
+      ? `
+          <div class="mdv-help-section">
+            <h4>Terminales y Tabs (macOS ⌘)</h4>
+            <div class="mdv-help-row"><span>Inicio / fin de línea en terminal</span><span><kbd class="mdv-kbd">⌘←</kbd> / <kbd class="mdv-kbd">⌘→</kbd></span></div>
+            <div class="mdv-help-row"><span>Palabra ant./sig. · Borrar línea/pal.</span><span><kbd class="mdv-kbd">⌥←/→</kbd> · <kbd class="mdv-kbd">⌘⌫</kbd>/<kbd class="mdv-kbd">⌥⌫</kbd></span></div>
+            <div class="mdv-help-row"><span>Moverse entre paneles y zonas</span><span><kbd class="mdv-kbd">⌘[</kbd>/<kbd class="mdv-kbd">⌘]</kbd> o <kbd class="mdv-kbd">⌘⌥ + Flechas</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar tab Markdown / Clickup</span><span><kbd class="mdv-kbd">⌘1</kbd> / <kbd class="mdv-kbd">⌘2</kbd></span></div>
+            <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">⌘B</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar Home · Preferencias</span><span><kbd class="mdv-kbd">⌘L</kbd> · <kbd class="mdv-kbd">⌘,</kbd></span></div>
+            <div class="mdv-help-row"><span>Split Derecha / Abajo (zona actual)</span><span><kbd class="mdv-kbd">⌘D</kbd> (<kbd class="mdv-kbd">⌘R</kbd>) / <kbd class="mdv-kbd">⌘⇧D</kbd> (<kbd class="mdv-kbd">⌘E</kbd>)</span></div>
+            <div class="mdv-help-row"><span>Nuevo Split Terminal · Maximizar</span><span><kbd class="mdv-kbd">⌘T</kbd> / <kbd class="mdv-kbd">⌘⇧T</kbd> · <kbd class="mdv-kbd">⌘⏎</kbd></span></div>
+            <div class="mdv-help-row"><span>Cerrar panel/terminal · Copiar/Pegar</span><span><kbd class="mdv-kbd">⌘W</kbd> · <kbd class="mdv-kbd">⌘C</kbd>/<kbd class="mdv-kbd">⌘V</kbd></span></div>
+          </div>`
+      : `
           <div class="mdv-help-section">
             <h4>Terminales y Tabs</h4>
             <div class="mdv-help-row"><span>Moverse entre paneles y pestañas</span><span><kbd class="mdv-kbd">Alt + ← / ↓ / ↑ / →</kbd></span></div>
@@ -7060,14 +7667,23 @@
             <div class="mdv-help-row"><span>Maximizar / restaurar terminal</span><span><kbd class="mdv-kbd">Ctrl+Shift+X</kbd></span></div>
             <div class="mdv-help-row"><span>Cerrar terminal en foco</span><span><kbd class="mdv-kbd">Ctrl+Shift+W</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+W</kbd></span></div>
             <div class="mdv-help-row"><span>Copiar selección / Pegar</span><span><kbd class="mdv-kbd">Clic derecho</kbd> · <kbd class="mdv-kbd">Ctrl+Shift+C/V</kbd></span></div>
-          </div>
+          </div>`;
+
+    modalBodyEl.innerHTML = `
+      <div data-help-sheet>
+        <h3 class="mdv-help-title">
+          <span>Atajos: Terminales (Principal) | Panel Lateral [Markdown · Clickup]</span>
+          <span class="mdv-kbd">Esc / ${sc('?', '⌘/ o ?')}</span>
+        </h3>
+        <div class="mdv-help-grid">
+          ${termShortcutsHtml}
           <div class="mdv-help-section">
             <h4>Tab Markdown (Archivos y Lectura)</h4>
-            <div class="mdv-help-row"><span>Árbol de archivos / Filtro rápido</span><span><kbd class="mdv-kbd">e</kbd> / <kbd class="mdv-kbd">Ctrl+P</kbd></span></div>
+            <div class="mdv-help-row"><span>Árbol de archivos / Filtro rápido</span><span><kbd class="mdv-kbd">e</kbd> / <kbd class="mdv-kbd">${sc('Ctrl+P', '⌘P')}</kbd></span></div>
             <div class="mdv-help-row"><span>Bajar / Subir · Media pág.</span><span><kbd class="mdv-kbd">j</kbd>/<kbd class="mdv-kbd">k</kbd> · <kbd class="mdv-kbd">d</kbd>/<kbd class="mdv-kbd">u</kbd></span></div>
             <div class="mdv-help-row"><span>Inicio / Final · Secciones</span><span><kbd class="mdv-kbd">gg</kbd>/<kbd class="mdv-kbd">G</kbd> · <kbd class="mdv-kbd">]]</kbd>/<kbd class="mdv-kbd">[[</kbd></span></div>
-            <div class="mdv-help-row"><span>Buscar / Índice / Ancho / Tema</span><span><kbd class="mdv-kbd">/</kbd> · <kbd class="mdv-kbd">t</kbd> · <kbd class="mdv-kbd">w</kbd> · <kbd class="mdv-kbd">c</kbd></span></div>
-            <div class="mdv-help-row"><span>Letra A+ / A− / 100%</span><span><kbd class="mdv-kbd">+</kbd> · <kbd class="mdv-kbd">-</kbd> · <kbd class="mdv-kbd">0</kbd></span></div>
+            <div class="mdv-help-row"><span>Buscar / Índice / Ancho / Tema</span><span><kbd class="mdv-kbd">${sc('/', '⌘F o /')}</kbd> · <kbd class="mdv-kbd">t</kbd> · <kbd class="mdv-kbd">w</kbd> · <kbd class="mdv-kbd">c</kbd></span></div>
+            <div class="mdv-help-row"><span>Letra A+ / A− / 100%</span><span><kbd class="mdv-kbd">${sc('+', '⌘+')}</kbd> · <kbd class="mdv-kbd">${sc('-', '⌘-')}</kbd> · <kbd class="mdv-kbd">${sc('0', '⌘0')}</kbd></span></div>
           </div>
           <div class="mdv-help-section">
             <h4>Tab Clickup</h4>
@@ -7076,7 +7692,7 @@
             <div class="mdv-help-row"><span>Agrupar por estado / creador</span><span><kbd class="mdv-kbd">g</kbd></span></div>
             <div class="mdv-help-row"><span>Abrir / Toggle terminal de tarea</span><span><kbd class="mdv-kbd">Clic</kbd> o <kbd class="mdv-kbd">Enter</kbd></span></div>
             <div class="mdv-help-row"><span>Abrir tarea en navegador ClickUp</span><span><kbd class="mdv-kbd">o</kbd> o <kbd class="mdv-kbd">↗</kbd></span></div>
-            <div class="mdv-help-row"><span>Filtrar tareas / Recargar</span><span><kbd class="mdv-kbd">/</kbd> · <kbd class="mdv-kbd">r</kbd></span></div>
+            <div class="mdv-help-row"><span>Filtrar tareas / Recargar</span><span><kbd class="mdv-kbd">${sc('/', '⌘F o /')}</kbd> · <kbd class="mdv-kbd">r</kbd></span></div>
           </div>
         </div>
       </div>`;
@@ -7221,6 +7837,35 @@
       e.stopPropagation();
       const file = splitOpenBtn.getAttribute('data-open-in-split');
       if (file) await splitMarkdownPane(focusedMdPaneId, 'vertical', file);
+      return;
+    }
+
+    const assocAcceptBtn = e.target.closest('[data-pane-assoc-accept]');
+    if (assocAcceptBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const pid = assocAcceptBtn.getAttribute('data-pane-assoc-accept');
+      const tp = pid ? termPanes.get(pid) : null;
+      const task = tp?.pendingTaskOffer?.task;
+      if (tp && task) {
+        associateExistingPaneWithTask(tp, task);
+        setFocusZone('terminal', tp.id, false);
+      }
+      return;
+    }
+
+    const assocDismissBtn = e.target.closest('[data-pane-assoc-dismiss]');
+    if (assocDismissBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const pid = assocDismissBtn.getAttribute('data-pane-assoc-dismiss');
+      const tp = pid ? termPanes.get(pid) : null;
+      if (tp) {
+        dismissPaneTaskAssociationPrompt(tp, { remember: true });
+        if (focusZone === 'terminal' && focusedTermPaneId === tp.id) {
+          requestAnimationFrame(() => tp.term?.focus?.());
+        }
+      }
       return;
     }
 
@@ -7471,7 +8116,10 @@
         return;
       }
       if (isSettingsMenuOpen()) {
-        if (e.key === 'Escape') {
+        if (
+          e.key === 'Escape' ||
+          (isMacPlatform && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.code === 'Comma')
+        ) {
           e.preventDefault();
           e.stopPropagation();
           closeSettingsMenu({ restoreTerminalFocus: true });
@@ -7485,7 +8133,10 @@
           closeHomeMenu({ restoreTerminalFocus: true });
           return;
         }
-        if (!(e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.code === 'KeyH')) {
+        const isToggleHomeShortcut = isMacPlatform
+          ? e.metaKey && !e.ctrlKey && !e.altKey && (e.code === 'KeyL' || e.code === 'KeyH')
+          : e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.code === 'KeyH';
+        if (!isToggleHomeShortcut) {
           return;
         }
       }
@@ -7544,98 +8195,279 @@
       const inInput = !inXterm && Boolean(e.target?.matches?.('input, textarea, select'));
       const isCtrlAlt = (e.ctrlKey && e.altKey && !e.metaKey) || (!inInput && isAltGraph && !e.metaKey);
 
-      // macOS Cmd shortcuts (Cmd+Q quit, Cmd+Shift+W close split, Cmd+P filter, WKWebView input clipboard)
-      if (isMacPlatform && e.metaKey && !e.ctrlKey && !e.altKey) {
+      // macOS Command (⌘) unified shortcut system
+      if (isMacPlatform && e.metaKey && !e.ctrlKey) {
         const kLow = e.key ? e.key.toLowerCase() : '';
-        if (isNativeMacHost && !e.shiftKey && (e.code === 'KeyQ' || kLow === 'q')) {
+        const arrowDirMap = {
+          ArrowLeft: 'left',
+          ArrowRight: 'right',
+          ArrowDown: 'down',
+          ArrowUp: 'up'
+        };
+
+        // ⌘⌥ + Flechas => spatial navigation between terminal splits & side panel from anywhere
+        if (e.altKey && !e.shiftKey && arrowDirMap[e.code]) {
           e.preventDefault();
           e.stopPropagation();
-          window.__mdvFlushBeforeNativeClose?.();
+          resetVimPending();
+          handleSpatialFocusNavigation(arrowDirMap[e.code]);
           return;
         }
-        if (e.shiftKey && (e.code === 'KeyW' || kLow === 'w')) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (focusZone === 'terminal' && focusedTermPaneId) {
-            const curTerm = termPanes.get(focusedTermPaneId);
-            if (curTerm && !curTerm.isHidden) {
-              closeTerminalPane(curTerm.id);
-            }
+
+        if (!e.altKey) {
+          if (isNativeMacHost && !e.shiftKey && (e.code === 'KeyQ' || kLow === 'q')) {
+            e.preventDefault();
+            e.stopPropagation();
+            window.__mdvFlushBeforeNativeClose?.();
+            return;
           }
-          return;
-        }
-        if (e.shiftKey && (e.code === 'KeyX' || kLow === 'x')) {
-          e.preventDefault();
-          e.stopPropagation();
-          toggleZoomTerminalPane(focusedTermPaneId);
-          return;
-        }
-        if (!e.shiftKey && !inInput && (e.code === 'KeyP' || kLow === 'p')) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (document.body.classList.contains('hide-files')) toggleFilesPanel();
-          fileFilterEl?.focus();
-          fileFilterEl?.select();
-          return;
-        }
-        if (isNativeMacHost && !inXterm && !e.shiftKey) {
-          const el = e.target;
-          const isTextInput =
-            inInput && el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
-          if (e.code === 'KeyA' || kLow === 'a') {
-            if (isTextInput && typeof el.select === 'function') {
-              e.preventDefault();
-              el.select();
-              return;
+
+          // ⌘[ / ⌘] => spatial focus left / right; ⌘⇧[ / ⌘⇧] => switch Markdown / ClickUp tab
+          if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+            e.preventDefault();
+            e.stopPropagation();
+            resetVimPending();
+            if (e.shiftKey) {
+              const nextTab = activeSideTab === 'clickup' ? 'markdown' : 'clickup';
+              switchSideTab(nextTab, { focusTab: true });
+            } else {
+              handleSpatialFocusNavigation(e.code === 'BracketLeft' ? 'left' : 'right');
             }
-          } else if (e.code === 'KeyC' || kLow === 'c') {
-            if (isTextInput && typeof el.selectionStart === 'number') {
-              const sel = (el.value || '').slice(el.selectionStart, el.selectionEnd);
-              if (sel) {
+            return;
+          }
+
+          // Outside terminal & text inputs, ⌘ + Flechas also navigates panels (inside terminal/inputs, ⌘+←/→ moves in editable text!)
+          if (!inXterm && !inInput && !e.shiftKey && arrowDirMap[e.code]) {
+            e.preventDefault();
+            e.stopPropagation();
+            resetVimPending();
+            handleSpatialFocusNavigation(arrowDirMap[e.code]);
+            return;
+          }
+
+          // ⌘W / ⌘⇧W => close focused terminal split or Markdown split
+          if (e.code === 'KeyW' || kLow === 'w') {
+            e.preventDefault();
+            e.stopPropagation();
+            if (focusZone === 'terminal' && focusedTermPaneId) {
+              const curTerm = termPanes.get(focusedTermPaneId);
+              if (curTerm && !curTerm.isHidden) {
+                closeTerminalPane(curTerm.id);
+              }
+            } else if (focusedMdPaneId) {
+              closeMarkdownPane(focusedMdPaneId);
+            }
+            return;
+          }
+
+          // ⌘⏎ (Cmd+Enter) or ⌘⇧X => maximize / restore focused terminal
+          if (
+            (!e.shiftKey && !inInput && e.code === 'Enter') ||
+            (e.shiftKey && (e.code === 'KeyX' || kLow === 'x'))
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleZoomTerminalPane(focusedTermPaneId);
+            return;
+          }
+
+          // ⌘D or ⌘R => context-aware Split Right (Terminal or Markdown)
+          if (!e.shiftKey && (e.code === 'KeyD' || e.code === 'KeyR' || kLow === 'd' || kLow === 'r')) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (focusZone === 'terminal') {
+              splitTerminalPane(focusedTermPaneId, 'vertical');
+            } else {
+              const selFile =
+                focusZone === 'files' && treeCursorEl?.classList.contains('mdv-file-item')
+                  ? treeCursorEl.getAttribute('data-file-path')
+                  : null;
+              await splitMarkdownPane(focusedMdPaneId, 'vertical', selFile);
+            }
+            return;
+          }
+
+          // ⌘⇧D or ⌘E => context-aware Split Down (Terminal or Markdown)
+          if (
+            (e.shiftKey && (e.code === 'KeyD' || kLow === 'd')) ||
+            (!e.shiftKey && (e.code === 'KeyE' || kLow === 'e'))
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (focusZone === 'terminal') {
+              splitTerminalPane(focusedTermPaneId, 'horizontal');
+            } else {
+              const selFile =
+                focusZone === 'files' && treeCursorEl?.classList.contains('mdv-file-item')
+                  ? treeCursorEl.getAttribute('data-file-path')
+                  : null;
+              await splitMarkdownPane(focusedMdPaneId, 'horizontal', selFile);
+            }
+            return;
+          }
+
+          // ⌘T / ⌘⇧T => force new Terminal Split Right / Down from anywhere
+          if (e.code === 'KeyT' || kLow === 't') {
+            e.preventDefault();
+            e.stopPropagation();
+            splitTerminalPane(focusedTermPaneId, e.shiftKey ? 'horizontal' : 'vertical');
+            return;
+          }
+
+          // ⌘1 / ⌘2 => switch side tab (Markdown / Clickup)
+          if (!e.shiftKey && e.code === 'Digit1') {
+            e.preventDefault();
+            e.stopPropagation();
+            switchSideTab('markdown', { focusTab: true });
+            return;
+          }
+          if (!e.shiftKey && e.code === 'Digit2') {
+            e.preventDefault();
+            e.stopPropagation();
+            switchSideTab('clickup', { focusTab: true });
+            return;
+          }
+
+          // ⌘B => show / hide side panel
+          if (!e.shiftKey && (e.code === 'KeyB' || kLow === 'b')) {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleSideZone(true);
+            return;
+          }
+
+          // ⌘L or ⌘H / ⌘⇧H => open / close Home Local / Instabox menu
+          if (
+            (!e.shiftKey && (e.code === 'KeyL' || kLow === 'l')) ||
+            e.code === 'KeyH' ||
+            kLow === 'h'
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleHomeMenu();
+            return;
+          }
+
+          // ⌘P => quick Markdown file filter
+          if (!e.shiftKey && (e.code === 'KeyP' || kLow === 'p')) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (activeSideTab !== 'markdown') switchSideTab('markdown', { focusTab: false, announce: false });
+            if (document.body.classList.contains('hide-side-zone')) toggleSideZone(false);
+            if (document.body.classList.contains('hide-files')) toggleFilesPanel();
+            fileFilterEl?.focus();
+            fileFilterEl?.select();
+            return;
+          }
+
+          // ⌘F => search in ClickUp (when in ClickUp) or open Markdown search bar
+          if (!e.shiftKey && (e.code === 'KeyF' || kLow === 'f')) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (activeSideTab === 'clickup' && !document.body.classList.contains('hide-side-zone')) {
+              cuSearchInput?.focus();
+              cuSearchInput?.select();
+            } else {
+              if (document.body.classList.contains('hide-side-zone')) toggleSideZone(false);
+              if (activeSideTab !== 'markdown') switchSideTab('markdown', { focusTab: false, announce: false });
+              openSearchBar();
+            }
+            return;
+          }
+
+          // ⌘, => Preferences popover; ⌘/ => Help modal
+          if (!e.shiftKey && e.code === 'Comma') {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleSettingsMenu();
+            return;
+          }
+          if (!e.shiftKey && e.code === 'Slash') {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleHelpModal();
+            return;
+          }
+
+          // ⌘+ / ⌘- / ⌘0 => adjust font size (pt) from anywhere
+          if (e.code === 'Equal' || e.code === 'NumpadAdd' || e.key === '+') {
+            e.preventDefault();
+            e.stopPropagation();
+            stepFontPt(1);
+            return;
+          }
+          if (!e.shiftKey && (e.code === 'Minus' || e.code === 'NumpadSubtract' || e.key === '-')) {
+            e.preventDefault();
+            e.stopPropagation();
+            stepFontPt(-1);
+            return;
+          }
+          if (!e.shiftKey && (e.code === 'Digit0' || e.code === 'Numpad0')) {
+            e.preventDefault();
+            e.stopPropagation();
+            applyFontPt(11, true);
+            return;
+          }
+
+          if (isNativeMacHost && !inXterm && !e.shiftKey) {
+            const el = e.target;
+            const isTextInput =
+              inInput && el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
+            if (e.code === 'KeyA' || kLow === 'a') {
+              if (isTextInput && typeof el.select === 'function') {
                 e.preventDefault();
-                await copyTextToClipboard(sel);
+                el.select();
+                return;
+              }
+            } else if (e.code === 'KeyC' || kLow === 'c') {
+              if (isTextInput && typeof el.selectionStart === 'number') {
+                const sel = (el.value || '').slice(el.selectionStart, el.selectionEnd);
+                if (sel) {
+                  e.preventDefault();
+                  await copyTextToClipboard(sel);
+                }
+                return;
+              }
+              const winSel = window.getSelection?.()?.toString?.() || '';
+              if (winSel) {
+                e.preventDefault();
+                await copyTextToClipboard(winSel);
+                return;
+              }
+            } else if ((e.code === 'KeyX' || kLow === 'x') && isTextInput && !el.readOnly && !el.disabled) {
+              if (typeof el.selectionStart === 'number' && el.selectionStart !== el.selectionEnd) {
+                e.preventDefault();
+                const start = el.selectionStart;
+                const end = el.selectionEnd;
+                const val = el.value || '';
+                await copyTextToClipboard(val.slice(start, end));
+                el.value = val.slice(0, start) + val.slice(end);
+                el.selectionStart = el.selectionEnd = start;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                return;
+              }
+            } else if ((e.code === 'KeyV' || kLow === 'v') && isTextInput && !el.readOnly && !el.disabled) {
+              e.preventDefault();
+              const clip = await readTextFromClipboard();
+              if (clip) {
+                const val = el.value || '';
+                const start = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
+                const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : val.length;
+                el.value = val.slice(0, start) + clip + val.slice(end);
+                const nextPos = start + clip.length;
+                try {
+                  el.selectionStart = el.selectionEnd = nextPos;
+                } catch {}
+                el.dispatchEvent(new Event('input', { bubbles: true }));
               }
               return;
             }
-            const winSel = window.getSelection?.()?.toString?.() || '';
-            if (winSel) {
-              e.preventDefault();
-              await copyTextToClipboard(winSel);
-              return;
-            }
-          } else if ((e.code === 'KeyX' || kLow === 'x') && isTextInput && !el.readOnly && !el.disabled) {
-            if (typeof el.selectionStart === 'number' && el.selectionStart !== el.selectionEnd) {
-              e.preventDefault();
-              const start = el.selectionStart;
-              const end = el.selectionEnd;
-              const val = el.value || '';
-              await copyTextToClipboard(val.slice(start, end));
-              el.value = val.slice(0, start) + val.slice(end);
-              el.selectionStart = el.selectionEnd = start;
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              return;
-            }
-          } else if ((e.code === 'KeyV' || kLow === 'v') && isTextInput && !el.readOnly && !el.disabled) {
-            e.preventDefault();
-            const clip = await readTextFromClipboard();
-            if (clip) {
-              const val = el.value || '';
-              const start = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
-              const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : val.length;
-              el.value = val.slice(0, start) + clip + val.slice(end);
-              const nextPos = start + clip.length;
-              try {
-                el.selectionStart = el.selectionEnd = nextPos;
-              } catch {}
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-            }
-            return;
           }
         }
       }
 
       // Close focused terminal with Ctrl+Shift+W
-      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'KeyW' || e.key?.toLowerCase() === 'w')) {
+      if (!isMacPlatform && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'KeyW' || e.key?.toLowerCase() === 'w')) {
         e.preventDefault();
         e.stopPropagation();
         if (focusZone === 'terminal' && focusedTermPaneId) {
@@ -7648,17 +8480,17 @@
       }
 
       // Toggle maximize focused terminal with Ctrl+Shift+X
-      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'KeyX' || e.key?.toLowerCase() === 'x')) {
+      if (!isMacPlatform && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'KeyX' || e.key?.toLowerCase() === 'x')) {
         e.preventDefault();
         e.stopPropagation();
         toggleZoomTerminalPane(focusedTermPaneId);
         return;
       }
 
-      // 1. Context-aware Ctrl+Alt+R / Ctrl+Alt+D Splits:
+      // 1. Context-aware Ctrl+Alt+R / Ctrl+Alt+D Splits (Windows / Linux):
       //    - In Terminal Zone => splits Terminal Zone (Right / Down)!
       //    - In Markdown / Files Zone => splits Markdown Zone (Right / Down)!
-      if (isCtrlAlt) {
+      if (!isMacPlatform && isCtrlAlt) {
         if ((e.shiftKey && e.code === 'KeyR') || e.code === 'KeyT') {
           e.preventDefault();
           e.stopPropagation();
@@ -7711,7 +8543,7 @@
           return;
         }
       }
-      if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+      if (!isMacPlatform && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) {
         if (e.code === 'KeyR') {
           e.preventDefault();
           e.stopPropagation();
@@ -7741,7 +8573,7 @@
       }
 
       // 2. Quick Side Panel Tab & Visibility Shortcuts (Alt+1 = Markdown, Alt+2 = Clickup, Alt+B = Toggle Side Panel)
-      if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && !isAltGraph) {
+      if (!isMacPlatform && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && !isAltGraph) {
         if (e.code === 'Digit1') {
           e.preventDefault();
           e.stopPropagation();
@@ -7768,8 +8600,9 @@
         }
       }
 
-      // 3. Spatial Alt + Flechas across [Terminales] <-> [Pestañas: Markdown / Clickup]
+      // 3. Spatial Alt + Flechas across [Terminales] <-> [Pestañas: Markdown / Clickup] (Windows / Linux)
       if (
+        !isMacPlatform &&
         e.altKey &&
         !e.ctrlKey &&
         !e.shiftKey &&
@@ -10865,6 +11698,7 @@
     rootTermPane.boot();
   }
 
+  applyPlatformShortcutLabels();
   applyUiScale(uiScale, false);
   applyFontPt(fontPt, false);
   syncMusicWidgetUi();
