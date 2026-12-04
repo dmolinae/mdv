@@ -416,6 +416,17 @@ fn overlay_live_pty_on_pane_obj(
             obj.insert("wslDistro".to_string(), serde_json::Value::String(d.clone()));
         }
     }
+    let missing_task_meta = obj
+        .get("taskMeta")
+        .map(|v| v.is_null())
+        .unwrap_or(true);
+    if missing_task_meta {
+        if let Some(ref tm) = snap.task_meta {
+            if let Ok(tm_val) = serde_json::to_value(tm) {
+                obj.insert("taskMeta".to_string(), tm_val);
+            }
+        }
+    }
 }
 
 fn overlay_live_ptys_on_tree_node(
@@ -737,6 +748,8 @@ struct PtyQuery {
     task_code: Option<String>,
     task_name: Option<String>,
     task_url: Option<String>,
+    task_status: Option<String>,
+    task_status_color: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1015,7 +1028,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.39.1" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.40.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1273,10 +1286,6 @@ fn build_html_shell(
 
         <div id="mdv-cu-toolbar" class="mdv-side-toolbar" data-overlayscrollbars-initialize hidden>
           <div class="mdv-side-toolbar-inner">
-            <button type="button" id="mdv-cu-only-terms" class="mdv-pane-btn" title="Mostrar solo las tareas que tienen una terminal abierta">
-              <span>&gt;_ Con terminal</span>
-              <span id="mdv-cu-terms-chip" class="mdv-count-chip" hidden>0</span>
-            </button>
             <button type="button" id="mdv-cu-refresh" class="mdv-pane-btn" title="Actualizar listado de tareas">↻ Actualizar</button>
             <button type="button" id="mdv-cu-settings-btn" class="mdv-pane-btn" title="Configurar Personal API Token de ClickUp">⚙ Token</button>
           </div>
@@ -1450,7 +1459,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.39.1"></script>
+  <script src="/assets/app.js?v=2.40.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -3182,6 +3191,8 @@ async fn pty_ws_handler(
         code: q.task_code,
         name: q.task_name,
         url: q.task_url,
+        status: q.task_status,
+        status_color: q.task_status_color,
         instabox: explicit_ibx,
         remote_cwd: explicit_remote_cwd,
         wsl_distro: requested_wsl,
@@ -4189,6 +4200,10 @@ fn main() {
             .route(
                 "/api/clickup/task-claude-sessions",
                 post(claude_sessions::api_task_claude_sessions_handler),
+            )
+            .route(
+                "/api/clickup/resolve-claude-session",
+                post(claude_sessions::api_resolve_claude_session_handler),
             )
             .route("/api/github/task-prs", post(github::api_github_task_prs_handler))
             .route("/api/update/check", get(updater::api_update_check_handler))

@@ -68,6 +68,20 @@ enum VisScanState {
     SkipOne,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveTaskMeta {
+    pub id: String,
+    pub code: String,
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub status_color: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LivePtySnapshot {
@@ -75,6 +89,8 @@ pub struct LivePtySnapshot {
     pub cwd: String,
     pub wsl_distro: Option<String>,
     pub claude_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_meta: Option<LiveTaskMeta>,
 }
 
 struct ClaudeTracker {
@@ -1574,6 +1590,51 @@ fn is_claude_process_match(pid: u32, comm: &str) -> bool {
     false
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_claude_argv_hint(args: &[String]) -> Option<(Option<String>, bool)> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut is_continue = false;
+    let mut resume_val: Option<String> = None;
+    let mut saw_resume_flag = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].trim();
+        if a == "--" {
+            break;
+        }
+        if a == "--resume" || a == "-r" || a == "--session-id" {
+            saw_resume_flag = true;
+            if let Some(next) = args.get(i + 1).map(|s| s.trim()) {
+                if !next.is_empty() && !next.starts_with('-') {
+                    resume_val = Some(next.to_string());
+                    i += 2;
+                    continue;
+                }
+            }
+        } else if let Some(val) = a
+            .strip_prefix("--resume=")
+            .or_else(|| a.strip_prefix("-r="))
+            .or_else(|| a.strip_prefix("--session-id="))
+        {
+            saw_resume_flag = true;
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                resume_val = Some(trimmed.to_string());
+            }
+        } else if a == "--continue" || a == "-c" {
+            is_continue = true;
+        }
+        i += 1;
+    }
+    if resume_val.is_some() || is_continue || saw_resume_flag {
+        Some((resume_val, is_continue))
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn detect_instabox_ssh_proc(pid: u32) -> (Option<String>, bool) {
     let Ok(cmdline_bytes) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
@@ -1735,6 +1796,8 @@ enum PtyClientMsg {
     Pause { paused: bool },
     #[serde(rename = "sync_cwd")]
     SyncCwd { cwd: String },
+    #[serde(rename = "set_task_meta", rename_all = "camelCase")]
+    SetTaskMeta { task_meta: Option<LiveTaskMeta> },
     #[serde(rename = "ping")]
     Ping,
     #[serde(rename = "sync")]
@@ -1747,9 +1810,44 @@ pub struct TaskPtyEnv {
     pub code: Option<String>,
     pub name: Option<String>,
     pub url: Option<String>,
+    pub status: Option<String>,
+    pub status_color: Option<String>,
     pub instabox: Option<String>,
     pub remote_cwd: Option<String>,
     pub wsl_distro: Option<String>,
+}
+
+impl TaskPtyEnv {
+    pub fn to_live_task_meta(&self) -> Option<LiveTaskMeta> {
+        let id = self.id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let code = self
+            .code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("#{}", id));
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| code.clone());
+        Some(LiveTaskMeta {
+            id: id.to_string(),
+            code,
+            name,
+            url: self.url.as_deref().map(str::trim).unwrap_or_default().to_string(),
+            status: self.status.as_deref().map(str::trim).unwrap_or_default().to_string(),
+            status_color: self
+                .status_color
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1788,6 +1886,7 @@ pub struct PtySession {
     osc_in_progress: AtomicBool,
     last_input_ms: AtomicU64,
     current_cwd: Mutex<String>,
+    task_meta: Mutex<Option<LiveTaskMeta>>,
     last_dims: Mutex<(u16, u16)>,
     output_tx: broadcast::Sender<PtyEvent>,
     exited: AtomicBool,
@@ -1803,6 +1902,53 @@ impl PtySession {
 
     pub fn wsl_distro(&self) -> Option<String> {
         self.wsl_distro.clone()
+    }
+
+    pub fn task_meta(&self) -> Option<LiveTaskMeta> {
+        self.task_meta.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_task_meta(&self, next: Option<LiveTaskMeta>) {
+        let sanitized = next.filter(|m| !m.id.trim().is_empty()).map(|mut m| {
+            m.id = m.id.trim().to_string();
+            m.code = m.code.trim().to_string();
+            if m.code.is_empty() {
+                m.code = format!("#{}", m.id);
+            }
+            m.name = m.name.trim().to_string();
+            if m.name.is_empty() {
+                m.name = m.code.clone();
+            }
+            m
+        });
+        if let Ok(mut guard) = self.task_meta.lock() {
+            *guard = sanitized;
+        }
+    }
+
+    pub fn merge_task_env(&self, env: &TaskPtyEnv) {
+        if let Some(incoming) = env.to_live_task_meta() {
+            if let Ok(mut guard) = self.task_meta.lock() {
+                if let Some(ref prev) = *guard {
+                    if prev.id == incoming.id {
+                        *guard = Some(LiveTaskMeta {
+                            id: incoming.id,
+                            code: if incoming.code.is_empty() { prev.code.clone() } else { incoming.code },
+                            name: if incoming.name.is_empty() { prev.name.clone() } else { incoming.name },
+                            url: if incoming.url.is_empty() { prev.url.clone() } else { incoming.url },
+                            status: if incoming.status.is_empty() { prev.status.clone() } else { incoming.status },
+                            status_color: if incoming.status_color.is_empty() {
+                                prev.status_color.clone()
+                            } else {
+                                incoming.status_color
+                            },
+                        });
+                        return;
+                    }
+                }
+                *guard = Some(incoming);
+            }
+        }
     }
 
     pub fn is_shell_ready(&self) -> bool {
@@ -2686,12 +2832,61 @@ impl PtyManager {
                         cwd: sess.current_cwd_string(),
                         wsl_distro: sess.wsl_distro(),
                         claude_state: sess.current_claude_state().as_str().to_string(),
+                        task_meta: sess.task_meta(),
                     });
                 }
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
+    }
+
+    /// Inspects any live `claude` child process under `session_id`'s shell on Linux/WSL
+    /// to extract `--resume <arg>` / `-r <arg>` / `--session-id <arg>` or `--continue` / `-c`.
+    pub fn detect_claude_cli_hint(&self, session_id: &str) -> Option<(Option<String>, bool)> {
+        #[cfg(target_os = "linux")]
+        {
+            let sess = self
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|m| m.get(session_id).cloned())?;
+            let root_pid = sess.shell_pid?;
+            let mut pid_cache = HashMap::with_capacity(128);
+            let children_map = build_proc_children_map(&mut pid_cache);
+            let mut queue = VecDeque::new();
+            queue.push_back(root_pid);
+            let mut claude_pids = Vec::new();
+            while let Some(cur) = queue.pop_front() {
+                if let Some(kids) = children_map.get(&cur) {
+                    for (kpid, is_claude, _, _) in kids {
+                        if *is_claude {
+                            claude_pids.push(*kpid);
+                        }
+                        queue.push_back(*kpid);
+                    }
+                }
+            }
+            for cpid in claude_pids.into_iter().rev() {
+                let Ok(raw) = std::fs::read(format!("/proc/{}/cmdline", cpid)) else {
+                    continue;
+                };
+                let args: Vec<String> = raw
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).to_string())
+                    .collect();
+                if let Some(hint) = parse_claude_argv_hint(&args) {
+                    return Some(hint);
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = session_id;
+            None
+        }
     }
 
     pub fn kill_session(&self, session_id: &str) -> bool {
@@ -2995,6 +3190,11 @@ impl PtyManager {
 
         let is_ded_ibx = effective_dedicated_box.is_some();
         let _ = used_fallback_cwd;
+        let initial_task_meta = if is_standby {
+            None
+        } else {
+            task_env.to_live_task_meta()
+        };
         let (output_tx, _) = broadcast::channel::<PtyEvent>(512);
         let session = Arc::new(PtySession {
             id: RwLock::new(initial_id.to_string()),
@@ -3027,6 +3227,7 @@ impl PtyManager {
             osc_in_progress: AtomicBool::new(false),
             last_input_ms: AtomicU64::new(0),
             current_cwd: Mutex::new(initial_cwd_str),
+            task_meta: Mutex::new(initial_task_meta),
             last_dims: Mutex::new((size.cols, size.rows)),
             output_tx,
             exited: AtomicBool::new(false),
@@ -3361,6 +3562,7 @@ impl PtyManager {
             None
         };
         if let Some(cloned) = existing_live {
+            cloned.merge_task_env(&task_env);
             if eligible_for_standby {
                 self.schedule_prewarm(
                     cwd,
@@ -3471,6 +3673,7 @@ impl PtyManager {
                 }
                 sess.is_standby.store(false, Ordering::SeqCst);
                 sess.was_standby.store(true, Ordering::Release);
+                sess.merge_task_env(&task_env);
                 if needs_retarget {
                     let (retarget_cmd, display_cwd) = build_retarget_shell_command(
                         &effective_req_cwd,
@@ -4924,6 +5127,7 @@ pub async fn handle_pty_ws(
         "instabox": init_ibx,
         "remotePath": init_rpath,
         "wslDistro": session.wsl_distro(),
+        "taskMeta": session.task_meta(),
     })
     .to_string();
 
@@ -5268,6 +5472,9 @@ pub async fn handle_pty_ws(
                                 }
                                 session.update_cwd_str(format_instabox_uri(&box_name, &rpath));
                             }
+                        }
+                        PtyClientMsg::SetTaskMeta { task_meta } => {
+                            session.set_task_meta(task_meta);
                         }
                         PtyClientMsg::Ping => {
                             let _ = ctrl_tx.send("pong");

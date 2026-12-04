@@ -14,7 +14,7 @@ use std::{
 
 use crate::AppState;
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskClaudeQueryItem {
     pub id: String,
@@ -27,6 +27,36 @@ pub struct TaskClaudeBatchRequest {
     #[serde(default)]
     pub tasks: Vec<TaskClaudeQueryItem>,
     pub wsl_distro: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveClaudeSessionRequest {
+    pub session_query: Option<String>,
+    #[serde(default)]
+    pub is_continue: bool,
+    pub cwd: Option<String>,
+    pub wsl_distro: Option<String>,
+    pub pty_session_id: Option<String>,
+    pub active_since_ms: Option<u64>,
+    pub osc_title: Option<String>,
+    #[serde(default)]
+    pub known_tasks: Vec<TaskClaudeQueryItem>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveClaudeSessionResponse {
+    pub ok: bool,
+    pub found_session: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub matched_task_ids: Vec<String>,
+    pub candidate_tokens: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -114,6 +144,57 @@ impl SessionMatchSignals {
         }
 
         false
+    }
+
+    fn match_tier(&self, id_up: &str, code_up: Option<&str>) -> Option<u8> {
+        if let Some(c) = code_up {
+            if self.explicit_tokens.contains(c)
+                || self.title_tokens.contains(c)
+                || self.cwd_tokens.contains(c)
+            {
+                return Some(1);
+            }
+            if self.user_code_tokens.contains(c) {
+                return Some(2);
+            }
+        }
+        if id_up.len() >= 6
+            && (self.explicit_tokens.contains(id_up)
+                || self.title_tokens.contains(id_up)
+                || self.cwd_tokens.contains(id_up))
+        {
+            return Some(1);
+        }
+        if id_up.len() >= 7 && self.user_id_tokens.contains(id_up) {
+            return Some(2);
+        }
+        if self.matches_task(id_up, code_up) {
+            return Some(3);
+        }
+        None
+    }
+
+    fn ranked_candidate_tokens(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_sorted = |set: &HashSet<String>| {
+            let mut items: Vec<&String> = set.iter().collect();
+            items.sort();
+            for tok in items {
+                if seen.insert(tok.clone()) {
+                    out.push(tok.clone());
+                }
+            }
+        };
+        push_sorted(&self.explicit_tokens);
+        push_sorted(&self.title_tokens);
+        push_sorted(&self.cwd_tokens);
+        push_sorted(&self.user_code_tokens);
+        push_sorted(&self.user_id_tokens);
+        if self.user_code_tokens.is_empty() {
+            push_sorted(&self.branch_tokens);
+        }
+        out
     }
 }
 
@@ -1275,6 +1356,369 @@ pub async fn api_task_claude_sessions_handler(
     }))
 }
 
+fn canonical_session_cwd_keys(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("instabox://") {
+        return Vec::new();
+    }
+    let mut s = trimmed.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        if let Some(unc) = rest.strip_prefix("UNC/").or_else(|| rest.strip_prefix("unc/")) {
+            s = format!("//{}", unc);
+        } else {
+            s = rest.to_string();
+        }
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+
+    let mut keys = Vec::with_capacity(2);
+    let low = s.to_ascii_lowercase();
+    if let Some(after_wsl) = low
+        .strip_prefix("//wsl.localhost/")
+        .or_else(|| low.strip_prefix("//wsl$/"))
+    {
+        if let Some((_, sub)) = after_wsl.split_once('/') {
+            let linux_p = format!("/{}", sub.trim_start_matches('/'));
+            keys.push(linux_p.clone());
+            if let Some(mnt_rest) = linux_p.strip_prefix("/mnt/") {
+                let mb = mnt_rest.as_bytes();
+                if !mb.is_empty() && mb[0].is_ascii_alphabetic() && (mb.len() == 1 || mb[1] == b'/')
+                {
+                    keys.push(format!("mnt:{}", mnt_rest.trim_end_matches('/')));
+                }
+            }
+            return keys;
+        }
+    }
+
+    let bytes = low.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let drive = bytes[0] as char;
+        let tail = low[2..].trim_matches('/');
+        keys.push(low.clone());
+        if tail.is_empty() {
+            keys.push(format!("mnt:{}", drive));
+            keys.push(format!("/mnt/{}", drive));
+        } else {
+            keys.push(format!("mnt:{}/{}", drive, tail));
+            keys.push(format!("/mnt/{}/{}", drive, tail));
+        }
+        return keys;
+    }
+
+    if let Some(after_mnt) = low.strip_prefix("/mnt/") {
+        let mb = after_mnt.as_bytes();
+        if !mb.is_empty() && mb[0].is_ascii_alphabetic() && (mb.len() == 1 || mb[1] == b'/') {
+            keys.push(low.clone());
+            keys.push(format!("mnt:{}", after_mnt.trim_end_matches('/')));
+            return keys;
+        }
+    }
+
+    keys.push(s);
+    if keys[0] != low {
+        keys.push(low);
+    }
+    keys
+}
+
+fn session_cwd_matches_request(sess_raw_cwd: &str, req_cwd: &str) -> bool {
+    let a = canonical_session_cwd_keys(sess_raw_cwd);
+    let b = canonical_session_cwd_keys(req_cwd);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a.iter().any(|ka| b.iter().any(|kb| ka == kb))
+}
+
+fn clean_claude_osc_title(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    s = s.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || ('\u{2800}'..='\u{28ff}').contains(&c)
+            || matches!(c, '✳' | '✦' | '●' | '•' | '·' | '⚡' | '⏳' | '🔄')
+    });
+    for suffix in [" - Claude Code", " — Claude Code", " · Claude Code", " - Claude"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim();
+        }
+    }
+    for prefix in ["Claude Code - ", "Claude Code — ", "Claude Code: ", "Claude: "] {
+        if let Some(stripped) = s.strip_prefix(prefix) {
+            s = stripped.trim();
+        }
+    }
+    let low = s.to_ascii_lowercase();
+    if s.len() < 5
+        || matches!(
+            low.as_str(),
+            "claude"
+                | "claude code"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "sh"
+                | "wsl"
+                | "powershell"
+                | "pwsh"
+                | "cmd"
+                | "cmd.exe"
+        )
+        || s.starts_with('/')
+        || s.starts_with("~/")
+        || s.starts_with('\\')
+        || (s.len() >= 3 && s.as_bytes()[1] == b':')
+    {
+        return None;
+    }
+    // Reject classic shell user@host:dir prompt titles
+    if let Some((before_colon, _)) = s.split_once(':') {
+        if before_colon.contains('@') && !before_colon.contains(' ') {
+            return None;
+        }
+    }
+    Some(s.to_string())
+}
+
+fn rank_known_tasks_for_signals(
+    signals: &SessionMatchSignals,
+    known_tasks: &[TaskClaudeQueryItem],
+) -> Vec<String> {
+    let mut hits: Vec<(u8, usize, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, task) in known_tasks.iter().take(200).enumerate() {
+        let tid = task.id.trim();
+        if tid.is_empty() || !seen.insert(tid.to_string()) {
+            continue;
+        }
+        let id_up = tid.to_ascii_uppercase();
+        let code_up = task
+            .code
+            .as_deref()
+            .map(|c| c.trim().trim_start_matches('#').to_ascii_uppercase())
+            .filter(|c| c.len() >= 3 && c != &id_up);
+        if let Some(tier) = signals.match_tier(&id_up, code_up.as_deref()) {
+            hits.push((tier, idx, tid.to_string()));
+        }
+    }
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    hits.into_iter().map(|(_, _, id)| id).collect()
+}
+
+fn resolve_claude_session_against_index(
+    all_sessions: &[IndexedClaudeSession],
+    req: &ResolveClaudeSessionRequest,
+) -> ResolveClaudeSessionResponse {
+    let req_cwd = req.cwd.as_deref().map(str::trim).unwrap_or("");
+    let has_req_cwd = !req_cwd.is_empty() && !req_cwd.to_ascii_lowercase().starts_with("instabox://");
+    let raw_query = req
+        .session_query
+        .as_deref()
+        .map(|s| s.trim().trim_matches('"').trim_matches('\'').trim())
+        .filter(|s| !s.is_empty());
+
+    let mut chosen: Option<(&IndexedClaudeSession, &'static str)> = None;
+
+    if let Some(q) = raw_query {
+        let q_low = q.to_ascii_lowercase();
+        // 1. Exact session_id match
+        if let Some(exact) = all_sessions
+            .iter()
+            .filter(|s| s.session_id.eq_ignore_ascii_case(q))
+            .max_by_key(|s| {
+                (
+                    has_req_cwd && session_cwd_matches_request(&s.raw_cwd, req_cwd),
+                    s.updated_at,
+                )
+            })
+        {
+            chosen = Some((exact, "session_id"));
+        }
+
+        // 2. Prefix session_id match (e.g. short UUID prefix >= 6 chars)
+        if chosen.is_none() && q_low.len() >= 6 {
+            let prefix_hits: Vec<&IndexedClaudeSession> = all_sessions
+                .iter()
+                .filter(|s| s.session_id.to_ascii_lowercase().starts_with(&q_low))
+                .collect();
+            if prefix_hits.len() == 1 {
+                chosen = Some((prefix_hits[0], "session_prefix"));
+            } else if prefix_hits.len() > 1 && has_req_cwd {
+                let cwd_hits: Vec<&IndexedClaudeSession> = prefix_hits
+                    .into_iter()
+                    .filter(|s| session_cwd_matches_request(&s.raw_cwd, req_cwd))
+                    .collect();
+                if cwd_hits.len() == 1 {
+                    chosen = Some((cwd_hits[0], "session_prefix"));
+                }
+            }
+        }
+
+        // 3. Exact or substring custom/session title match (`claude --resume "mi titulo"`)
+        if chosen.is_none() && q_low.len() >= 4 {
+            if let Some(title_exact) = all_sessions
+                .iter()
+                .filter(|s| s.title.eq_ignore_ascii_case(q))
+                .max_by_key(|s| {
+                    (
+                        has_req_cwd && session_cwd_matches_request(&s.raw_cwd, req_cwd),
+                        s.updated_at,
+                    )
+                })
+            {
+                chosen = Some((title_exact, "session_title"));
+            } else if let Some(title_sub) = all_sessions
+                .iter()
+                .filter(|s| {
+                    (!has_req_cwd || session_cwd_matches_request(&s.raw_cwd, req_cwd))
+                        && s.title.to_ascii_lowercase().contains(&q_low)
+                })
+                .max_by_key(|s| s.updated_at)
+            {
+                chosen = Some((title_sub, "session_title"));
+            }
+        }
+    } else if req.is_continue {
+        if has_req_cwd {
+            if let Some(latest_in_cwd) = all_sessions
+                .iter()
+                .filter(|s| session_cwd_matches_request(&s.raw_cwd, req_cwd))
+                .max_by_key(|s| s.updated_at)
+            {
+                chosen = Some((latest_in_cwd, "continue_cwd"));
+            }
+        }
+    } else {
+        // Interactive `claude --resume` picker / `/resume` / active Claude process:
+        // A) Newly touched `.jsonl` / `history.jsonl` entry since Claude launched in this pane
+        if let Some(since_ms) = req.active_since_ms.filter(|&ms| ms > 0) {
+            let threshold = since_ms.saturating_sub(2500);
+            if let Some(recent_in_cwd) = all_sessions
+                .iter()
+                .filter(|s| {
+                    s.updated_at >= threshold
+                        && (!has_req_cwd || session_cwd_matches_request(&s.raw_cwd, req_cwd))
+                })
+                .max_by_key(|s| s.updated_at)
+            {
+                chosen = Some((recent_in_cwd, "active_recent"));
+            }
+        }
+
+        // B) OSC terminal title emitted by Claude TUI matching a session title in this CWD
+        if chosen.is_none() {
+            if let Some(clean_osc) = req.osc_title.as_deref().and_then(clean_claude_osc_title) {
+                let trunc_osc = truncate_chars(&clean_osc, 96);
+                if let Some(osc_hit) = all_sessions
+                    .iter()
+                    .filter(|s| {
+                        (!has_req_cwd || session_cwd_matches_request(&s.raw_cwd, req_cwd))
+                            && (s.title.eq_ignore_ascii_case(&clean_osc)
+                                || s.title.eq_ignore_ascii_case(&trunc_osc))
+                    })
+                    .max_by_key(|s| s.updated_at)
+                {
+                    chosen = Some((osc_hit, "osc_title"));
+                }
+            }
+        }
+    }
+
+    if let Some((sess, source)) = chosen {
+        let matched_task_ids = rank_known_tasks_for_signals(&sess.signals, &req.known_tasks);
+        let candidate_tokens = sess.signals.ranked_candidate_tokens();
+        return ResolveClaudeSessionResponse {
+            ok: true,
+            found_session: true,
+            session_id: Some(sess.session_id.clone()),
+            session_title: Some(sess.title.clone()),
+            source: Some(source.to_string()),
+            matched_task_ids,
+            candidate_tokens,
+        };
+    }
+
+    // Fallback when Claude is launched/resumed inside a dedicated task worktree directory (`worktrees/DEV-404`)
+    // or OSC title explicitly contains a task code (`✳ Fix DEV-404`), even before `.jsonl` flushes!
+    let mut fallback_signals = SessionMatchSignals::default();
+    if has_req_cwd {
+        ingest_path_or_branch_tokens(req_cwd, &mut fallback_signals.cwd_tokens);
+    }
+    if let Some(clean_osc) = req.osc_title.as_deref().and_then(clean_claude_osc_title) {
+        collect_clickup_url_tokens(&clean_osc, &mut fallback_signals.explicit_tokens);
+        ingest_path_or_branch_tokens(&clean_osc, &mut fallback_signals.title_tokens);
+    }
+    let matched_task_ids = rank_known_tasks_for_signals(&fallback_signals, &req.known_tasks);
+    let candidate_tokens = fallback_signals.ranked_candidate_tokens();
+    if !matched_task_ids.is_empty() || !candidate_tokens.is_empty() {
+        return ResolveClaudeSessionResponse {
+            ok: true,
+            found_session: false,
+            session_id: None,
+            session_title: None,
+            source: Some("cwd_or_title".to_string()),
+            matched_task_ids,
+            candidate_tokens,
+        };
+    }
+
+    ResolveClaudeSessionResponse {
+        ok: true,
+        found_session: false,
+        ..Default::default()
+    }
+}
+
+pub async fn api_resolve_claude_session_handler(
+    State(state): State<Arc<AppState>>,
+    Json(mut req): Json<ResolveClaudeSessionRequest>,
+) -> impl IntoResponse {
+    let resp = tokio::task::spawn_blocking(move || {
+        if req
+            .session_query
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && !req.is_continue
+        {
+            if let Some(ref pid) = req.pty_session_id {
+                if let Some((cli_query, cli_continue)) = state.pty_mgr.detect_claude_cli_hint(pid) {
+                    if cli_query.is_some() {
+                        req.session_query = cli_query;
+                    } else if cli_continue {
+                        req.is_continue = true;
+                    }
+                }
+            }
+        }
+
+        let roots = discover_claude_roots(&state, req.wsl_distro.as_deref());
+        let mut all_sessions = Vec::new();
+        for (distro, root) in roots {
+            let mut batch =
+                scan_claude_dir_sessions(&state.claude_sessions, &root, distro.as_deref());
+            all_sessions.append(&mut batch);
+        }
+        resolve_claude_session_against_index(&all_sessions, &req)
+    })
+    .await
+    .unwrap_or_else(|_| ResolveClaudeSessionResponse {
+        ok: false,
+        ..Default::default()
+    });
+
+    Json(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1497,5 +1941,100 @@ mod tests {
         assert_eq!(m500[0].session_id, "12345678-ab12-4040-9999-abcdef012345");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolves_resumed_and_continued_sessions_to_tasks_across_cli_picker_and_wsl_paths() {
+        let mut s_dev404 = IndexedClaudeSession {
+            session_id: "af25739e-8572-472d-8423-a1bdff2b1130".into(),
+            title: "Auditoría de permisos OAuth".into(),
+            last_prompt: None,
+            raw_cwd: "/home/dev/code/fintree".into(),
+            wsl_distro: Some("Ubuntu-24.04".into()),
+            git_branch: Some("feat/DEV-404".into()),
+            updated_at: 2_000_000,
+            message_count: 4,
+            signals: SessionMatchSignals::default(),
+        };
+        s_dev404.signals.explicit_tokens.insert("86E99ABCD".into());
+        s_dev404.signals.branch_tokens.insert("DEV-404".into());
+
+        let mut s_older = IndexedClaudeSession {
+            session_id: "99999999-1111-2222-3333-444444444444".into(),
+            title: "Fix de migración vieja".into(),
+            last_prompt: None,
+            raw_cwd: "/home/dev/code/fintree".into(),
+            wsl_distro: Some("Ubuntu-24.04".into()),
+            git_branch: Some("main".into()),
+            updated_at: 1_000_000,
+            message_count: 2,
+            signals: SessionMatchSignals::default(),
+        };
+        s_older.signals.user_code_tokens.insert("DEV-101".into());
+
+        let all = vec![s_older, s_dev404];
+        let known = vec![
+            TaskClaudeQueryItem {
+                id: "86e99abcd".into(),
+                code: Some("DEV-404".into()),
+            },
+            TaskClaudeQueryItem {
+                id: "id101".into(),
+                code: Some("DEV-101".into()),
+            },
+        ];
+
+        // 1. Explicit `claude --resume <uuid>` or prefix
+        let r1 = resolve_claude_session_against_index(
+            &all,
+            &ResolveClaudeSessionRequest {
+                session_query: Some("af25739e-8572".into()),
+                known_tasks: vec![known[0].clone(), known[1].clone()],
+                ..Default::default()
+            },
+        );
+        assert!(r1.found_session);
+        assert_eq!(r1.matched_task_ids, vec!["86e99abcd"]);
+        assert!(r1.candidate_tokens.contains(&"86E99ABCD".to_string()));
+
+        // 2. `claude --continue` from a Windows WSL UNC path (`\\wsl.localhost\Ubuntu-24.04\home\dev\code\fintree`)
+        let r2 = resolve_claude_session_against_index(
+            &all,
+            &ResolveClaudeSessionRequest {
+                is_continue: true,
+                cwd: Some(r"\\wsl.localhost\Ubuntu-24.04\home\dev\code\fintree".into()),
+                known_tasks: vec![known[0].clone(), known[1].clone()],
+                ..Default::default()
+            },
+        );
+        assert!(r2.found_session);
+        assert_eq!(r2.session_id.as_deref(), Some("af25739e-8572-472d-8423-a1bdff2b1130"));
+        assert_eq!(r2.matched_task_ids, vec!["86e99abcd"]);
+
+        // 3. Interactive `claude --resume` picker before `.jsonl` write -> resolves via Claude OSC title!
+        let r3 = resolve_claude_session_against_index(
+            &all,
+            &ResolveClaudeSessionRequest {
+                cwd: Some("/home/dev/code/fintree".into()),
+                active_since_ms: Some(3_000_000),
+                osc_title: Some("✳ Fix de migración vieja - Claude Code".into()),
+                known_tasks: vec![known[0].clone(), known[1].clone()],
+                ..Default::default()
+            },
+        );
+        assert!(r3.found_session);
+        assert_eq!(r3.matched_task_ids, vec!["id101"]);
+
+        // 4. Dedicated task worktree directory even when no session exists yet
+        let r4 = resolve_claude_session_against_index(
+            &all,
+            &ResolveClaudeSessionRequest {
+                cwd: Some("/home/dev/worktrees/DEV-777/fintree".into()),
+                active_since_ms: Some(5_000_000),
+                ..Default::default()
+            },
+        );
+        assert!(!r4.found_session);
+        assert_eq!(r4.candidate_tokens, vec!["DEV-777"]);
     }
 }

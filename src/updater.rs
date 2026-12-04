@@ -27,6 +27,7 @@ pub struct UpdateCheckResult {
     pub update_available: bool,
     pub release_name: String,
     pub release_notes: String,
+    pub release_notes_html: String,
     pub release_url: String,
     pub published_at: Option<String>,
 }
@@ -202,6 +203,7 @@ fn fetch_latest_release_via_api() -> Option<UpdateCheckResult> {
         .unwrap_or("")
         .trim()
         .to_string();
+    let release_notes_html = render_release_notes_markdown(&release_notes, &release_name, &tag_name);
     let release_url = val
         .get("html_url")
         .and_then(|v| v.as_str())
@@ -220,6 +222,7 @@ fn fetch_latest_release_via_api() -> Option<UpdateCheckResult> {
         update_available: newer,
         release_name,
         release_notes,
+        release_notes_html,
         release_url,
         published_at,
     })
@@ -273,9 +276,46 @@ fn fetch_latest_release_via_redirect() -> Result<UpdateCheckResult, String> {
         update_available: newer,
         release_name: format!("mdv {}", tag_name),
         release_notes: String::new(),
+        release_notes_html: String::new(),
         release_url: format!("https://github.com/{}/releases/tag/{}", REPO, tag_name),
         published_at: None,
     })
+}
+
+fn render_release_notes_markdown(raw_md: &str, release_name: &str, tag_name: &str) -> String {
+    let trimmed = raw_md.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cleaned = strip_redundant_leading_release_h1(trimmed, release_name, tag_name);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let base = crate::instabox::FsLocation::Local(std::env::temp_dir());
+    crate::markdown::render_markdown_document_at(cleaned, &base).html
+}
+
+fn strip_redundant_leading_release_h1<'a>(
+    md: &'a str,
+    release_name: &str,
+    tag_name: &str,
+) -> &'a str {
+    let Some((first_line, rest)) = md.split_once('\n') else {
+        return md;
+    };
+    let head = first_line.trim();
+    if let Some(h1_text) = head.strip_prefix("# ") {
+        let h1_clean = h1_text.trim();
+        let h1_low = h1_clean.to_ascii_lowercase();
+        let rel_low = release_name.trim().to_ascii_lowercase();
+        let tag_low = tag_name.trim().to_ascii_lowercase();
+        if (!rel_low.is_empty() && h1_low == rel_low)
+            || (!tag_low.is_empty() && (h1_low == tag_low || h1_low == format!("mdv {}", tag_low)))
+        {
+            return rest.trim_start();
+        }
+    }
+    md
 }
 
 fn check_latest_release_blocking() -> Result<UpdateCheckResult, String> {
@@ -1033,5 +1073,20 @@ pub fn run_cli_self_update() -> ! {
             eprintln!("Error al actualizar mdv: {}", e);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_release_notes_markdown_and_strips_duplicate_h1_title() {
+        let raw = "# mdv v2.7.4\n\n## Novedades\n\n- **ClickUp**: terminales abiertas siempre arriba.\n- Código inline `claude --resume`.\n";
+        let html = render_release_notes_markdown(raw, "mdv v2.7.4", "v2.7.4");
+        assert!(!html.contains("<h1"), "duplicate H1 release title should be stripped");
+        assert!(html.contains("Novedades"));
+        assert!(html.contains("<strong>ClickUp</strong>"));
+        assert!(html.contains("<code>claude --resume</code>"));
     }
 }

@@ -256,8 +256,6 @@
   const termEmptyMsgEl = document.getElementById('mdv-term-empty-msg');
   const termNewDefaultBtn = document.getElementById('mdv-term-new-default');
   const cuCountChipEl = document.getElementById('mdv-cu-count-chip');
-  const cuOnlyTermsBtn = document.getElementById('mdv-cu-only-terms');
-  const cuTermsChipEl = document.getElementById('mdv-cu-terms-chip');
   const cuRefreshBtn = document.getElementById('mdv-cu-refresh');
   const cuSettingsBtn = document.getElementById('mdv-cu-settings-btn');
   const cuAuthViewEl = document.getElementById('mdv-cu-auth-view');
@@ -520,7 +518,6 @@
     areaFilter: localStorage.getItem('mdv-cu-area') || 'all',
     assigneeFilter: localStorage.getItem('mdv-cu-assignee') || 'all', // 'all' | 'unassigned' | String(userId)
     groupBy: localStorage.getItem('mdv-cu-group-by') === 'creator' ? 'creator' : 'status', // 'status' | 'creator'
-    onlyWithTerminal: localStorage.getItem('mdv-cu-only-terms') === '1',
     page: 0,
     hasMore: false,
     tasks: [],
@@ -703,9 +700,13 @@
         hiddenTerms.push(rec);
       }
     }
+    const openTaskIds = new Set(taskTerminals.keys());
+    for (const p of termPanes.values()) {
+      if (p.taskMeta?.id) openTaskIds.add(p.taskMeta.id);
+    }
     const pinnedTasks = [];
     for (const [taskId, taskObj] of cuState.pinnedTasks.entries()) {
-      if (taskTerminals.has(taskId)) {
+      if (openTaskIds.has(taskId)) {
         pinnedTasks.push(taskObj);
       }
     }
@@ -3422,9 +3423,277 @@
     }
   }
 
+  function pickBestPrimaryPaneForTask(taskId, preferredPaneId = '') {
+    if (!taskId) return null;
+    if (preferredPaneId) {
+      const pref = termPanes.get(preferredPaneId);
+      if (pref && pref.taskMeta?.id === taskId && !pref.isHidden && !pref.worktreeMeta) {
+        return pref;
+      }
+    }
+    const currentMappedId = taskTerminals.get(taskId) || '';
+    let best = null;
+    let bestScore = Infinity;
+
+    for (const p of termPanes.values()) {
+      if (p.taskMeta?.id !== taskId) continue;
+      let tier = 0;
+      if (!p.isHidden && !p.worktreeMeta) tier = 0;
+      else if (p.isHidden && !p.worktreeMeta) tier = 100;
+      else if (!p.isHidden && p.worktreeMeta) tier = 200;
+      else tier = 300;
+
+      let tie = 50;
+      if (preferredPaneId && p.id === preferredPaneId) tie -= 32;
+      if (p.id === focusedTermPaneId && !p.isHidden) tie -= 16;
+      if (p.claudeState === 'working' || p.claudeState === 'waiting') tie -= 8;
+      if (p.id === currentMappedId) tie -= 4;
+
+      const score = tier + tie;
+      if (score < bestScore) {
+        bestScore = score;
+        best = p;
+      }
+    }
+    return best;
+  }
+
+  function reconcilePrimaryTaskTerminal(taskId, { preferredPaneId = '' } = {}) {
+    if (!taskId) return false;
+    const prevId = taskTerminals.get(taskId) || '';
+    const best = pickBestPrimaryPaneForTask(taskId, preferredPaneId);
+    if (best) {
+      taskTerminals.set(taskId, best.id);
+    } else {
+      taskTerminals.delete(taskId);
+    }
+    return (taskTerminals.get(taskId) || '') !== prevId;
+  }
+
+  function clearPaneClaudeSessionWatch(pane) {
+    if (!pane?.claudeWatchTimers) return;
+    for (const tid of pane.claudeWatchTimers) {
+      clearTimeout(tid);
+    }
+    pane.claudeWatchTimers.clear();
+  }
+
+  function parseClaudeShellInvocation(rawCmdLine) {
+    const line = String(rawCmdLine || '').trim();
+    if (!line || line.startsWith('#')) return null;
+
+    // Split shell chains (`cd foo && claude --resume ...`) and inspect from right to left
+    const segments = line
+      .split(/\s*(?:&&|\|\||;)\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (let sIdx = segments.length - 1; sIdx >= 0; sIdx--) {
+      const tokens = [];
+      const tokRe = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
+      let tm;
+      while ((tm = tokRe.exec(segments[sIdx])) !== null) {
+        const val =
+          tm[1] !== undefined
+            ? tm[1].replace(/\\(["\\$`])/g, '$1')
+            : tm[2] !== undefined
+              ? tm[2]
+              : tm[3];
+        tokens.push(val);
+      }
+      if (!tokens.length) continue;
+
+      let idx = 0;
+      while (
+        idx < tokens.length &&
+        (tokens[idx] === 'env' ||
+          tokens[idx] === 'command' ||
+          tokens[idx] === 'exec' ||
+          /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]))
+      ) {
+        idx++;
+      }
+      if (idx < tokens.length && /^(?:npx|bunx|pnpx)$/i.test(tokens[idx])) {
+        idx++;
+        while (idx < tokens.length && tokens[idx].startsWith('-')) idx++;
+      }
+      if (idx >= tokens.length) continue;
+
+      const bin = tokens[idx].replace(/\\/g, '/').split('/').pop().toLowerCase();
+      const isClaudeBin =
+        bin === 'claude' ||
+        bin === 'claude.exe' ||
+        bin === 'claude-code' ||
+        tokens[idx].toLowerCase().includes('@anthropic-ai/claude-code');
+      if (!isClaudeBin) continue;
+
+      let isContinue = false;
+      let sawResume = false;
+      let sessionQuery = '';
+
+      for (let i = idx + 1; i < tokens.length; i++) {
+        const arg = tokens[i];
+        if (arg === '--') break;
+        if (arg === '--resume' || arg === '-r' || arg === '--session-id') {
+          sawResume = true;
+          const next = tokens[i + 1];
+          if (next && !next.startsWith('-')) {
+            sessionQuery = next.trim();
+            i++;
+          }
+        } else if (
+          arg.startsWith('--resume=') ||
+          arg.startsWith('-r=') ||
+          arg.startsWith('--session-id=')
+        ) {
+          sawResume = true;
+          const eqVal = arg.slice(arg.indexOf('=') + 1).trim();
+          if (eqVal) sessionQuery = eqVal;
+        } else if (arg === '--continue' || arg === '-c') {
+          isContinue = true;
+        }
+      }
+
+      if (sessionQuery) {
+        return { mode: 'resume_query', sessionQuery };
+      }
+      if (isContinue) {
+        return { mode: 'continue', sessionQuery: '' };
+      }
+      if (sawResume) {
+        return { mode: 'resume_picker', sessionQuery: '' };
+      }
+      return { mode: 'fresh', sessionQuery: '' };
+    }
+
+    return null;
+  }
+
+  async function resolveAndAssociateClaudeSessionForPane(pane, opts = {}) {
+    if (!pane || pane.taskMeta || pane.worktreeMeta) return false;
+    if (pane.claudeResolveInFlight) {
+      pane.claudeResolveQueuedOpts = { ...(pane.claudeResolveQueuedOpts || {}), ...opts };
+      return false;
+    }
+
+    pane.claudeResolveInFlight = true;
+    try {
+      const paneCwd =
+        (!pane.instabox && !parseInstaboxUri(pane.liveCwd) && pane.liveCwd) ||
+        (!pane.instabox && pane.cwd) ||
+        '';
+      const paneWsl =
+        (!pane.instabox && pane.wslDistro) || resolveCurrentWslDistro() || undefined;
+      const knownTasks = getMergedAllKnownTasks()
+        .filter((t) => t?.id)
+        .slice(0, 160)
+        .map((t) => ({
+          id: t.id,
+          code: resolveStrictTaskCodeForSessions(t)
+        }));
+
+      const res = await fetch('/api/clickup/resolve-claude-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionQuery: opts.sessionQuery || undefined,
+          isContinue: Boolean(opts.isContinue),
+          cwd: paneCwd || undefined,
+          wslDistro: paneWsl,
+          ptySessionId: pane.id,
+          activeSinceMs: opts.activeSinceMs || pane.claudeWatchSince || undefined,
+          oscTitle: pane.lastOscTitle || undefined,
+          knownTasks
+        })
+      });
+      if (!res.ok) return false;
+      const data = await res.json().catch(() => null);
+      if (!data?.ok || pane.taskMeta || pane.worktreeMeta) return false;
+
+      const resolvedById = new Map();
+      const pushTask = (t) => {
+        if (!t?.id) return;
+        const tidLow = String(t.id).toLowerCase();
+        const cidLow = String(t.customId || '').replace(/^#+/, '').toLowerCase();
+        if (
+          pane.dismissedTaskKeys?.has(tidLow) ||
+          (cidLow && pane.dismissedTaskKeys?.has(cidLow))
+        ) {
+          return;
+        }
+        if (!resolvedById.has(t.id)) {
+          resolvedById.set(t.id, t);
+        }
+      };
+
+      for (const tid of data.matchedTaskIds || []) {
+        const localTask = findClickUpTaskById(tid);
+        if (localTask) pushTask(localTask);
+      }
+
+      const candidateTokens = Array.isArray(data.candidateTokens)
+        ? data.candidateTokens.slice(0, 3)
+        : [];
+      for (const tok of candidateTokens) {
+        const tokLow = String(tok || '').replace(/^#+/, '').toLowerCase();
+        if (!tokLow) continue;
+        const alreadyCovered = Array.from(resolvedById.values()).some(
+          (t) =>
+            String(t.id || '').toLowerCase() === tokLow ||
+            String(t.customId || '').replace(/^#+/, '').toLowerCase() === tokLow
+        );
+        if (alreadyCovered) continue;
+        const lookedUp = await resolveVerifiedTaskForMention(tok);
+        if (lookedUp) pushTask(lookedUp);
+      }
+
+      if (pane.taskMeta || pane.worktreeMeta) return true;
+      const uniqueTasks = Array.from(resolvedById.values());
+      if (uniqueTasks.length === 1) {
+        if (data.sessionId) {
+          pane.resumedClaudeSessionId = data.sessionId;
+        }
+        clearPaneClaudeSessionWatch(pane);
+        associateExistingPaneWithTask(pane, uniqueTasks[0]);
+        return true;
+      }
+      if (uniqueTasks.length > 1) {
+        clearPaneClaudeSessionWatch(pane);
+        const topTask = uniqueTasks[0];
+        renderPaneTaskAssociationPrompt(pane, topTask, topTask.customId || topTask.id);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      pane.claudeResolveInFlight = false;
+      const queued = pane.claudeResolveQueuedOpts;
+      pane.claudeResolveQueuedOpts = null;
+      if (queued && !pane.taskMeta && !pane.worktreeMeta) {
+        resolveAndAssociateClaudeSessionForPane(pane, queued);
+      }
+    }
+  }
+
+  function schedulePaneClaudeSessionProbe(pane, delaysMs = [600], opts = {}) {
+    if (!pane || pane.taskMeta || pane.worktreeMeta) return;
+    if (!pane.claudeWatchTimers) pane.claudeWatchTimers = new Set();
+    for (const d of delaysMs) {
+      const tid = setTimeout(() => {
+        pane.claudeWatchTimers?.delete(tid);
+        if (!pane.taskMeta && !pane.worktreeMeta) {
+          resolveAndAssociateClaudeSessionForPane(pane, opts);
+        }
+      }, d);
+      pane.claudeWatchTimers.add(tid);
+    }
+  }
+
   function associateExistingPaneWithTask(pane, task) {
     if (!pane || !task?.id || pane.taskMeta || pane.worktreeMeta) return;
     dismissPaneTaskAssociationPrompt(pane, { remember: false });
+    clearPaneClaudeSessionWatch(pane);
 
     const code = task.customId || `#${task.id}`;
     pane.taskMeta = {
@@ -3435,6 +3704,7 @@
       status: task.status || '',
       statusColor: task.statusColor || ''
     };
+    pane.syncTaskMeta?.(pane.taskMeta);
     pane.section.setAttribute('data-task-id', task.id);
 
     const barLeft = pane.section.querySelector('.mdv-pane-bar-left');
@@ -3482,10 +3752,9 @@
     applyPaneTaskBadgeColor(pane);
 
     cuState.pinnedTasks.set(task.id, task);
-    const prevMappedId = taskTerminals.get(task.id);
-    if (!prevMappedId || !termPanes.has(prevMappedId)) {
-      taskTerminals.set(task.id, pane.id);
-    }
+    reconcilePrimaryTaskTerminal(task.id, {
+      preferredPaneId: pane.isHidden ? '' : pane.id
+    });
 
     refreshSetHomeButtons();
     syncTaskCardAfterTermChange(task.id);
@@ -5026,10 +5295,17 @@
       instabox: effectiveIbx,
       remoteCwd: effectiveRemoteCwd,
       hasCustomOscTitle: false,
+      lastOscTitle: '',
       explicitCwd: Boolean(explicitCwd || cleanInputCwd),
       taskMeta: taskMeta || null,
       worktreeMeta: worktreeMeta || null,
       worktrees: [],
+      resumedClaudeSessionId: '',
+      claudeWatchSince: 0,
+      claudeLaunchMode: '',
+      claudeResolveInFlight: false,
+      claudeResolveQueuedOpts: null,
+      claudeWatchTimers: new Set(),
       taskPromptEl,
       dismissedTaskKeys: new Set(),
       pendingTaskOffer: null,
@@ -5049,6 +5325,15 @@
       titleEl,
       term,
       fitAddon,
+      syncTaskMeta(nextMeta) {
+        taskMeta = nextMeta || null;
+        pane.taskMeta = taskMeta;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'set_task_meta', taskMeta }));
+          } catch {}
+        }
+      },
       async switchWslDistro(nextDistro) {
         const cleanedDistro = String(nextDistro || '').trim();
         if (disposed || !cleanedDistro) return;
@@ -5511,10 +5796,13 @@
             qp.set('wsl_distro', pane.wslDistro);
           }
           if (pane.isHidden) qp.set('paused', '1');
-          if (taskMeta?.id) qp.set('task_id', taskMeta.id);
-          if (taskMeta?.code) qp.set('task_code', taskMeta.code);
-          if (taskMeta?.name) qp.set('task_name', taskMeta.name);
-          if (taskMeta?.url) qp.set('task_url', taskMeta.url);
+          const curTaskMeta = pane.taskMeta || taskMeta;
+          if (curTaskMeta?.id) qp.set('task_id', curTaskMeta.id);
+          if (curTaskMeta?.code) qp.set('task_code', curTaskMeta.code);
+          if (curTaskMeta?.name) qp.set('task_name', curTaskMeta.name);
+          if (curTaskMeta?.url) qp.set('task_url', curTaskMeta.url);
+          if (curTaskMeta?.status) qp.set('task_status', curTaskMeta.status);
+          if (curTaskMeta?.statusColor) qp.set('task_status_color', curTaskMeta.statusColor);
 
           const mySeq = ++connectSeq;
           const wsUrl = `${proto}//${location.host}/ws/pty?${qp.toString()}`;
@@ -5632,6 +5920,17 @@
                   if (msg.claudeState) {
                     setPaneClaudeState(pane, msg.claudeState);
                   }
+                  if (msg.taskMeta?.id && !pane.taskMeta && !pane.worktreeMeta) {
+                    const existingTask = findClickUpTaskById(msg.taskMeta.id) || {
+                      id: msg.taskMeta.id,
+                      customId: msg.taskMeta.code?.replace(/^#/, '') || '',
+                      name: msg.taskMeta.name || msg.taskMeta.code || `#${msg.taskMeta.id}`,
+                      url: msg.taskMeta.url || '',
+                      status: msg.taskMeta.status || '',
+                      statusColor: msg.taskMeta.statusColor || ''
+                    };
+                    associateExistingPaneWithTask(pane, existingTask);
+                  }
                   if (msg.cwd) {
                     updateTerminalLiveCwd(pane, msg.cwd, {
                       instabox: msg.instabox,
@@ -5716,7 +6015,7 @@
                   }
 
                   intentionalExit = true;
-                  if (taskMeta || termPanes.size > 1) {
+                  if (pane.taskMeta || taskMeta || termPanes.size > 1) {
                     closeTerminalPane(id);
                   } else {
                     if (pane.dedicatedInstabox) {
@@ -5847,6 +6146,26 @@
                   if (snapshot.length >= 3) {
                     clearTimeout(userInputTaskTimer);
                     userInputTaskTimer = 0;
+                    const claudeInv = parseClaudeShellInvocation(snapshot);
+                    if (claudeInv) {
+                      pane.claudeWatchSince = Date.now();
+                      pane.claudeLaunchMode = claudeInv.mode;
+                      if (claudeInv.mode === 'resume_query') {
+                        resolveAndAssociateClaudeSessionForPane(pane, {
+                          sessionQuery: claudeInv.sessionQuery
+                        });
+                        schedulePaneClaudeSessionProbe(pane, [1200], {
+                          sessionQuery: claudeInv.sessionQuery
+                        });
+                      } else if (claudeInv.mode === 'continue') {
+                        resolveAndAssociateClaudeSessionForPane(pane, { isContinue: true });
+                        schedulePaneClaudeSessionProbe(pane, [1200], { isContinue: true });
+                      } else if (claudeInv.mode === 'resume_picker') {
+                        schedulePaneClaudeSessionProbe(pane, [900, 2400]);
+                      } else {
+                        schedulePaneClaudeSessionProbe(pane, [500]);
+                      }
+                    }
                     inspectTextForPaneTaskMention(pane, snapshot, { fromUserInput: true });
                   }
                 } else if (code >= 0x20) {
@@ -5867,13 +6186,33 @@
                 }, delay);
               }
             }
+          } else if (
+            !pane.taskMeta &&
+            !pane.worktreeMeta &&
+            data &&
+            (data.includes('\r') || data.includes('\n')) &&
+            (term.buffer?.active?.type === 'alternate' || pane.claudeState !== 'none')
+          ) {
+            if (!pane.claudeWatchSince) {
+              pane.claudeWatchSince = Date.now() - 800;
+            }
+            schedulePaneClaudeSessionProbe(pane, [650, 2000]);
           }
         });
 
         term.onTitleChange((newTitle) => {
+          pane.lastOscTitle = String(newTitle || '');
           if (!pane.taskMeta && !pane.worktreeMeta && titleEl && newTitle && titleEl.textContent !== newTitle) {
             pane.hasCustomOscTitle = true;
             titleEl.textContent = newTitle;
+          }
+          if (
+            !pane.taskMeta &&
+            !pane.worktreeMeta &&
+            newTitle &&
+            (pane.claudeState !== 'none' || pane.claudeWatchSince > 0)
+          ) {
+            schedulePaneClaudeSessionProbe(pane, [260]);
           }
         });
 
@@ -5896,6 +6235,7 @@
         clearTimeout(readyTimer);
         clearTimeout(promoteReadyTimer);
         clearTimeout(reconnectTimer);
+        clearPaneClaudeSessionWatch(pane);
         if (pane.stateStabilizeTimer) clearTimeout(pane.stateStabilizeTimer);
         if (resizeRaf) cancelAnimationFrame(resizeRaf);
         clearPendingWriteQueue();
@@ -6126,6 +6466,9 @@
     refreshSetHomeButtons();
     updateZoneCounts();
     requestAnimationFrame(() => fitAllTerminals());
+    if (pane.taskMeta?.id) {
+      reconcilePrimaryTaskTerminal(pane.taskMeta.id);
+    }
     syncTaskCardAfterTermChange(pane.taskMeta?.id);
     scheduleSaveWorkspaceState();
     showToast(pane.taskMeta ? `Oculta en 2° plano: ${pane.taskMeta.code}` : 'Terminal oculta en 2° plano');
@@ -6140,6 +6483,9 @@
       attachPaneToTermTree(pane);
     } else {
       clearZoomedTerminalPane({ fit: false });
+    }
+    if (pane.taskMeta?.id && !pane.worktreeMeta) {
+      reconcilePrimaryTaskTerminal(pane.taskMeta.id, { preferredPaneId: pane.id });
     }
     if (!pane.term?.element) {
       pane.boot();
@@ -6707,9 +7053,7 @@
       pane.el.remove();
     }
 
-    if (pane.taskMeta?.id && taskTerminals.get(pane.taskMeta.id) === paneId) {
-      taskTerminals.delete(pane.taskMeta.id);
-    }
+    const closingTaskId = pane.taskMeta?.id || '';
 
     fetch('/api/pty/kill', {
       method: 'POST',
@@ -6719,6 +7063,10 @@
 
     pane.dispose?.();
     termPanes.delete(paneId);
+
+    if (closingTaskId) {
+      reconcilePrimaryTaskTerminal(closingTaskId);
+    }
 
     if (termPanes.size === 0) {
       const fresh = createTerminalPane();
@@ -6900,6 +7248,11 @@
       if (tp.bgDone) {
         tp.bgDone = false;
         syncPaneActivityBadge(tp);
+      }
+      if (tp.taskMeta?.id && !tp.worktreeMeta && !tp.isHidden) {
+        if (reconcilePrimaryTaskTerminal(tp.taskMeta.id, { preferredPaneId: tp.id })) {
+          syncSingleTaskCardTermBadge(tp.taskMeta.id);
+        }
       }
       refreshSetHomeButtons();
       syncWslTopbarLabel();
@@ -9906,25 +10259,33 @@
     };
   }
 
+  function compareClickUpTasksByCreator(a, b) {
+    const ca = getClickUpTaskCreatorInfo(a);
+    const cb = getClickUpTaskCreatorInfo(b);
+    if (ca.key !== cb.key) {
+      if (ca.isUnknown !== cb.isUnknown) return ca.isUnknown ? 1 : -1;
+      if (ca.isCurrentUser !== cb.isCurrentUser) return ca.isCurrentUser ? -1 : 1;
+      const nameCmp = ca.name.localeCompare(cb.name, 'es', { sensitivity: 'base' });
+      if (nameCmp !== 0) return nameCmp;
+      return ca.key.localeCompare(cb.key);
+    }
+    return compareClickUpTasksByStatus(a, b);
+  }
+
   function sortClickUpTasksByCreator(list) {
-    return [...list].sort((a, b) => {
-      const ca = getClickUpTaskCreatorInfo(a);
-      const cb = getClickUpTaskCreatorInfo(b);
-      if (ca.key !== cb.key) {
-        if (ca.isUnknown !== cb.isUnknown) return ca.isUnknown ? 1 : -1;
-        if (ca.isCurrentUser !== cb.isCurrentUser) return ca.isCurrentUser ? -1 : 1;
-        const nameCmp = ca.name.localeCompare(cb.name, 'es', { sensitivity: 'base' });
-        if (nameCmp !== 0) return nameCmp;
-        return ca.key.localeCompare(cb.key);
-      }
-      return compareClickUpTasksByStatus(a, b);
-    });
+    return [...list].sort(compareClickUpTasksByCreator);
   }
 
   function sortClickUpTasksForView(list) {
-    return cuState.groupBy === 'creator'
-      ? sortClickUpTasksByCreator(list)
-      : sortClickUpTasksByStatus(list);
+    const byCreator = cuState.groupBy === 'creator';
+    return [...list].sort((a, b) => {
+      const termA = taskHasOpenTerminal(a);
+      const termB = taskHasOpenTerminal(b);
+      if (termA !== termB) return termA ? -1 : 1;
+      return byCreator
+        ? compareClickUpTasksByCreator(a, b)
+        : compareClickUpTasksByStatus(a, b);
+    });
   }
 
   function getMergedAllKnownTasks() {
@@ -9954,8 +10315,7 @@
   }
 
   function getAreaBasePipelineTasks() {
-    const allActive = getActivePipelineTasks();
-    return cuState.onlyWithTerminal ? allActive.filter(taskHasOpenTerminal) : allActive;
+    return getActivePipelineTasks();
   }
 
   function taskMatchesAreaFilter(task, areaFilter = cuState.areaFilter) {
@@ -10014,7 +10374,9 @@
   }
 
   function getScopedPipelineTasks() {
-    return getAreaBasePipelineTasks().filter((t) => taskMatchesAreaFilter(t));
+    return getAreaBasePipelineTasks().filter(
+      (t) => taskHasOpenTerminal(t) || taskMatchesAreaFilter(t)
+    );
   }
 
   function buildAssigneeSubTabs() {
@@ -10149,6 +10511,7 @@
 
     if (!q) {
       const subset = getScopedPipelineTasks().filter((t) => {
+        if (taskHasOpenTerminal(t)) return true;
         const assignees = Array.isArray(t.assignees) ? t.assignees : [];
         if (af === 'unassigned') return assignees.length === 0;
         if (af !== 'all') return assignees.some((a) => String(a.id) === af);
@@ -10166,13 +10529,14 @@
 
       if (exactIdMatch) return true;
 
-      if (cuState.onlyWithTerminal && !taskHasOpenTerminal(t)) return false;
-      if (!taskMatchesAreaFilter(t)) return false;
+      if (!taskHasOpenTerminal(t) && !taskMatchesAreaFilter(t)) return false;
 
       // For normal text search, keep hiding done/todo/next unless pinned, and respect active assignee tab
       if (isHiddenClickUpStatus(t) && !cuState.pinnedTasks.has(t.id)) return false;
-      if (af === 'unassigned' && assignees.length > 0) return false;
-      if (af !== 'all' && af !== 'unassigned' && !assignees.some((a) => String(a.id) === af)) return false;
+      if (!taskHasOpenTerminal(t)) {
+        if (af === 'unassigned' && assignees.length > 0) return false;
+        if (af !== 'all' && af !== 'unassigned' && !assignees.some((a) => String(a.id) === af)) return false;
+      }
 
       const hay = [
         t.customId || '',
@@ -10290,25 +10654,19 @@
     return true;
   }
 
-  function syncClickUpOpenTermsChip() {
-    if (!cuTermsChipEl) return;
-    const withTermCount = getActivePipelineTasks().filter(taskHasOpenTerminal).length;
-    cuTermsChipEl.textContent = String(withTermCount);
-    cuTermsChipEl.hidden = !cuState.connected || withTermCount === 0;
-  }
-
   function syncTaskCardAfterTermChange(taskId) {
     if (!taskId) return;
-    if (cuState.onlyWithTerminal) {
+    const cardEl = cuTaskListEl?.querySelector(
+      `.mdv-cu-task-item[data-cu-task-id="${CSS.escape(taskId)}"]`
+    );
+    const pid = taskTerminals.get(taskId);
+    const nowHasTerm = Boolean(pid && termPanes.has(pid));
+    const wasInOpenGroup = cardEl?.getAttribute('data-cu-has-term') === '1';
+    if (!cardEl || nowHasTerm !== wasInOpenGroup) {
       renderClickUpTasksList();
       return;
     }
-    const updatedInPlace = syncSingleTaskCardTermBadge(taskId);
-    if (!updatedInPlace) {
-      renderClickUpTasksList();
-      return;
-    }
-    syncClickUpOpenTermsChip();
+    syncSingleTaskCardTermBadge(taskId);
   }
 
   let bgJumpTargetPaneId = null;
@@ -10435,9 +10793,23 @@
     }
 
     pane.claudeState = next;
+    if (next === 'none') {
+      pane.claudeWatchSince = 0;
+      pane.claudeLaunchMode = '';
+      pane.resumedClaudeSessionId = '';
+      clearPaneClaudeSessionWatch(pane);
+    } else if (prev === 'none' && !pane.taskMeta && !pane.worktreeMeta) {
+      if (!pane.claudeWatchSince) {
+        pane.claudeWatchSince = Date.now();
+      }
+      schedulePaneClaudeSessionProbe(pane, [480, 2100]);
+    }
     syncPaneActivityBadge(pane);
     syncBackgroundActivityUi();
     if (pane.taskMeta?.id) {
+      if (!pane.isHidden && !pane.worktreeMeta && next !== 'none') {
+        reconcilePrimaryTaskTerminal(pane.taskMeta.id, { preferredPaneId: pane.id });
+      }
       syncSingleTaskCardTermBadge(pane.taskMeta.id);
       refreshTaskTerminalWorktrees();
     }
@@ -10895,9 +11267,76 @@
     const targetWsl = session.wslDistro || fallbackSpec.wslDistro;
     const resumeCmd = `claude --resume "${rawSid}"`;
 
-    const existingPrimaryId = taskTerminals.get(task.id);
-    const hasPrimaryOpen = Boolean(existingPrimaryId && termPanes.has(existingPrimaryId));
+    // 1. If a terminal is already running this exact Claude session, reveal/focus & promote it!
+    for (const p of termPanes.values()) {
+      if (p.resumedClaudeSessionId === rawSid && p.claudeState !== 'none') {
+        if (!p.taskMeta && !p.worktreeMeta) {
+          associateExistingPaneWithTask(p, task);
+        }
+        cuState.pinnedTasks.set(task.id, task);
+        reconcilePrimaryTaskTerminal(task.id, { preferredPaneId: p.id });
+        if (p.isHidden) {
+          showTerminalPane(p.id);
+        } else {
+          clearZoomedTerminalPane({ fit: false });
+          p.ensureHealthyConnection?.({ afterWake: false });
+          setFocusZone('terminal', p.id, false);
+          requestAnimationFrame(() => {
+            fitAllTerminals();
+            p.refreshCanvas?.();
+          });
+        }
+        syncTaskCardAfterTermChange(task.id);
+        scheduleSaveWorkspaceState();
+        showToast(`Sesión activa: ${session.title || rawSid.slice(0, 8)}`);
+        return;
+      }
+    }
 
+    // 2. If the task's primary terminal is completely idle at a compatible local/WSL shell prompt, reuse it cleanly!
+    const existingPrimaryId = taskTerminals.get(task.id);
+    const existingPane = existingPrimaryId ? termPanes.get(existingPrimaryId) : null;
+    const sameWsl =
+      !targetWsl ||
+      !existingPane?.wslDistro ||
+      existingPane.wslDistro.toLowerCase() === targetWsl.toLowerCase();
+    const sameCwd =
+      !session.cwd ||
+      normalizeComparablePath(existingPane?.liveCwd || existingPane?.cwd) ===
+        normalizeComparablePath(session.cwd);
+
+    if (
+      existingPane &&
+      !existingPane.worktreeMeta &&
+      !existingPane.dedicatedInstabox &&
+      !existingPane.instabox &&
+      existingPane.claudeState === 'none' &&
+      sameWsl &&
+      sameCwd
+    ) {
+      existingPane.resumedClaudeSessionId = rawSid;
+      cuState.pinnedTasks.set(task.id, task);
+      reconcilePrimaryTaskTerminal(task.id, { preferredPaneId: existingPane.id });
+      if (existingPane.isHidden) {
+        showTerminalPane(existingPane.id);
+      } else {
+        clearZoomedTerminalPane({ fit: false });
+        existingPane.ensureHealthyConnection?.({ afterWake: false });
+        setFocusZone('terminal', existingPane.id, false);
+        requestAnimationFrame(() => {
+          fitAllTerminals();
+          existingPane.refreshCanvas?.();
+        });
+      }
+      existingPane.runShellCommand(resumeCmd);
+      syncTaskCardAfterTermChange(task.id);
+      scheduleSaveWorkspaceState();
+      scheduleRefreshTaskWorktrees(25, { force: true });
+      showToast(`Claude --resume: ${session.title || rawSid.slice(0, 8)}`);
+      return;
+    }
+
+    // 3. Otherwise open a new terminal for the restored chat and promote it as the task's primary terminal!
     const newPane = createTerminalPane({
       cwd: targetCwd,
       explicitCwd: Boolean(session.cwd),
@@ -10911,10 +11350,9 @@
         statusColor: task.statusColor || ''
       }
     });
+    newPane.resumedClaudeSessionId = rawSid;
 
-    if (!hasPrimaryOpen) {
-      taskTerminals.set(task.id, newPane.id);
-    }
+    taskTerminals.set(task.id, newPane.id);
     cuState.pinnedTasks.set(task.id, task);
     mountAndBootTaskPane(newPane, resumeCmd);
     syncTaskCardAfterTermChange(task.id);
@@ -11008,17 +11446,7 @@
     cuGroupCombobox?.syncFromSelect();
     renderClickUpAssigneeTabs();
     const activeTasks = getActivePipelineTasks();
-    const withTermCount = activeTasks.filter(taskHasOpenTerminal).length;
     const filtered = getFilteredClickUpTasks();
-
-    if (cuOnlyTermsBtn) {
-      cuOnlyTermsBtn.classList.toggle('is-active', cuState.onlyWithTerminal);
-      cuOnlyTermsBtn.setAttribute('aria-pressed', cuState.onlyWithTerminal ? 'true' : 'false');
-    }
-    if (cuTermsChipEl) {
-      cuTermsChipEl.textContent = String(withTermCount);
-      cuTermsChipEl.hidden = !cuState.connected || withTermCount === 0;
-    }
 
     if (cuCountChipEl) {
       cuCountChipEl.textContent = String(activeTasks.length);
@@ -11029,28 +11457,31 @@
       if (cuState.lookupLoading && filtered.length === 0) {
         cuEmptyEl.textContent = 'Buscando tarea por ID en ClickUp...';
         cuEmptyEl.hidden = false;
-      } else if (cuState.onlyWithTerminal && !cuSearchInput?.value?.trim()) {
-        cuEmptyEl.textContent = 'No hay tareas con terminal abierta en este momento.';
-        cuEmptyEl.hidden = cuState.loading || filtered.length > 0;
       } else {
         cuEmptyEl.textContent = 'No se encontraron tareas con este filtro (pega un ID y pulsa Enter para buscar en ClickUp).';
         cuEmptyEl.hidden = cuState.loading || filtered.length > 0;
       }
     }
     if (cuMoreWrapEl) {
-      cuMoreWrapEl.hidden =
-        !cuState.hasMore || cuState.onlyWithTerminal || Boolean(cuSearchInput?.value?.trim());
+      cuMoreWrapEl.hidden = !cuState.hasMore || Boolean(cuSearchInput?.value?.trim());
     }
 
     if (cuState.selectedIdx >= filtered.length) {
       cuState.selectedIdx = filtered.length - 1;
     }
 
-    // Count tasks per active grouping (status by default, or creator) for group headers
+    // Count tasks per active grouping (open terminals always pinned to top, regardless of grouping!)
+    const OPEN_TERMS_GROUP_KEY = '__open_terms__';
     const groupByCreator = cuState.groupBy === 'creator';
+    const getTaskRenderGroupKey = (t) => {
+      if (taskHasOpenTerminal(t)) return OPEN_TERMS_GROUP_KEY;
+      return groupByCreator
+        ? `creator:${getClickUpTaskCreatorInfo(t).key}`
+        : `status:${cleanStatusCore(t.status)}`;
+    };
     const groupCounts = new Map();
     for (const t of filtered) {
-      const gk = groupByCreator ? getClickUpTaskCreatorInfo(t).key : cleanStatusCore(t.status);
+      const gk = getTaskRenderGroupKey(t);
       groupCounts.set(gk, (groupCounts.get(gk) || 0) + 1);
     }
 
@@ -11060,10 +11491,18 @@
     const htmlParts = [];
 
     filtered.forEach((t, idx) => {
-      if (groupByCreator) {
-        const cInfo = getClickUpTaskCreatorInfo(t);
-        if (cInfo.key !== lastGroupKey) {
-          lastGroupKey = cInfo.key;
+      const gKey = getTaskRenderGroupKey(t);
+      if (gKey !== lastGroupKey) {
+        lastGroupKey = gKey;
+        if (gKey === OPEN_TERMS_GROUP_KEY) {
+          htmlParts.push(`
+          <li class="mdv-cu-status-group is-open-terms-group" aria-hidden="true">
+            <span class="mdv-cu-term-group-glyph">&gt;_</span>
+            <span>Terminales abiertas</span>
+            <span class="mdv-cu-status-group-count">${groupCounts.get(gKey) || 0}</span>
+          </li>`);
+        } else if (groupByCreator) {
+          const cInfo = getClickUpTaskCreatorInfo(t);
           const avatarStyle = cInfo.color
             ? ` style="--creator-color:${escapeHtmlAttr(cInfo.color)}" data-has-creator-color="1"`
             : '';
@@ -11071,18 +11510,14 @@
           <li class="mdv-cu-status-group is-creator-group" aria-hidden="true">
             <span class="mdv-cu-creator-group-avatar"${avatarStyle}>${escapeHtmlText(cInfo.initials)}</span>
             <span>${escapeHtmlText(cInfo.name)}</span>
-            <span class="mdv-cu-status-group-count">${groupCounts.get(cInfo.key) || 0}</span>
+            <span class="mdv-cu-status-group-count">${groupCounts.get(gKey) || 0}</span>
           </li>`);
-        }
-      } else {
-        const sKey = cleanStatusCore(t.status);
-        if (sKey !== lastGroupKey) {
-          lastGroupKey = sKey;
+        } else {
           htmlParts.push(`
           <li class="mdv-cu-status-group" aria-hidden="true">
             <span class="mdv-cu-status-dot" style="background:${escapeHtmlText(t.statusColor || '#64748b')}"></span>
             <span>${escapeHtmlText(t.status)}</span>
-            <span class="mdv-cu-status-group-count">${groupCounts.get(sKey) || 0}</span>
+            <span class="mdv-cu-status-group-count">${groupCounts.get(gKey) || 0}</span>
           </li>`);
         }
       }
@@ -11134,7 +11569,7 @@
         ? ` is-term-focused${zoneIsTerm ? ' is-term-zone-live' : ''}`
         : '';
       htmlParts.push(`
-        <li class="mdv-cu-task-item${isSel ? ' is-selected' : ''}${termCardCls}${focusCardCls}" data-cu-idx="${idx}" data-cu-task-id="${escapeHtmlText(t.id)}" data-cu-url="${escapeHtmlText(t.url)}">
+        <li class="mdv-cu-task-item${isSel ? ' is-selected' : ''}${termCardCls}${focusCardCls}" data-cu-idx="${idx}" data-cu-task-id="${escapeHtmlText(t.id)}" data-cu-has-term="${hasTerm ? '1' : '0'}" data-cu-url="${escapeHtmlText(t.url)}">
           <div class="mdv-cu-task-top">
             <span class="mdv-cu-status-pill">
               <span class="mdv-cu-status-dot" style="background:${escapeHtmlText(t.statusColor || '#64748b')}"></span>
@@ -11436,18 +11871,6 @@
     }
   });
 
-  cuOnlyTermsBtn?.addEventListener('click', () => {
-    cuState.onlyWithTerminal = !cuState.onlyWithTerminal;
-    localStorage.setItem('mdv-cu-only-terms', cuState.onlyWithTerminal ? '1' : '0');
-    cuState.selectedIdx = -1;
-    if (cuState.showingSettings) {
-      cuState.showingSettings = false;
-      renderClickUpViewMode();
-    }
-    renderClickUpTasksList();
-    showToast(cuState.onlyWithTerminal ? 'Filtro: solo con terminal' : 'Filtro: todas las tareas');
-  });
-
   cuSettingsBtn?.addEventListener('click', () => {
     cuState.showingSettings = !cuState.showingSettings;
     renderClickUpViewMode();
@@ -11743,12 +12166,31 @@
     }
   }
 
-  function formatReleaseNotesPlain(rawNotes) {
-    const trimmed = String(rawNotes || '').trim();
-    if (!trimmed) {
-      return 'Incluye mejoras de estabilidad, interfaz nativa y correcciones publicadas en el último release de GitHub.';
+  function formatReleasePublishedDate(isoStr) {
+    if (!isoStr) return '';
+    const dt = new Date(isoStr);
+    if (Number.isNaN(dt.getTime())) return '';
+    try {
+      return dt.toLocaleDateString('es-ES', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric'
+      });
+    } catch {
+      return '';
     }
-    return trimmed;
+  }
+
+  function buildReleaseNotesHtml(info) {
+    const serverHtml = String(info?.releaseNotesHtml || '').trim();
+    if (serverHtml) {
+      return serverHtml;
+    }
+    const raw = String(info?.releaseNotes || '').trim();
+    if (!raw) {
+      return `<p class="mdv-update-notes-empty">Incluye mejoras de rendimiento, estabilidad y correcciones publicadas en esta versión. Puedes consultar el detalle completo en GitHub Releases.</p>`;
+    }
+    return `<p>${escapeHtmlText(raw).replace(/\n{2,}/g, '</p><p>').replace(/\n/g, '<br>')}</p>`;
   }
 
   function openUpdateModal(info) {
@@ -11757,21 +12199,35 @@
 
     const curVer = info.currentVersion || initCfg.appVersion || '';
     const nextVer = info.latestVersion;
-    const notesText = formatReleaseNotesPlain(info.releaseNotes);
+    const rawTitle = String(info.releaseName || '').trim();
+    const displayTitle =
+      !rawTitle || /^v?\d+\.\d+/i.test(rawTitle)
+        ? rawTitle.toLowerCase().startsWith('mdv')
+          ? rawTitle
+          : `mdv v${nextVer}`
+        : rawTitle;
+    const notesHtml = buildReleaseNotesHtml(info);
+    const pubDate = formatReleasePublishedDate(info.publishedAt);
     const relUrl = info.releaseUrl || 'https://github.com/dmolinae/mdv/releases/latest';
 
     modalBodyEl.innerHTML = `
       <div class="mdv-update-dialog" data-update-dialog>
         <div class="mdv-update-head">
           <div class="mdv-update-title-wrap">
-            <span class="mdv-update-badge">Nueva actualización disponible</span>
-            <h3 class="mdv-update-title">${escapeHtmlText(info.releaseName || `mdv v${nextVer}`)}</h3>
-            <p class="mdv-update-sub">Puedes actualizar y recargar mdv automáticamente en segundos sin perder tu espacio de trabajo.</p>
+            <span class="mdv-update-badge">Actualización disponible</span>
+            <h3 class="mdv-update-title">${escapeHtmlText(displayTitle)}</h3>
+            <p class="mdv-update-sub">Se descargará e instalará automáticamente conservando tus terminales activas y tu espacio de trabajo.</p>
           </div>
           <span class="mdv-update-ver-pill">v${escapeHtmlText(curVer)} → <strong>v${escapeHtmlText(nextVer)}</strong></span>
         </div>
 
-        <div class="mdv-update-notes">${escapeHtmlText(notesText)}</div>
+        <div class="mdv-update-notes-card">
+          <div class="mdv-update-notes-bar">
+            <span>Notas de la versión</span>
+            ${pubDate ? `<span class="mdv-update-pub-date">${escapeHtmlText(pubDate)}</span>` : ''}
+          </div>
+          <div class="mdv-update-notes" data-update-notes>${notesHtml}</div>
+        </div>
 
         <div id="mdv-update-status" class="mdv-update-status" hidden>
           <span id="mdv-update-spinner" class="mdv-update-spinner"></span>
@@ -11779,13 +12235,30 @@
         </div>
 
         <div class="mdv-update-actions">
-          <button type="button" class="mdv-update-link" data-update-open-notes="${escapeHtmlAttr(relUrl)}">Ver release en GitHub ↗</button>
+          <button type="button" class="mdv-update-link" data-update-open-notes="${escapeHtmlAttr(relUrl)}">Ver release completo en GitHub ↗</button>
           <div class="mdv-update-btn-row">
             <button type="button" id="mdv-update-later-btn" class="mdv-update-secondary-btn">Más tarde</button>
-            <button type="button" id="mdv-update-now-btn" class="mdv-update-primary-btn">Actualizar ahora</button>
+            <button type="button" id="mdv-update-now-btn" class="mdv-update-primary-btn">Actualizar a v${escapeHtmlText(nextVer)}</button>
           </div>
         </div>
       </div>`;
+
+    const notesEl = modalBodyEl.querySelector('[data-update-notes]');
+    if (notesEl) {
+      initHorizontalBlockScrollbars(notesEl);
+      notesEl.addEventListener('click', (ev) => {
+        const anchor = ev.target.closest('a[href]');
+        if (!anchor) return;
+        const href = anchor.getAttribute('href') || '';
+        if (/^https?:\/\//i.test(href)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openExternalUrl(href);
+        } else if (href.startsWith('#')) {
+          ev.preventDefault();
+        }
+      });
+    }
 
     const laterBtn = modalBodyEl.querySelector('#mdv-update-later-btn');
     const nowBtn = modalBodyEl.querySelector('#mdv-update-now-btn');
@@ -12118,7 +12591,7 @@
         });
         hp.isHidden = true;
         termParkEl?.appendChild(hp.el);
-        if (hp.taskMeta?.id && !hp.worktreeMeta) {
+        if (hp.taskMeta?.id && !hp.worktreeMeta && !taskTerminals.has(hp.taskMeta.id)) {
           taskTerminals.set(hp.taskMeta.id, hp.id);
         }
       }
@@ -12128,6 +12601,7 @@
     for (const live of liveList) {
       if (!live?.id || termPanes.has(live.id)) continue;
       const parsedLiveIbx = parseInstaboxUri(live.cwd || '');
+      const liveTaskMeta = live.taskMeta?.id ? live.taskMeta : null;
       const orphanPane = createTerminalPane({
         id: live.id,
         cwd: parsedLiveIbx ? '' : live.cwd || '',
@@ -12135,9 +12609,31 @@
         wslDistro: live.wslDistro || '',
         dedicatedInstabox: false,
         instabox: parsedLiveIbx?.boxName || null,
-        remoteCwd: parsedLiveIbx?.remotePath || ''
+        remoteCwd: parsedLiveIbx?.remotePath || '',
+        taskMeta: liveTaskMeta
       });
       attachPaneToTermTree(orphanPane, 'vertical');
+      if (liveTaskMeta?.id) {
+        if (!cuState.pinnedTasks.has(liveTaskMeta.id)) {
+          cuState.pinnedTasks.set(liveTaskMeta.id, {
+            id: liveTaskMeta.id,
+            customId: String(liveTaskMeta.code || '').replace(/^#/, ''),
+            name: liveTaskMeta.name || liveTaskMeta.code || `#${liveTaskMeta.id}`,
+            url: liveTaskMeta.url || '',
+            status: liveTaskMeta.status || '',
+            statusColor: liveTaskMeta.statusColor || ''
+          });
+        }
+        reconcilePrimaryTaskTerminal(liveTaskMeta.id, { preferredPaneId: orphanPane.id });
+      }
+    }
+
+    const restoredTaskIds = new Set();
+    for (const tp of termPanes.values()) {
+      if (tp.taskMeta?.id) restoredTaskIds.add(tp.taskMeta.id);
+    }
+    for (const tid of restoredTaskIds) {
+      reconcilePrimaryTaskTerminal(tid);
     }
 
     if (termPanes.size === 0) return false;
