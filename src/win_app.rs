@@ -312,6 +312,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
 
     let mut webview_opt = Some(webview);
     let mut last_max = window.is_maximized();
+    let mut was_minimized = window.is_minimized();
     let mut closing_in_progress = false;
 
     event_loop.run(move |event, _, control_flow| {
@@ -322,16 +323,40 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                 event: WindowEvent::Resized(_),
                 ..
             } => {
+                let is_min = window.is_minimized();
+                let restored_from_min = was_minimized && !is_min;
+                was_minimized = is_min;
                 let is_max = window.is_maximized();
-                if is_max != last_max {
+                if is_max != last_max || restored_from_min {
                     last_max = is_max;
                     if let Some(ref wv) = webview_opt {
                         let js = format!(
-                            "window.__MDV_WIN_MAXIMIZED__ = {b}; if (document.documentElement) document.documentElement.setAttribute('data-win-maximized', '{s}');",
+                            "window.__MDV_WIN_MAXIMIZED__ = {b}; if (document.documentElement) document.documentElement.setAttribute('data-win-maximized', '{s}');{restore_call}",
                             b = if is_max { "true" } else { "false" },
-                            s = if is_max { "true" } else { "false" }
+                            s = if is_max { "true" } else { "false" },
+                            restore_call = if restored_from_min {
+                                " if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore();"
+                            } else {
+                                ""
+                            }
                         );
                         let _ = wv.evaluate_script(&js);
+                    }
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Focused(true),
+                ..
+            } => {
+                let is_min = window.is_minimized();
+                if was_minimized && !is_min {
+                    was_minimized = false;
+                }
+                if !is_min {
+                    if let Some(ref wv) = webview_opt {
+                        let _ = wv.evaluate_script(
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore();",
+                        );
                     }
                 }
             }

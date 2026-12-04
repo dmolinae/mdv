@@ -588,7 +588,8 @@
     zoomedTermPaneId = null;
     syncTerminalZoomUi();
     if (fit) {
-      requestAnimationFrame(() => fitAllTerminals());
+      requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
+      setTimeout(() => fitAllTerminals(false, { repaint: true }), 65);
     }
     return true;
   }
@@ -604,7 +605,8 @@
       zoomedTermPaneId = null;
       syncTerminalZoomUi();
       setFocusZone('terminal', pane.id, false);
-      requestAnimationFrame(() => fitAllTerminals());
+      requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
+      setTimeout(() => fitAllTerminals(false, { repaint: true }), 65);
       showToast('Vista dividida restaurada');
       return;
     }
@@ -619,7 +621,8 @@
     syncTerminalZoomUi();
     setFocusZone('terminal', pane.id, false);
     requestAnimationFrame(() => {
-      pane.fitTerminal();
+      pane.fitTerminal(false, { repaint: true });
+      pane.refreshCanvas?.();
     });
     showToast(`Terminal maximizada (${sc('Ctrl+Shift+X', '⌘⏎')} para restaurar)`);
   }
@@ -2752,7 +2755,7 @@
     if (hidden && focusZone !== 'terminal') {
       setFocusZone('terminal', focusedTermPaneId, false);
     }
-    requestAnimationFrame(() => fitAllTerminals());
+    requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
     scheduleSaveWorkspaceState();
     if (announce) showToast(hidden ? 'Panel lateral oculto' : 'Panel lateral visible');
   }
@@ -2787,7 +2790,7 @@
       if (mp) renderMermaidDiagrams(mp.article);
     }
 
-    requestAnimationFrame(() => fitAllTerminals());
+    requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
     scheduleSaveWorkspaceState();
     if (announce) showToast(`Tab: ${nextTab === 'clickup' ? 'Clickup' : 'Markdown'}`);
   }
@@ -2799,29 +2802,59 @@
     showToast(wide ? 'Ancho: expandido' : 'Ancho: lectura');
   }
 
-  function fitAllTerminals(forceSend = false) {
+  function fitAllTerminals(forceSend = false, { repaint = false } = {}) {
     for (const tp of termPanes.values()) {
       if (zoomedTermPaneId && tp.id !== zoomedTermPaneId) continue;
-      tp.fitTerminal?.(forceSend);
+      tp.fitTerminal?.(forceSend, { repaint });
+      if (repaint) {
+        tp.refreshCanvas?.();
+      }
     }
   }
 
   let lastTermWakeRecoveryAt = 0;
   let lastTermWatchdogWall = Date.now();
   let termWatchdogTick = 0;
+  let termRepaintTimers = [];
+
+  function scheduleVisibleTerminalsRepaint(forceSendFirst = false) {
+    for (const t of termRepaintTimers) clearTimeout(t);
+    termRepaintTimers = [];
+    if (document.visibilityState === 'hidden') return;
+    requestAnimationFrame(() => {
+      if (document.visibilityState === 'hidden') return;
+      fitAllTerminals(forceSendFirst, { repaint: true });
+    });
+    termRepaintTimers.push(
+      setTimeout(() => {
+        if (document.visibilityState !== 'hidden') {
+          fitAllTerminals(false, { repaint: true });
+        }
+      }, 65),
+      setTimeout(() => {
+        if (document.visibilityState !== 'hidden') {
+          fitAllTerminals(false, { repaint: true });
+        }
+      }, 190)
+    );
+  }
 
   function recoverAllTerminals({ afterWake = false } = {}) {
     const now = Date.now();
-    if (!afterWake && now - lastTermWakeRecoveryAt < 600) return;
-    lastTermWakeRecoveryAt = now;
-    for (const tp of termPanes.values()) {
-      tp.ensureHealthyConnection?.({ afterWake });
+    const shouldCheckConn = afterWake || now - lastTermWakeRecoveryAt >= 600;
+    if (shouldCheckConn) {
+      lastTermWakeRecoveryAt = now;
+      for (const tp of termPanes.values()) {
+        tp.ensureHealthyConnection?.({ afterWake });
+      }
+    } else {
+      for (const tp of termPanes.values()) {
+        if (!tp.isHidden) {
+          tp.refreshCanvas?.();
+        }
+      }
     }
-    if (document.visibilityState !== 'hidden') {
-      requestAnimationFrame(() => {
-        fitAllTerminals(afterWake);
-      });
-    }
+    scheduleVisibleTerminalsRepaint(afterWake);
   }
 
   setInterval(() => {
@@ -2860,6 +2893,9 @@
   window.addEventListener('online', () => {
     recoverAllTerminals({ afterWake: true });
   });
+  window.__mdvOnNativeWindowRestore = () => {
+    recoverAllTerminals({ afterWake: false });
+  };
 
   // Draggable Main Resizer between [Principal Terminal Zone] (Left) and [Side Tab Panel] (Right)
   const savedSideWidth = localStorage.getItem('mdv-side-width');
@@ -2891,7 +2927,7 @@
       zoneResizerEl.classList.remove('is-dragging');
       zoneResizerEl.removeEventListener('pointermove', onMove);
       zoneResizerEl.removeEventListener('pointerup', onUp);
-      fitAllTerminals();
+      fitAllTerminals(false, { repaint: true });
     };
     zoneResizerEl.addEventListener('pointermove', onMove);
     zoneResizerEl.addEventListener('pointerup', onUp);
@@ -4066,7 +4102,7 @@
       clearAtlas();
     };
 
-    const updateDimensions = () => {
+    const updateDimensions = (repaintOnClear = true) => {
       const dpr = browserService?.dpr || window.devicePixelRatio || 1;
       const opts = optionsService.rawOptions;
       const cols = Math.max(1, bufferService.cols || 80);
@@ -4102,9 +4138,11 @@
       dimensions.css.cell.width = dimensions.css.canvas.width / cols;
       dimensions.css.cell.height = dimensions.css.canvas.height / rows;
 
+      let canvasCleared = false;
       if (canvas.width !== dimensions.device.canvas.width || canvas.height !== dimensions.device.canvas.height) {
         canvas.width = dimensions.device.canvas.width;
         canvas.height = dimensions.device.canvas.height;
+        canvasCleared = true;
       }
       canvas.style.width = `${dimensions.css.canvas.width}px`;
       canvas.style.height = `${dimensions.css.canvas.height}px`;
@@ -4112,6 +4150,10 @@
       screenEl.style.height = `${dimensions.css.canvas.height}px`;
 
       rebuildFontsAndMetrics();
+      if (repaintOnClear && canvasCleared && bufferService.rows > 0) {
+        renderRows(0, bufferService.rows - 1);
+      }
+      return canvasCleared;
     };
 
     const rgbHexCache = new Map();
@@ -4611,10 +4653,28 @@
       fireRedraw(0, bufferService.rows - 1);
     });
     sub(optionsService.onOptionChange, () => {
-      updateDimensions();
+      updateDimensions(false);
       syncBlinkTimer();
+      if (bufferService.rows > 0) {
+        renderRows(0, bufferService.rows - 1);
+      }
       fireRedraw(0, bufferService.rows - 1);
     });
+
+    // Disable xterm's internal IntersectionObserver pause (`_isPaused`), which frequently stays stuck `true`
+    // after moving panes out of `#mdv-term-park`, unzooming `[data-zoomed-pane]`, or restoring a minimized OS window;
+    // `mdv` already pauses hidden background terminals explicitly via `pane.isHidden` + `setOutputPaused`!
+    const ensureRenderServiceReady = () => {
+      const rs = core._renderService;
+      if (!rs) return;
+      try { rs._observerDisposable?.clear?.(); } catch {}
+      rs._handleIntersectionChange = () => {};
+      if (rs._isPaused) {
+        rs._isPaused = false;
+        try { rs._pausedResizeTask?.flush?.(); } catch {}
+        rs._needsFullRefresh = false;
+      }
+    };
 
     const onCanvasContextLost = (ev) => {
       try { ev.preventDefault(); } catch {}
@@ -4622,17 +4682,21 @@
     };
     const onCanvasContextRestored = () => {
       if (isDisposed) return;
+      ensureRenderServiceReady();
       clearAtlas();
-      updateDimensions();
-      renderRows(0, bufferService.rows - 1);
-      fireRedraw(0, bufferService.rows - 1);
+      updateDimensions(false);
+      if (bufferService.rows > 0) {
+        renderRows(0, bufferService.rows - 1);
+        fireRedraw(0, bufferService.rows - 1);
+      }
     };
     canvas.addEventListener('contextlost', onCanvasContextLost);
     canvas.addEventListener('contextrestored', onCanvasContextRestored);
     atlasCanvas.addEventListener('contextlost', onCanvasContextLost);
     atlasCanvas.addEventListener('contextrestored', onCanvasContextRestored);
 
-    updateDimensions();
+    ensureRenderServiceReady();
+    updateDimensions(false);
     screenEl.appendChild(canvas);
 
     const renderer = {
@@ -4642,13 +4706,22 @@
         return { dispose() { redrawListeners.delete(listener); } };
       },
       handleDevicePixelRatioChange() {
-        updateDimensions();
+        updateDimensions(false);
+        if (bufferService.rows > 0) {
+          renderRows(0, bufferService.rows - 1);
+        }
       },
       handleResize() {
-        updateDimensions();
+        updateDimensions(false);
+        if (bufferService.rows > 0) {
+          renderRows(0, bufferService.rows - 1);
+        }
       },
       handleCharSizeChanged() {
-        updateDimensions();
+        updateDimensions(false);
+        if (bufferService.rows > 0) {
+          renderRows(0, bufferService.rows - 1);
+        }
       },
       handleBlur() {
         syncBlinkTimer();
@@ -4685,9 +4758,13 @@
       },
       forceRepaint() {
         if (isDisposed) return;
-        updateDimensions();
-        renderRows(0, bufferService.rows - 1);
-        fireRedraw(0, bufferService.rows - 1);
+        ensureRenderServiceReady();
+        updateDimensions(false);
+        if (bufferService.rows > 0) {
+          renderRows(0, bufferService.rows - 1);
+          fireRedraw(0, bufferService.rows - 1);
+        }
+        try { core.viewport?._sync?.(); } catch {}
       },
       clear() {
         ctx.fillStyle = themeService.colors.background.css;
@@ -5003,12 +5080,24 @@
       }
     };
 
+    const ensureTermRenderAwake = () => {
+      const rs = term?._core?._renderService;
+      if (rs && rs._isPaused) {
+        rs._isPaused = false;
+        try { rs._pausedResizeTask?.flush?.(); } catch {}
+        rs._needsFullRefresh = false;
+      }
+    };
+
     const flushWriteQueue = () => {
       cancelScheduledWriteFlush();
       if (disposed || !term || writeQueue.length === 0) {
         writeQueue = [];
         writeQueueBytes = 0;
         return;
+      }
+      if (!pane.isHidden) {
+        ensureTermRenderAwake();
       }
       // Cap per-frame write at 131 KiB so a massive `cat` dump never blocks keystrokes
       const MAX_FRAME_BYTES = 131072;
@@ -5047,6 +5136,7 @@
       if (disposed || pane.isHidden || !term) return;
       const u8 = new Uint8Array(arrayBuf);
       if (u8.byteLength === 0) return;
+      ensureTermRenderAwake();
       if (isReplayChunk) {
         if (writeQueue.length > 0) {
           flushWriteQueue();
@@ -5058,6 +5148,22 @@
           finished = true;
           clearTimeout(replayGuard);
           activeReplayWrites = Math.max(0, activeReplayWrites - 1);
+          if (!disposed && !pane.isHidden && term) {
+            try {
+              const coreSvc = term._core?.coreService || term._core?._coreService;
+              if (coreSvc?.decPrivateModes?.synchronizedOutput) {
+                coreSvc.decPrivateModes.synchronizedOutput = false;
+              }
+              term._core?._renderService?._syncOutputHandler?.flush?.();
+            } catch {}
+            pane.fitTerminal(false, { repaint: true });
+            pane.refreshCanvas();
+            requestAnimationFrame(() => {
+              if (!disposed && !pane.isHidden) {
+                pane.refreshCanvas();
+              }
+            });
+          }
           if (activeReplayWrites === 0 && backendShellReady && !shellReady) {
             schedulePromoteShellReady(0);
           }
@@ -5464,17 +5570,24 @@
           }
         }
       },
-      fitTerminal(forceSend = false) {
+      fitTerminal(forceSend = false, { repaint = false } = {}) {
         if (disposed || pane.isHidden || !term || !fitAddon || !mountEl.isConnected) return;
         if (mountEl.clientWidth < 20 || mountEl.clientHeight < 20) return;
         try {
+          ensureTermRenderAwake();
+          const prevCols = term.cols;
+          const prevRows = term.rows;
           fitAddon.fit();
+          const resized = term.cols !== prevCols || term.rows !== prevRows;
           if (ws && ws.readyState === WebSocket.OPEN) {
             if (forceSend || term.cols !== lastSentCols || term.rows !== lastSentRows) {
               lastSentCols = term.cols;
               lastSentRows = term.rows;
               ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
             }
+          }
+          if (repaint || resized) {
+            fastRenderer?.forceRepaint?.();
           }
         } catch {}
       },
@@ -5965,8 +6078,12 @@
                   schedulePromoteShellReady(0);
                 } else if (msg.type === 'sync_reset') {
                   clearPendingWriteQueue();
-                  term.reset();
                   expectingReplayBinary = Boolean(msg.hasReplay);
+                  if (msg.hasReplay) {
+                    term.reset();
+                  } else if (!pane.isHidden) {
+                    pane.refreshCanvas();
+                  }
                 } else if (msg.type === 'claude_state') {
                   setPaneClaudeState(pane, msg.state);
                 } else if (msg.type === 'cwd') {
@@ -6216,14 +6333,25 @@
           }
         });
 
+        let lastObservedW = wrapEl.clientWidth;
+        let lastObservedH = wrapEl.clientHeight;
         resizeObserver = new ResizeObserver(() => {
+          const curW = wrapEl.clientWidth;
+          const curH = wrapEl.clientHeight;
+          const recoveredFromCollapse =
+            (lastObservedW < 20 || lastObservedH < 20) && curW >= 20 && curH >= 20;
+          lastObservedW = curW;
+          lastObservedH = curH;
           if (isDraggingSplit || pane.isHidden || (zoomedTermPaneId && zoomedTermPaneId !== id)) {
             return;
           }
           if (resizeRaf) cancelAnimationFrame(resizeRaf);
           resizeRaf = requestAnimationFrame(() => {
             resizeRaf = 0;
-            pane.fitTerminal();
+            pane.fitTerminal(false, { repaint: recoveredFromCollapse });
+            if (recoveredFromCollapse) {
+              pane.refreshCanvas();
+            }
           });
         });
         resizeObserver.observe(wrapEl);
@@ -6317,7 +6445,7 @@
         resizerEl.classList.remove('is-dragging');
         resizerEl.removeEventListener('pointermove', onMove);
         resizerEl.removeEventListener('pointerup', onUp);
-        fitAllTerminals();
+        fitAllTerminals(false, { repaint: true });
         if (termZoneEl?.contains(branchEl)) {
           scheduleSaveWorkspaceState();
         }
@@ -6328,7 +6456,7 @@
     resizerEl.addEventListener('dblclick', () => {
       branch.ratio = 0.5;
       applyBranchSizes(branch);
-      fitAllTerminals();
+      fitAllTerminals(false, { repaint: true });
       if (termZoneEl?.contains(branchEl)) {
         scheduleSaveWorkspaceState();
       }
@@ -6465,7 +6593,7 @@
     }
     refreshSetHomeButtons();
     updateZoneCounts();
-    requestAnimationFrame(() => fitAllTerminals());
+    requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
     if (pane.taskMeta?.id) {
       reconcilePrimaryTaskTerminal(pane.taskMeta.id);
     }
@@ -6492,24 +6620,35 @@
     }
     updateZoneCounts();
     setFocusZone('terminal', pane.id, false);
+    try {
+      pane.term?._core?._charSizeService?.measure?.();
+      pane.term?.clearTextureAtlas?.();
+    } catch {}
+    fitAllTerminals(false, { repaint: true });
+    pane.fitTerminal(true, { repaint: true });
+    pane.refreshCanvas?.();
+    if (wasHidden) {
+      pane.setOutputPaused?.(false);
+    }
     pane.ensureHealthyConnection?.({ afterWake: true, forceSync: false });
     requestAnimationFrame(() => {
-      try {
-        pane.term?._core?._charSizeService?.measure?.();
-        pane.term?.clearTextureAtlas?.();
-      } catch {}
-      fitAllTerminals();
-      pane.fitTerminal(true);
+      if (pane.isHidden) return;
+      fitAllTerminals(false, { repaint: true });
+      pane.fitTerminal(true, { repaint: true });
       pane.refreshCanvas?.();
-      if (wasHidden) {
-        pane.setOutputPaused?.(false);
-      }
       setTimeout(() => {
         if (!pane.isHidden) {
-          pane.fitTerminal();
+          fitAllTerminals(false, { repaint: true });
+          pane.fitTerminal(false, { repaint: true });
           pane.refreshCanvas?.();
         }
-      }, 90);
+      }, 65);
+      setTimeout(() => {
+        if (!pane.isHidden) {
+          pane.fitTerminal(false, { repaint: true });
+          pane.refreshCanvas?.();
+        }
+      }, 200);
     });
     syncTaskCardAfterTermChange(pane.taskMeta?.id);
     scheduleSaveWorkspaceState();
@@ -6525,13 +6664,13 @@
     }
     setFocusZone('terminal', newPane.id, false);
     requestAnimationFrame(() => {
-      fitAllTerminals();
-      newPane.fitTerminal(true);
+      fitAllTerminals(false, { repaint: true });
+      newPane.fitTerminal(true, { repaint: true });
       newPane.refreshCanvas?.();
       setTimeout(() => {
         if (!newPane.isHidden) {
-          fitAllTerminals();
-          newPane.fitTerminal();
+          fitAllTerminals(false, { repaint: true });
+          newPane.fitTerminal(false, { repaint: true });
           newPane.refreshCanvas?.();
         }
       }, 90);
@@ -6672,7 +6811,7 @@
       } else {
         clearZoomedTerminalPane({ fit: false });
         setFocusZone('terminal', existingWtPane.id, false);
-        requestAnimationFrame(() => fitAllTerminals());
+        requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
       }
       showToast(created ? `Worktree creado: ${wtRepo || wtPath}` : `Worktree activo: ${wtRepo || wtPath}`);
       return;
@@ -6710,7 +6849,7 @@
     updateZoneCounts();
     newPane.boot();
     setFocusZone('terminal', newPane.id, false);
-    requestAnimationFrame(() => fitAllTerminals());
+    requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
     scheduleSaveWorkspaceState();
     showToast(created ? `Worktree creado: ${wtRepo || wtPath}` : `Worktree: ${wtRepo || wtPath}`);
   }
@@ -6856,7 +6995,7 @@
       existingPane.ensureHealthyConnection?.({ afterWake: false });
       setFocusZone('terminal', existingPane.id, false);
       requestAnimationFrame(() => {
-        fitAllTerminals();
+        fitAllTerminals(false, { repaint: true });
         existingPane.refreshCanvas?.();
       });
     }
@@ -6903,7 +7042,7 @@
       existingPane.ensureHealthyConnection?.({ afterWake: false });
       setFocusZone('terminal', existingPane.id, false);
       requestAnimationFrame(() => {
-        fitAllTerminals();
+        fitAllTerminals(false, { repaint: true });
         existingPane.refreshCanvas?.();
       });
       showToast(`Terminal activa: ${existingPane.taskMeta?.code || task.customId || task.id}`);
@@ -6937,8 +7076,8 @@
       tp.boot();
       setFocusZone('terminal', tp.id, false);
       requestAnimationFrame(() => {
-        fitAllTerminals();
-        tp.fitTerminal(true);
+        fitAllTerminals(false, { repaint: true });
+        tp.fitTerminal(true, { repaint: true });
         tp.refreshCanvas?.();
       });
       scheduleSaveWorkspaceState();
@@ -6980,8 +7119,8 @@
     newPane.boot();
     setFocusZone('terminal', newPane.id, false);
     requestAnimationFrame(() => {
-      fitAllTerminals();
-      newPane.fitTerminal(true);
+      fitAllTerminals(false, { repaint: true });
+      newPane.fitTerminal(true, { repaint: true });
       newPane.refreshCanvas?.();
     });
     scheduleSaveWorkspaceState();
@@ -7082,7 +7221,7 @@
 
     refreshSetHomeButtons();
     updateZoneCounts();
-    requestAnimationFrame(() => fitAllTerminals());
+    requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
     syncTaskCardAfterTermChange(pane.taskMeta?.id);
     scheduleSaveWorkspaceState();
     showToast('Terminal cerrada');
@@ -11282,7 +11421,7 @@
           p.ensureHealthyConnection?.({ afterWake: false });
           setFocusZone('terminal', p.id, false);
           requestAnimationFrame(() => {
-            fitAllTerminals();
+            fitAllTerminals(false, { repaint: true });
             p.refreshCanvas?.();
           });
         }
@@ -11324,7 +11463,7 @@
         existingPane.ensureHealthyConnection?.({ afterWake: false });
         setFocusZone('terminal', existingPane.id, false);
         requestAnimationFrame(() => {
-          fitAllTerminals();
+          fitAllTerminals(false, { repaint: true });
           existingPane.refreshCanvas?.();
         });
       }

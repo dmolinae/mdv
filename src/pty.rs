@@ -4881,6 +4881,10 @@ fn is_csi_terminal_query(params: &[u8], intermediates: &[u8], final_byte: u8) ->
         }
         // DECREQTPARM (`\x1b[x`, `\x1b[0x`, `\x1b[1x`)
         b'x' if intermediates.is_empty() => matches!(params, b"" | b"0" | b"1"),
+        // DEC Mode 2026 Synchronized Output fences (`\x1b[?2026h`, `\x1b[?2026l`):
+        // stripping these from buffered historical replay prevents an unclosed `?2026h`
+        // in a mid-frame ring-buffer snapshot from freezing xterm's RenderService for 1000ms!
+        b'h' | b'l' if intermediates.is_empty() => params == b"?2026",
         _ => false,
     }
 }
@@ -6209,5 +6213,15 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
 
         pty_mgr.kill_all();
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn strips_synchronized_output_fences_from_replay_without_touching_alt_screen_or_paste() {
+        let raw = b"\x1b[?1049h\x1b[?2004h\x1b[?2026hHello Claude\x1b[?25h";
+        let cleaned = strip_terminal_queries_for_replay(raw);
+        assert_eq!(cleaned, b"\x1b[?1049h\x1b[?2004hHello Claude\x1b[?25h");
+
+        let closed = b"\x1b[?2026hFrame\x1b[?2026l";
+        assert_eq!(strip_terminal_queries_for_replay(closed), b"Frame");
     }
 }

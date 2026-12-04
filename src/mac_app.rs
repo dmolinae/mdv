@@ -219,12 +219,41 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
     window.set_focus();
 
     let mut webview_opt = Some(webview);
+    let mut was_minimized = window.is_minimized();
     let mut closing_in_progress = false;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                let is_min = window.is_minimized();
+                if was_minimized && !is_min {
+                    if let Some(ref wv) = webview_opt {
+                        let _ = wv.evaluate_script(
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore();",
+                        );
+                    }
+                }
+                was_minimized = is_min;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Focused(true),
+                ..
+            } => {
+                let is_min = window.is_minimized();
+                if !is_min {
+                    was_minimized = false;
+                    if let Some(ref wv) = webview_opt {
+                        let _ = wv.evaluate_script(
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore();",
+                        );
+                    }
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
