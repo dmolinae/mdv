@@ -132,7 +132,7 @@ mdv --update
 
 ## Atajos de teclado (`?` dentro de la app)
 
-> En macOS: `Alt+M` → `⌘O`, `Alt+1/2/3` → `⌘1/2/3`, `Ctrl+Shift+F` → `⌘⇧F`.
+> En macOS: `Alt+M` → `⌘O`, `Alt+1/2/3` → `⌘1/2/3`, `Ctrl+Shift+F` → `⌘⇧F`, mover panel → `⌘⌥⇧ + Flechas`.
 
 ### Terminales y Paneles
 | Acción | Atajo |
@@ -141,7 +141,7 @@ mdv --update
 | Cambiar pestaña lateral **ClickUp / Calendar / Mail** | `Alt + 1` / `Alt + 2` / `Alt + 3` (o `Alt + Shift + ← / →`) |
 | Buscador rápido de Markdown (`Tab` = Explorar) | `Alt + M` (`Ctrl + P` fuera de la terminal; en la terminal pasa a Neovim) |
 | Buscar dentro de la terminal | `Ctrl + Shift + F` |
-| Mover un panel (intercambia con el vecino o se acopla al borde) | Botón `⋯` de la cabecera del panel |
+| Mover el panel enfocado (intercambia con el vecino o se acopla al borde) | `Alt + Shift + H / J / K / L` (izq / abajo / arriba / der) · macOS `⌘⌥⇧ + Flechas` · o el botón `⋯` del panel |
 | Mostrar / ocultar panel lateral derecho | `Alt + B` |
 | Dividir panel a la derecha / abajo en la zona actual | `Ctrl + Alt + R` / `Ctrl + Alt + D` |
 | Forzar nuevo Split en la Zona de Terminales | `Alt + Shift + R` / `Alt + Shift + D` |
@@ -162,7 +162,7 @@ mdv --update
 ### Buscador `Alt+M`
 | Acción | Atajo |
 | :--- | :--- |
-| Navegar resultados · Abrir · Abrir en panel nuevo | `↑` / `↓` · `Enter` · `Shift + Enter` |
+| Navegar resultados · Abrir · Abrir en panel nuevo | `↑` / `↓` (o `Ctrl + N / P`, `Ctrl + J / K`) · `Enter` · `Shift + Enter` |
 | Cambiar entre Buscar y Explorar | `Tab` |
 | Explorar: entrar a carpeta · subir de nivel | `Enter` · `←` o `⌫` (con el campo vacío) |
 

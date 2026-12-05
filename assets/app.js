@@ -6370,8 +6370,8 @@
             ev.altKey &&
             ev.shiftKey &&
             !ev.ctrlKey &&
-            (['KeyR', 'KeyD', 'KeyW', 'ArrowLeft', 'ArrowRight'].includes(ev.code) ||
-              ['r', 'd', 'w'].includes(kLow))
+            (['KeyR', 'KeyD', 'KeyW', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.code) ||
+              ['r', 'd', 'w', 'h', 'j', 'k', 'l'].includes(kLow))
           ) {
             return false;
           }
@@ -7821,6 +7821,12 @@
     setFocusZone(pane.kind === 'markdown' ? 'markdown' : 'terminal', pane.id, false);
     scheduleSaveWorkspaceState();
     showToast(mode === 'swap' ? 'Panel intercambiado' : 'Panel acoplado al borde');
+  }
+
+  // Atajo de teclado: mueve el panel con foco (terminal o markdown) en esa dirección.
+  function moveFocusedPane(dir) {
+    const id = focusZone === 'markdown' ? focusedMdPaneId : focusedTermPaneId;
+    if (id) movePaneInTree(id, dir);
   }
 
   function closeMovePopover() {
@@ -9387,11 +9393,13 @@
             <div class="mdv-help-row"><span>Moverse entre paneles y zonas</span><span><kbd class="mdv-kbd">⌘[</kbd>/<kbd class="mdv-kbd">⌘]</kbd> o <kbd class="mdv-kbd">⌘⌥ + Flechas</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">⌘1</kbd> · <kbd class="mdv-kbd">⌘2</kbd> · <kbd class="mdv-kbd">⌘3</kbd></span></div>
             <div class="mdv-help-row"><span>Abrir un .md junto a la terminal</span><span><kbd class="mdv-kbd">⌘O</kbd></span></div>
+            <div class="mdv-help-row"><span>En el buscador: navegar resultados</span><span><kbd class="mdv-kbd">↑ ↓</kbd> · <kbd class="mdv-kbd">Ctrl+N / P</kbd> · <kbd class="mdv-kbd">Ctrl+J / K</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">⌘B</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar Home · Preferencias</span><span><kbd class="mdv-kbd">⌘L</kbd> · <kbd class="mdv-kbd">⌘,</kbd></span></div>
             <div class="mdv-help-row"><span>Split Derecha / Abajo (zona actual)</span><span><kbd class="mdv-kbd">⌘D</kbd> (<kbd class="mdv-kbd">⌘R</kbd>) / <kbd class="mdv-kbd">⌘⇧D</kbd> (<kbd class="mdv-kbd">⌘E</kbd>)</span></div>
             <div class="mdv-help-row"><span>Nuevo Split Terminal · Maximizar</span><span><kbd class="mdv-kbd">⌘T</kbd> / <kbd class="mdv-kbd">⌘⇧T</kbd> · <kbd class="mdv-kbd">⌘⏎</kbd></span></div>
             <div class="mdv-help-row"><span>Buscar en la terminal</span><span><kbd class="mdv-kbd">⌘⇧F</kbd></span></div>
+            <div class="mdv-help-row"><span>Mover el panel enfocado (izq / arriba / abajo / der)</span><span><kbd class="mdv-kbd">⌘⌥⇧ + Flechas</kbd></span></div>
             <div class="mdv-help-row"><span>Cerrar panel/terminal · Copiar/Pegar</span><span><kbd class="mdv-kbd">⌘W</kbd> · <kbd class="mdv-kbd">⌘C</kbd>/<kbd class="mdv-kbd">⌘V</kbd></span></div>
           </div>`
       : `
@@ -9400,11 +9408,13 @@
             <div class="mdv-help-row"><span>Moverse entre paneles y pestañas</span><span><kbd class="mdv-kbd">Alt + ← / ↓ / ↑ / →</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">Alt+1..3</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
             <div class="mdv-help-row"><span>Abrir un .md junto a la terminal</span><span><kbd class="mdv-kbd">Alt+M</kbd> (<kbd class="mdv-kbd">Ctrl+P</kbd> fuera de la terminal)</span></div>
+            <div class="mdv-help-row"><span>En el buscador: navegar resultados</span><span><kbd class="mdv-kbd">↑ ↓</kbd> · <kbd class="mdv-kbd">Ctrl+N / P</kbd> · <kbd class="mdv-kbd">Ctrl+J / K</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">Alt+B</kbd></span></div>
             <div class="mdv-help-row"><span>Split Right / Down en zona actual</span><span><kbd class="mdv-kbd">Ctrl+Alt+R</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+D</kbd></span></div>
             <div class="mdv-help-row"><span>Forzar nuevo Split Terminal</span><span><kbd class="mdv-kbd">Alt+Shift+R</kbd> / <kbd class="mdv-kbd">Alt+Shift+D</kbd></span></div>
             <div class="mdv-help-row"><span>Maximizar / restaurar terminal</span><span><kbd class="mdv-kbd">Ctrl+Shift+X</kbd></span></div>
             <div class="mdv-help-row"><span>Buscar en la terminal</span><span><kbd class="mdv-kbd">Ctrl+Shift+F</kbd></span></div>
+            <div class="mdv-help-row"><span>Mover el panel enfocado (izq / abajo / arriba / der)</span><span><kbd class="mdv-kbd">Alt+Shift+H / J / K / L</kbd></span></div>
             <div class="mdv-help-row"><span>Cerrar terminal en foco</span><span><kbd class="mdv-kbd">Ctrl+Shift+W</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+W</kbd></span></div>
             <div class="mdv-help-row"><span>Copiar selección / Pegar</span><span><kbd class="mdv-kbd">Clic derecho</kbd> · <kbd class="mdv-kbd">Ctrl+Shift+C/V</kbd></span></div>
           </div>`;
@@ -10055,6 +10065,15 @@
           ArrowUp: 'up'
         };
 
+        // ⌘⌥⇧ + Flechas => mover el panel enfocado (⌘⌥ + Flechas sin Shift mueve el foco)
+        if (e.altKey && e.shiftKey && arrowDirMap[e.code]) {
+          e.preventDefault();
+          e.stopPropagation();
+          resetVimPending();
+          moveFocusedPane(arrowDirMap[e.code]);
+          return;
+        }
+
         // ⌘⌥ + Flechas => spatial navigation between terminal splits & side panel from anywhere
         if (e.altKey && !e.shiftKey && arrowDirMap[e.code]) {
           e.preventDefault();
@@ -10404,6 +10423,15 @@
         }
       }
       if (!isMacPlatform && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        // Alt+Shift+H/J/K/L => mover el panel enfocado izquierda / abajo / arriba / derecha
+        const moveDirByCode = { KeyH: 'left', KeyJ: 'down', KeyK: 'up', KeyL: 'right' };
+        if (moveDirByCode[e.code]) {
+          e.preventDefault();
+          e.stopPropagation();
+          resetVimPending();
+          moveFocusedPane(moveDirByCode[e.code]);
+          return;
+        }
         if (e.code === 'KeyR') {
           e.preventDefault();
           e.stopPropagation();
@@ -11511,8 +11539,8 @@
           : '';
     const hintFor = () =>
       mode === 'search'
-        ? `${KBD('↑↓')} navegar · ${KBD('Enter')} abrir · ${KBD('Shift+Enter')} en panel nuevo · ${KBD('Tab')} explorar · ${KBD('Esc')} cerrar${indexInfo()}`
-        : `${KBD('↑↓')} navegar · ${KBD('Enter')} entrar/abrir · ${KBD('←')} o ${KBD('⌫')} subir · ${KBD('Tab')} buscar · ${KBD('Esc')} cerrar`;
+        ? `${KBD('↑↓')} o ${KBD('Ctrl+J/K')} navegar · ${KBD('Enter')} abrir · ${KBD('Shift+Enter')} en panel nuevo · ${KBD('Tab')} explorar · ${KBD('Esc')} cerrar${indexInfo()}`
+        : `${KBD('↑↓')} o ${KBD('Ctrl+J/K')} navegar · ${KBD('Enter')} entrar/abrir · ${KBD('←')} o ${KBD('⌫')} subir · ${KBD('Tab')} buscar · ${KBD('Esc')} cerrar`;
 
     const mdBadgeFor = (action) => (action === 'read' ? 'leído' : action === 'write' ? 'creado' : 'editado');
 
@@ -11903,11 +11931,11 @@
       } else if (e.key === 'Tab') {
         e.preventDefault();
         setMode(mode === 'search' ? 'explore' : 'search');
-      } else if (e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n')) {
+      } else if (e.key === 'ArrowDown' || (e.ctrlKey && (e.key === 'n' || e.key === 'j'))) {
         e.preventDefault();
         if (entries.length) sel = (sel + 1) % entries.length;
         render();
-      } else if (e.key === 'ArrowUp' || (e.ctrlKey && e.key === 'p')) {
+      } else if (e.key === 'ArrowUp' || (e.ctrlKey && (e.key === 'p' || e.key === 'k'))) {
         e.preventDefault();
         if (entries.length) sel = (sel - 1 + entries.length) % entries.length;
         render();
