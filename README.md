@@ -1,6 +1,6 @@
 # mdv — Modern Terminal, Markdown & ClickUp Workspace (Rust)
 
-Entorno de desarrollo ultraligero escrito **100% en Rust** (un único ejecutable nativo con todos los assets embebidos, sin Node.js ni Python) para **Windows**, **macOS (Apple Silicon & Intel)** y **WSL2 / Linux**. Combina una **Zona Principal de Terminales reales (`zsh` / WSL / Linux / PowerShell)** con splits infinitos y persistencia en segundo plano junto a un **Panel Lateral con pestañas para Documentación Markdown y Tareas de ClickUp + PRs de GitHub**.
+Entorno de desarrollo ultraligero escrito **100% en Rust** (un único ejecutable nativo con todos los assets embebidos, sin Node.js ni Python) para **Windows**, **macOS (Apple Silicon & Intel)** y **WSL2 / Linux**. Combina una **Zona Principal donde conviven Terminales reales (`zsh` / WSL / Linux / PowerShell) y paneles de Markdown** en los mismos splits infinitos (con persistencia en segundo plano) junto a un **Panel Lateral con pestañas para Tareas de ClickUp + PRs de GitHub, Google Calendar y Gmail**.
 
 ---
 
@@ -66,17 +66,19 @@ mdv --update
 
 ```text
 ┌───────────────────────────────────────────┬──────────────────────────────────────────────┐
-│  Barra superior nativa (WebView2 / App)   │  Tamaño (pt) · Fuente · Tema · [MD | ClickUp]│
+│  Barra superior nativa (WebView2 / App)   │  Home · Terminales · [Markdown] [Clickup |   │
+│                                           │  Calendar | Mail] · Tema · Fuente            │
 ├───────────────────────────────────────────┼──────────────────────────────────────────────┤
-│                                           │  Pestaña 1: Markdown (Alt+1)                 │
-│   ZONA PRINCIPAL DE TERMINALES            │   • Árbol recursivo de .md + filtro (Ctrl+P) │
-│   • Splits verticales y horizontales      │   • Visor Markdown con Splits infinitos      │
-│   • Sesiones persistentes (daemon local)  │   • Índice (TOC), Carruseles, Mermaid, KaTeX │
-│   • Estado en vivo de Claude Code         ├──────────────────────────────────────────────┤
-│   • Clic derecho: copiar selección/pegar  │  Pestaña 2: ClickUp + GitHub PRs (Alt+2)     │
-│                                           │   • Filtro por responsable, área o ID / URL  │
-│                                           │   • Detección de git worktrees y estado PR   │
-│                                           │   • 1 clic / Enter abre terminal de la tarea │
+│                                           │  Pestaña 1: ClickUp + GitHub PRs (Alt+1)     │
+│   ZONA PRINCIPAL (splits de paneles)      │   • Filtro por responsable, área o ID / URL  │
+│   • Terminales y paneles Markdown en el   │   • Detección de git worktrees y estado PR   │
+│     mismo árbol de splits (menú ⋯ mueve)  │   • 1 clic / Enter abre terminal de la tarea │
+│   • Sesiones persistentes (daemon local)  ├──────────────────────────────────────────────┤
+│   • Estado en vivo de Claude Code y chip  │  Pestaña 2: Google Calendar (Alt+2)          │
+│     "Claude tocó un .md" → abrir al lado  │   • Clic en un evento: calendario + detalle  │
+│   • Buscar en la terminal (Ctrl+Shift+F)  ├──────────────────────────────────────────────┤
+│   • Buscador fuzzy de .md (Alt+M)         │  Pestaña 3: Gmail (Alt+3)                    │
+│                                           │   • Clic en un correo: hilo, adjuntos, leído │
 └───────────────────────────────────────────┴──────────────────────────────────────────────┘
 ```
 
@@ -85,9 +87,15 @@ mdv --update
 - **Terminales reales y persistentes (`portable-pty` + `xterm.js`):** PTY nativo en Linux/WSL2 y ConPTY hacia `wsl.exe` / PowerShell en Windows. Al cerrar la ventana, el demonio por carpeta mantiene vivas tus sesiones para reconectar al instante al volver a ejecutar `mdv` (usa `mdv --stop` para detenerlo).
 - **Indicador de estado para Claude Code:** detecta automáticamente procesos de Claude Code en cada terminal y muestra si está trabajando o esperando respuesta del usuario.
 - **Tipografía y temas en vivo:** selector de tamaño en puntos (`6 pt` – `20 pt`), selector de fuente de terminal con detección automática de fuentes instaladas (`Iosevka Term`, `JetBrains Mono`, `Cascadia Code`, `Fira Code`, `MesloLGS NF`, `0xProto`, `Geist Mono`, etc.) y 4 temas (`Tokyo Night`, `GitHub Dark`, `Catppuccin`, `Claro`).
+- **Markdown como panel junto a tus terminales:** un `.md` se abre como un panel más dentro de los splits (`terminal | markdown | terminal`); se puede redimensionar, cerrar y mover con el menú `⋯` de cada panel (las terminales además se maximizan), y el layout se restaura al reiniciar. Se abre desde el buscador `Alt+M`, haciendo clic en una ruta `.md` impresa en la terminal (`docs/PLAN.md`, `~/.claude/plans/x.md`) o desde el chip de Claude. El índice del documento es un desplegable en la cabecera del panel.
 - **Visor Markdown enriquecido con Live-Reload:** carruseles ````carousel` + `<!-- slide -->`, diagramas **Mermaid** con zoom, fórmulas **KaTeX** (`$...$` / `$$...$$`), alertas GitHub (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), resaltado de código y recarga instantánea al guardar en Vim / VS Code.
 - **Modo Híbrido Local + Instabox:** combina terminales locales (WSL2 / PowerShell) con terminales remotas (`instabox ssh <box>`) en splits, detecta el directorio remoto en vivo para habilitar **"Nuevo Home"** y permite cambiar con `Alt+H` entre proyectos locales, sandboxes de Instabox y artifacts de agentes (`~/.gemini/.../brain`) con Live-Reload instantáneo sin instalar nada en la sandbox.
 - **Selector interactivo de navegadores en enlaces de terminal:** al hacer clic en cualquier enlace dentro de una terminal (`https://...`, `http://...`, `localhost:<puerto>` u `OSC 8`, incluso cuando hace *wrap* en varias líneas), abre una ventana flotante que detecta todos los navegadores instalados en el sistema (Windows / Registro, WSL2, Linux y macOS) para elegir en cuál abrirlo (normal o ventana privada) o copiar la URL.
+- **Chip "Claude tocó un .md":** mdv lee los registros de Claude Code y, cuando Claude lee, edita o crea un `.md` en la carpeta de esa terminal, muestra un chip en su cabecera (`PLAN.md · editado`) y un aviso con botón *Abrir*. Nunca mueve tu layout solo.
+- **Buscador rápido `Alt+M` (fuzzy):** busca por letras salteadas sobre todos los `.md` del Home (`docsplan` → `docs/PLAN.md`) con el motor [fzf](https://github.com/ajitid/fzf-for-js), resalta lo que coincide y filtra en el navegador sobre un índice precalentado en segundo plano. Con `Tab` cambia a **Explorar** para navegar carpetas del Home, de `~/.claude` y de `~/.gemini` (planes y artifacts generados por Claude y Gemini).
+- **Buscar dentro de la terminal (`Ctrl+Shift+F`):** resalta coincidencias en todo el historial con contador, `Enter` / `Shift+Enter`, mayúsculas y regex; cada panel tiene su propia búsqueda.
+- **Google Calendar y Gmail:** conecta tu cuenta una vez (Calendar en solo lectura; Gmail para leer y marcar como leído, nunca borra ni envía). Al presionar un **evento** se abre un diálogo con un calendario mensual y el detalle (Meet, asistentes, descripción); al presionar un **correo**, el hilo completo con adjuntos descargables y vista HTML aislada. Ambos tienen el botón *✦ Abrir con Claude* para abrir una terminal sobre ese tema. Avisos 15 y 2 minutos antes de cada evento y de correos nuevos (últimos 2 días), abajo a la derecha.
+- **Sugerencia de Home:** si existe `~/Fintree` (o `~/fintree`) y todavía no tienes un Home guardado, al abrir mdv aparece un diálogo para configurarlo (con *Ahora no* y *No volver a preguntar*).
 - **Integración con ClickUp y GitHub PRs:** conecta tu Personal API Token (`pk_...`), filtra tareas por responsable o área, consulta el estado de los PRs vinculados mediante `gh`, detecta `git worktrees` locales asociados al código de la tarea y abre terminales con las variables `CLICKUP_TASK_ID`, `CLICKUP_TASK_CODE`, `CLICKUP_TASK_NAME` y `CLICKUP_TASK_URL` preconfiguradas.
 
 ---
@@ -98,7 +106,7 @@ mdv --update
 # Abrir el workspace en la carpeta actual (reconecta a terminales activas si ya existían)
 mdv
 
-# Abrir un archivo Markdown o una carpeta específica
+# Abrir un archivo Markdown (como panel a la derecha de la terminal principal) o una carpeta
 mdv README.md
 mdv ./docs
 
@@ -124,11 +132,16 @@ mdv --update
 
 ## Atajos de teclado (`?` dentro de la app)
 
+> En macOS: `Alt+M` → `⌘O`, `Alt+1/2/3` → `⌘1/2/3`, `Ctrl+Shift+F` → `⌘⇧F`.
+
 ### Terminales y Paneles
 | Acción | Atajo |
 | :--- | :--- |
 | Mover foco entre paneles y zonas | `Alt + ← / ↓ / ↑ / →` (o `Alt + h / j / k / l`) |
-| Cambiar pestaña lateral **Markdown / ClickUp** | `Alt + 1` / `Alt + 2` (o `Alt + Shift + ← / →`) |
+| Cambiar pestaña lateral **ClickUp / Calendar / Mail** | `Alt + 1` / `Alt + 2` / `Alt + 3` (o `Alt + Shift + ← / →`) |
+| Buscador rápido de Markdown (`Tab` = Explorar) | `Alt + M` (`Ctrl + P` fuera de la terminal; en la terminal pasa a Neovim) |
+| Buscar dentro de la terminal | `Ctrl + Shift + F` |
+| Mover un panel (intercambia con el vecino o se acopla al borde) | Botón `⋯` de la cabecera del panel |
 | Mostrar / ocultar panel lateral derecho | `Alt + B` |
 | Dividir panel a la derecha / abajo en la zona actual | `Ctrl + Alt + R` / `Ctrl + Alt + D` |
 | Forzar nuevo Split en la Zona de Terminales | `Alt + Shift + R` / `Alt + Shift + D` |
@@ -136,16 +149,22 @@ mdv --update
 | Cerrar terminal o panel en foco | `Ctrl + Shift + W` / `Ctrl + Alt + W` |
 | Copiar selección o pegar en terminal | `Clic derecho` · `Ctrl + Shift + C / V` |
 
-### Pestaña Markdown (Archivos y Lectura estilo Vim)
+### Panel Markdown (lectura estilo Vim)
 | Acción | Atajo |
 | :--- | :--- |
-| Mostrar / ocultar árbol de archivos · Filtro rápido | `e` · `Ctrl + P` |
-| En árbol de archivos: mover / abrir / preview / expandir | `j` / `k` · `Enter` o `o` · `O` · `l` / `h` |
 | Bajar / subir · Media página · Inicio / Final | `j` / `k` (`5j`) · `d` / `u` · `gg` / `G` |
 | Siguiente / anterior encabezado · Slide de carrusel | `]]` / `[[` · `h` / `l` |
 | Buscar en documento / siguiente / anterior / cerrar | `/` · `n` · `N` · `Esc` |
 | Tamaño de letra `A+` / `A−` / restablecer | `+` · `-` · `0` |
-| Mostrar / ocultar Índice (TOC) · Ancho · Rotar tema | `t` · `w` · `c` |
+| Recargar · Alternar ancho · Rotar tema | `r` · `w` · `c` |
+| Volver a la terminal | `q` |
+
+### Buscador `Alt+M`
+| Acción | Atajo |
+| :--- | :--- |
+| Navegar resultados · Abrir · Abrir en panel nuevo | `↑` / `↓` · `Enter` · `Shift + Enter` |
+| Cambiar entre Buscar y Explorar | `Tab` |
+| Explorar: entrar a carpeta · subir de nivel | `Enter` · `←` o `⌫` (con el campo vacío) |
 
 ### Pestaña ClickUp
 | Acción | Atajo |
@@ -156,6 +175,14 @@ mdv --update
 | Abrir o alternar terminal asociada a la tarea | `Enter` o `Clic` |
 | Abrir tarea en el navegador (ClickUp) | `o` |
 | Buscar / filtrar por ID o URL · Actualizar tareas | `/` · `r` |
+
+### Pestañas Calendar y Mail
+| Acción | Atajo |
+| :--- | :--- |
+| Moverse entre eventos / correos | `j` / `k` |
+| Abrir el diálogo de detalle | `Enter` o `Clic` |
+| Abrir terminal con Claude sobre el evento / correo | `c` (o el botón *✦ Abrir con Claude* del diálogo) |
+| Abrir en Google Calendar / Gmail · Buscar · Actualizar | `o` · `/` · `r` |
 
 ---
 

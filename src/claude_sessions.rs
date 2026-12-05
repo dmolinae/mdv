@@ -1177,7 +1177,35 @@ fn resolve_spawn_cwd_for_session(
     }
 }
 
+type ClaudeRoots = Vec<(Option<String>, PathBuf)>;
+const CLAUDE_ROOTS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+static CLAUDE_ROOTS_CACHE: std::sync::OnceLock<
+    Mutex<HashMap<String, (std::time::Instant, ClaudeRoots)>>,
+> = std::sync::OnceLock::new();
+
+/// Raíces `.claude` (host y distros WSL). Enumerarlas toca el sistema de archivos de WSL (lento en
+/// Windows) y se llamaba en cada sondeo de actividad, así que se cachea 30 s por pista de distro.
 pub(crate) fn discover_claude_roots(
+    state: &AppState,
+    hint_wsl_distro: Option<&str>,
+) -> Vec<(Option<String>, PathBuf)> {
+    let key = hint_wsl_distro.unwrap_or("").to_ascii_lowercase();
+    let cache = CLAUDE_ROOTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some((at, roots)) = g.get(&key) {
+            if at.elapsed() < CLAUDE_ROOTS_TTL {
+                return roots.clone();
+            }
+        }
+    }
+    let roots = discover_claude_roots_uncached(state, hint_wsl_distro);
+    if let Ok(mut g) = cache.lock() {
+        g.insert(key, (std::time::Instant::now(), roots.clone()));
+    }
+    roots
+}
+
+fn discover_claude_roots_uncached(
     state: &AppState,
     hint_wsl_distro: Option<&str>,
 ) -> Vec<(Option<String>, PathBuf)> {

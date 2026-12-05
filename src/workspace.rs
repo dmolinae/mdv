@@ -891,81 +891,231 @@ const MD_INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 const MD_INDEX_MAX_FILES: usize = 6_000;
 const MD_INDEX_MAX_VISITED: usize = 60_000;
 const MD_INDEX_MAX_DEPTH: usize = 8;
+const MD_INDEX_WORKERS: usize = 8;
 
-type MdIndexCache = std::sync::Mutex<Option<(PathBuf, std::time::Instant, Vec<FileEntry>, bool)>>;
-static MD_INDEX_CACHE: std::sync::OnceLock<MdIndexCache> = std::sync::OnceLock::new();
-
-/// Recorre `root_dir` una sola vez (BFS, mismas exclusiones que el buscador) y devuelve todos los
-/// `.md` hasta los límites. El booleano indica si se truncó. Caché de 20 s por raíz.
-pub fn list_markdown_files_cached(root_dir: &Path) -> (Vec<FileEntry>, bool) {
-    let cache = MD_INDEX_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(g) = cache.lock() {
-        if let Some((root, at, files, truncated)) = g.as_ref() {
-            if root == root_dir && at.elapsed() < MD_INDEX_TTL {
-                return (files.clone(), *truncated);
-            }
-        }
+/// Carpetas que no aportan al buscador: las de `is_ignored_dir_name` más cachés y datos de
+/// aplicaciones que suelen colgar del home (en Windows/WSL recorrerlas es lo que más tarda).
+/// `.claude` y `.gemini` se exploran aparte desde el modo Explorar.
+fn is_index_noise_dir(name: &str) -> bool {
+    if is_ignored_dir_name(name) {
+        return true;
     }
-    let (files, truncated) = list_markdown_files(root_dir);
-    if let Ok(mut g) = cache.lock() {
-        *g = Some((root_dir.to_path_buf(), std::time::Instant::now(), files.clone(), truncated));
-    }
-    (files, truncated)
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".npm"
+            | ".nvm"
+            | ".local"
+            | ".gradle"
+            | ".m2"
+            | ".pnpm-store"
+            | ".yarn"
+            | ".bun"
+            | ".docker"
+            | ".oh-my-zsh"
+            | ".pyenv"
+            | ".rbenv"
+            | ".terraform"
+            | ".claude"
+            | ".gemini"
+            | "appdata"
+            | "library"
+            | ".trash"
+            | "snap"
+            | "bower_components"
+    )
 }
 
-pub fn list_markdown_files(root_dir: &Path) -> (Vec<FileEntry>, bool) {
-    use std::collections::VecDeque;
-    let mut out: Vec<FileEntry> = Vec::new();
-    let mut visited = 0usize;
-    let mut truncated = false;
-    let mut seen_symlink_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
-    queue.push_back((root_dir.to_path_buf(), 0));
+struct MdIndexEntry {
+    root: PathBuf,
+    built_at: std::time::Instant,
+    files: Vec<FileEntry>,
+    truncated: bool,
+    took_ms: u128,
+}
 
-    'walk: while let Some((dir, depth)) = queue.pop_front() {
-        let Ok(read_dir) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read_dir.flatten() {
-            visited += 1;
-            if visited > MD_INDEX_MAX_VISITED {
-                truncated = true;
-                break 'walk;
-            }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().to_string();
-            let path = entry.path();
-            let mut push_md = |path: PathBuf, name: String| {
-                out.push(FileEntry {
-                    rel_path: normalize_rel_path(root_dir, &path),
-                    full_path: path.to_string_lossy().to_string(),
-                    name,
-                });
-            };
-            if ft.is_dir() {
-                if depth < MD_INDEX_MAX_DEPTH && !is_ignored_dir_name(&name) {
-                    queue.push_back((path, depth + 1));
+static MD_INDEX_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<MdIndexEntry>>> =
+    std::sync::OnceLock::new();
+static MD_INDEX_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub struct MdIndex {
+    pub files: Vec<FileEntry>,
+    pub truncated: bool,
+    pub took_ms: u128,
+}
+
+fn build_and_store_md_index(root_dir: &Path) -> MdIndex {
+    let started = std::time::Instant::now();
+    let (files, truncated) = list_markdown_files(root_dir);
+    let took_ms = started.elapsed().as_millis();
+    let cache = MD_INDEX_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = cache.lock() {
+        *g = Some(MdIndexEntry {
+            root: root_dir.to_path_buf(),
+            built_at: std::time::Instant::now(),
+            files: files.clone(),
+            truncated,
+            took_ms,
+        });
+    }
+    MdIndex {
+        files,
+        truncated,
+        took_ms,
+    }
+}
+
+/// Precalienta el índice (al iniciar y al cambiar de Home) para que Alt+M no espere al disco.
+pub fn prewarm_markdown_index(root_dir: &Path) {
+    let _ = build_and_store_md_index(root_dir);
+}
+
+/// Índice con "stale-while-revalidate": si ya hay uno de esta raíz se devuelve al instante
+/// (aunque tenga más de 20 s) y, si está viejo, se refresca en segundo plano. Solo la primera
+/// vez para una raíz espera al recorrido.
+pub fn list_markdown_files_cached(root_dir: &Path) -> MdIndex {
+    let cache = MD_INDEX_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut stale_hit: Option<MdIndex> = None;
+    if let Ok(g) = cache.lock() {
+        if let Some(e) = g.as_ref() {
+            if e.root == root_dir {
+                let hit = MdIndex {
+                    files: e.files.clone(),
+                    truncated: e.truncated,
+                    took_ms: e.took_ms,
+                };
+                if e.built_at.elapsed() < MD_INDEX_TTL {
+                    return hit;
                 }
-            } else if ft.is_file() {
-                if is_markdown_file(&name) {
-                    push_md(path, name);
-                }
-            } else if ft.is_symlink() {
-                if is_markdown_file(&name) && path.is_file() {
-                    push_md(path, name);
-                } else if depth <= 2 && depth < MD_INDEX_MAX_DEPTH && !is_ignored_dir_name(&name) && path.is_dir() {
-                    if seen_symlink_dirs.insert(clean_canonical_path(&path)) {
-                        queue.push_back((path, depth + 1));
-                    }
-                }
-            }
-            if out.len() >= MD_INDEX_MAX_FILES {
-                truncated = true;
-                break 'walk;
+                stale_hit = Some(hit);
             }
         }
+    }
+    if let Some(hit) = stale_hit {
+        use std::sync::atomic::Ordering;
+        if MD_INDEX_REFRESHING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let root = root_dir.to_path_buf();
+            std::thread::spawn(move || {
+                let _ = build_and_store_md_index(&root);
+                MD_INDEX_REFRESHING.store(false, Ordering::Release);
+            });
+        }
+        return hit;
+    }
+    build_and_store_md_index(root_dir)
+}
+
+struct DirScan {
+    files: Vec<FileEntry>,
+    subdirs: Vec<(PathBuf, usize)>,
+}
+
+fn scan_dir_for_index(
+    root_dir: &Path,
+    dir: &Path,
+    depth: usize,
+    visited: &std::sync::atomic::AtomicUsize,
+    seen_symlinks: &std::sync::Mutex<HashSet<PathBuf>>,
+) -> DirScan {
+    use std::sync::atomic::Ordering;
+    let mut scan = DirScan {
+        files: Vec::new(),
+        subdirs: Vec::new(),
+    };
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return scan;
+    };
+    for entry in read_dir.flatten() {
+        if visited.fetch_add(1, Ordering::Relaxed) >= MD_INDEX_MAX_VISITED {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let mut push_md = |path: PathBuf, name: String| {
+            scan.files.push(FileEntry {
+                rel_path: normalize_rel_path(root_dir, &path),
+                full_path: path.to_string_lossy().to_string(),
+                name,
+            });
+        };
+        if ft.is_dir() {
+            if depth < MD_INDEX_MAX_DEPTH && !is_index_noise_dir(&name) {
+                scan.subdirs.push((path, depth + 1));
+            }
+        } else if ft.is_file() {
+            if is_markdown_file(&name) {
+                push_md(path, name);
+            }
+        } else if ft.is_symlink() {
+            if is_markdown_file(&name) && path.is_file() {
+                push_md(path, name);
+            } else if depth <= 2 && depth < MD_INDEX_MAX_DEPTH && !is_index_noise_dir(&name) && path.is_dir() {
+                let fresh = seen_symlinks
+                    .lock()
+                    .map(|mut g| g.insert(clean_canonical_path(&path)))
+                    .unwrap_or(false);
+                if fresh {
+                    scan.subdirs.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    scan
+}
+
+/// Recorre `root_dir` por niveles, leyendo las carpetas de cada nivel en paralelo (en sistemas de
+/// archivos lentos, como `\\wsl.localhost`, la latencia domina y esto la reparte entre hilos).
+pub fn list_markdown_files(root_dir: &Path) -> (Vec<FileEntry>, bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let visited = AtomicUsize::new(0);
+    let seen_symlinks: std::sync::Mutex<HashSet<PathBuf>> = std::sync::Mutex::new(HashSet::new());
+    let mut out: Vec<FileEntry> = Vec::new();
+    let mut truncated = false;
+    let mut level: Vec<(PathBuf, usize)> = vec![(root_dir.to_path_buf(), 0)];
+
+    while !level.is_empty() {
+        let n = level.len();
+        let slots: Vec<std::sync::Mutex<Option<DirScan>>> =
+            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
+        let workers = n.min(MD_INDEX_WORKERS);
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let (dir, depth) = &level[idx];
+                    let res = scan_dir_for_index(root_dir, dir, *depth, &visited, &seen_symlinks);
+                    if let Ok(mut slot) = slots[idx].lock() {
+                        *slot = Some(res);
+                    }
+                });
+            }
+        });
+        let mut next: Vec<(PathBuf, usize)> = Vec::new();
+        for slot in slots {
+            if let Some(scan) = slot.into_inner().ok().flatten() {
+                out.extend(scan.files);
+                next.extend(scan.subdirs);
+            }
+        }
+        if out.len() >= MD_INDEX_MAX_FILES {
+            out.truncate(MD_INDEX_MAX_FILES);
+            truncated = true;
+            break;
+        }
+        if visited.load(Ordering::Relaxed) >= MD_INDEX_MAX_VISITED {
+            truncated = true;
+            break;
+        }
+        level = next;
     }
     (out, truncated)
 }
@@ -1887,6 +2037,10 @@ mod md_index_tests {
         fs::create_dir_all(tmp.join("docs/deep/er")).unwrap();
         fs::create_dir_all(tmp.join("node_modules/x")).unwrap();
         fs::create_dir_all(tmp.join(".git")).unwrap();
+        fs::create_dir_all(tmp.join(".npm/cache")).unwrap();
+        fs::create_dir_all(tmp.join(".claude/plans")).unwrap();
+        fs::write(tmp.join(".npm/cache/NOISE.md"), "#").unwrap();
+        fs::write(tmp.join(".claude/plans/p.md"), "#").unwrap();
         fs::write(tmp.join("README.md"), "#").unwrap();
         fs::write(tmp.join("docs/PLAN.md"), "#").unwrap();
         fs::write(tmp.join("docs/deep/er/NOTE.markdown"), "#").unwrap();
@@ -1902,8 +2056,10 @@ mod md_index_tests {
         assert!(files.iter().all(|f| f.full_path.contains("mdv-md-index-")));
 
         // La versión con caché devuelve lo mismo
-        let (cached, _) = list_markdown_files_cached(&tmp);
-        assert_eq!(cached.len(), 3);
+        let cached = list_markdown_files_cached(&tmp);
+        assert_eq!(cached.files.len(), 3);
+        // Con caché fresca devuelve lo mismo sin volver a recorrer
+        assert_eq!(list_markdown_files_cached(&tmp).files.len(), 3);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

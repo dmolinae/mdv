@@ -7713,7 +7713,7 @@
     return newPane;
   }
 
-  // ---- Mover paneles (menú ⋯): intercambia el panel con su vecino en esa dirección ----
+  // ---- Mover paneles (menú ⋯): intercambia con el vecino, o se acopla al borde si no hay vecino ----
   const MOVE_DIRS = [
     ['left', 'Izquierda', '←'],
     ['up', 'Arriba', '↑'],
@@ -7725,10 +7725,27 @@
     return termPanes.get(id) || mdPanes.get(id) || null;
   }
 
-  // Mover = intercambiar con el panel vecino en esa dirección. En un layout teselado, si no hay
-  // vecino es porque el panel ya está en ese borde, y la opción queda deshabilitada.
+  // ¿El panel ya ocupa por completo ese borde de la zona (columna completa a izq/der, fila completa
+  // arriba/abajo)? Entonces no hay nada que mover en esa dirección.
+  function isPaneDockedAtEdge(pane, dir) {
+    if (!termZoneEl) return false;
+    const r = pane.el.getBoundingClientRect();
+    const z = termZoneEl.getBoundingClientRect();
+    const tol = 6;
+    const fullW = r.width >= z.width - tol * 2;
+    const fullH = r.height >= z.height - tol * 2;
+    if (dir === 'left') return r.left - z.left <= tol && fullH;
+    if (dir === 'right') return z.right - r.right <= tol && fullH;
+    if (dir === 'up') return r.top - z.top <= tol && fullW;
+    return z.bottom - r.bottom <= tol && fullW;
+  }
+
+  // 'swap'  -> hay un panel vecino en esa dirección: se intercambian de lugar
+  // 'edge'  -> no hay vecino: el panel se acopla a ese borde de la zona (fila/columna completa)
+  // null    -> ya está acoplado ahí
   function paneMoveMode(pane, dir) {
-    return findNeighborInMap(pane, treePaneMap(), dir) ? 'swap' : null;
+    if (findNeighborInMap(pane, treePaneMap(), dir)) return 'swap';
+    return isPaneDockedAtEdge(pane, dir) ? null : 'edge';
   }
 
   function swapTreeLeaves(a, b) {
@@ -7759,6 +7776,30 @@
     if (parB && parB !== parA) applyBranchSizes(parB);
   }
 
+  function movePaneToZoneEdge(pane, dir) {
+    detachPaneFromTermTree(pane);
+    const root = termRootTree;
+    if (!root) {
+      termRootTree = pane;
+      termZoneEl.appendChild(pane.el);
+      pane.el.style.flex = '1 1 100%';
+      return;
+    }
+    const direction = dir === 'left' || dir === 'right' ? 'vertical' : 'horizontal';
+    const paneFirst = dir === 'left' || dir === 'up';
+    const holder = document.createElement('span');
+    root.el.replaceWith(holder);
+    const branch = buildSplitBranch(
+      paneFirst ? pane : root,
+      paneFirst ? root : pane,
+      direction,
+      paneFirst ? 0.4 : 0.6
+    );
+    holder.replaceWith(branch.el);
+    branch.el.style.flex = '1 1 100%';
+    termRootTree = branch;
+  }
+
   function movePaneInTree(paneId, dir) {
     const pane = treePaneById(paneId);
     if (!pane || pane.isHidden) return;
@@ -7766,10 +7807,11 @@
       showToast('Restaura la vista (Ctrl+Shift+X) para mover paneles');
       return;
     }
-    const neighbor = findNeighborInMap(pane, treePaneMap(), dir);
-    if (!neighbor) return;
+    const mode = paneMoveMode(pane, dir);
+    if (!mode) return;
     const scrollTop = pane.kind === 'markdown' ? pane.scroller.scrollTop : 0;
-    swapTreeLeaves(pane, neighbor);
+    if (mode === 'swap') swapTreeLeaves(pane, findNeighborInMap(pane, treePaneMap(), dir));
+    else movePaneToZoneEdge(pane, dir);
     requestAnimationFrame(() => {
       fitAllTerminals(false, { repaint: true });
       pane.refreshCanvas?.();
@@ -7778,17 +7820,20 @@
     setTimeout(() => fitAllTerminals(false, { repaint: true }), 90);
     setFocusZone(pane.kind === 'markdown' ? 'markdown' : 'terminal', pane.id, false);
     scheduleSaveWorkspaceState();
-    showToast('Panel intercambiado');
+    showToast(mode === 'swap' ? 'Panel intercambiado' : 'Panel acoplado al borde');
   }
 
   function closeMovePopover() {
     document.querySelectorAll('.mdv-move-pop').forEach((el) => el.remove());
+    // El botón que lo abrió deja de estar "expandido" (si no, el siguiente clic lo trata como cierre)
+    document
+      .querySelectorAll('[data-pane-move-menu][aria-expanded="true"]')
+      .forEach((b) => b.setAttribute('aria-expanded', 'false'));
   }
 
   function openMoveMenu(btn, paneId) {
     const wasOpen = btn.getAttribute('aria-expanded') === 'true';
     closeMovePopover();
-    document.querySelectorAll('[data-pane-move-menu][aria-expanded="true"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
     if (wasOpen) return;
     const pane = treePaneById(paneId);
     if (!pane) return;
@@ -7808,7 +7853,11 @@
       b.setAttribute('data-move-dir', dir);
       b.setAttribute('data-move-pane', paneId);
       b.disabled = !mode;
-      b.title = !mode ? 'Ya está en ese borde' : 'Intercambiar con el panel vecino';
+      b.title = !mode
+        ? 'Ya ocupa ese borde'
+        : mode === 'swap'
+          ? 'Intercambiar con el panel vecino'
+          : 'Acoplar al borde de la zona';
       b.innerHTML = `<span class="mdv-move-arrow">${arrow}</span><span>${label}</span>`;
       pop.appendChild(b);
     }
@@ -11456,7 +11505,7 @@
     const KBD = (k) => `<kbd class="mdv-kbd">${k}</kbd>`;
     const indexInfo = () =>
       index && index.items
-        ? ` · ${index.items.length}${index.truncated ? '+' : ''} archivos`
+        ? ` · ${index.items.length}${index.truncated ? '+' : ''} archivos${index.tookMs >= 150 ? ` (índice en ${index.tookMs} ms)` : ''}`
         : index === null
           ? ' · indexando…'
           : '';
@@ -11725,11 +11774,14 @@
         index = {
           items,
           truncated: Boolean(data.truncated),
+          tookMs: Number(data.tookMs) || 0,
           fzf: new fzfLib.Fzf(items, {
             selector: (it) => it.r,
             limit: 60,
             casing: 'case-insensitive',
             normalize: true,
+            // v1: 2–5 veces más rápido que v2 y suficiente para rutas de archivos
+            fuzzy: 'v1',
             tiebreakers: [fzfLib.byLengthAsc]
           })
         };
@@ -11742,7 +11794,7 @@
     const fuzzyTouched = (q) => {
       const items = touchedEntries();
       if (!fzfLib?.Fzf || !items.length) return items.filter((t) => t.label.toLowerCase().includes(q.toLowerCase()));
-      return new fzfLib.Fzf(items, { selector: (it) => it.label, casing: 'case-insensitive', limit: 5 })
+      return new fzfLib.Fzf(items, { selector: (it) => it.label, casing: 'case-insensitive', limit: 5, fuzzy: 'v1' })
         .find(q)
         .map((r) => ({ ...r.item, positions: r.positions }));
     };
@@ -13980,7 +14032,7 @@
           <div class="mdv-google-account-box">
             <div class="mdv-google-account-meta">
               <strong>${escapeHtmlText(googleState.name || googleState.email || 'Cuenta de Google conectada')}</strong>
-              <span>${escapeHtmlText(googleState.email || 'Calendar y Gmail (solo lectura)')}</span>
+              <span>${escapeHtmlText(googleState.email || 'Calendar y Gmail')}</span>
             </div>
             <span class="mdv-cu-term-badge is-open"><span class="mdv-cu-term-dot"></span><span>Conectada</span></span>
           </div>`
@@ -14016,13 +14068,13 @@
         <div class="mdv-cu-card-head">
           <div>
             <h3>${googleState.connected ? `Cuenta de Google (${tabTitle})` : 'Conectar con Google'}</h3>
-            <p>Conecta una sola vez tu cuenta de Google en modo <strong>solo lectura</strong> para ver tus eventos de <strong>Calendar</strong> y correos de <strong>Gmail</strong>, y haz clic en cualquier tarjeta para abrir una terminal con <strong>Claude</strong> sobre ese tema.</p>
+            <p>Conecta una sola vez tu cuenta de Google para ver tus eventos de <strong>Calendar</strong> (solo lectura) y tus correos de <strong>Gmail</strong> (leer y marcar como leído; nunca borra ni envía). Haz clic en una tarjeta para ver el detalle y, desde ahí, abrir una terminal con <strong>Claude</strong> sobre ese tema.</p>
           </div>
         </div>
 
         <div class="mdv-google-scopes-list">
           <span class="mdv-google-scope-pill">📅 calendar.readonly</span>
-          <span class="mdv-google-scope-pill">✉ gmail.readonly</span>
+          <span class="mdv-google-scope-pill">✉ gmail.modify</span>
         </div>
 
         ${accountHtml}

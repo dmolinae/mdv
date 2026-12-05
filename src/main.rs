@@ -2044,12 +2044,19 @@ fn resolve_md_browse_target(root: &Path, dir: Option<&str>) -> Result<PathBuf, &
 async fn api_md_files_handler(State(state): State<Arc<AppState>>) -> Response {
     let res = tokio::task::spawn_blocking(move || match state.workspace_loc() {
         instabox::FsLocation::Local(ws_dir) => {
-            let (files, truncated) = workspace::list_markdown_files_cached(&ws_dir);
-            let list: Vec<serde_json::Value> = files
+            let idx = workspace::list_markdown_files_cached(&ws_dir);
+            let list: Vec<serde_json::Value> = idx
+                .files
                 .iter()
                 .map(|f| serde_json::json!({ "p": f.full_path, "r": f.rel_path }))
                 .collect();
-            Json(serde_json::json!({ "ok": true, "files": list, "truncated": truncated })).into_response()
+            Json(serde_json::json!({
+                "ok": true,
+                "files": list,
+                "truncated": idx.truncated,
+                "tookMs": idx.took_ms as u64
+            }))
+            .into_response()
         }
         // Home remoto (Instabox): el cliente cae a /api/tree-search
         instabox::FsLocation::Instabox { .. } => Json(serde_json::json!({
@@ -2475,6 +2482,10 @@ async fn api_set_workspace_home_handler(
                     }
                 }
 
+                {
+                    let ws_for_index = canonical.clone();
+                    std::thread::spawn(move || workspace::prewarm_markdown_index(&ws_for_index));
+                }
                 let recent_homes = record_recent_home(&new_ws_loc);
                 let ws_str = new_ws_loc.to_uri_or_path();
                 let _ = update_user_config(|c| c.last_home = ws_str.clone());
@@ -4427,6 +4438,12 @@ fn main() {
             pty_mgr: Arc::new(pty::PtyManager::default()),
             instabox_mgr,
         });
+
+        // Índice de .md del Home listo antes de que el usuario abra Alt+M
+        if let instabox::FsLocation::Local(ref ws_dir) = state.workspace_loc() {
+            let ws_dir = ws_dir.clone();
+            std::thread::spawn(move || workspace::prewarm_markdown_index(&ws_dir));
+        }
 
         {
             let init_ws_dir = state.workspace_dir();
