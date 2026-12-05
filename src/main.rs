@@ -1584,6 +1584,7 @@ fn build_html_shell(
   <script src="/vendor/overlayscrollbars/overlayscrollbars.browser.es6.min.js"></script>
   <script src="/vendor/xterm/xterm.js"></script>
   <script src="/vendor/xterm/addon-fit.js"></script>
+  <script src="/vendor/fzf/fzf.umd.js"></script>
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
@@ -2037,6 +2038,36 @@ fn resolve_md_browse_target(root: &Path, dir: Option<&str>) -> Result<PathBuf, &
         return Err("Directorio fuera de la raíz permitida");
     }
     Ok(target)
+}
+
+/// Índice plano de los .md del Home local (una sola petición; el filtrado fuzzy ocurre en el cliente).
+async fn api_md_files_handler(State(state): State<Arc<AppState>>) -> Response {
+    let res = tokio::task::spawn_blocking(move || match state.workspace_loc() {
+        instabox::FsLocation::Local(ws_dir) => {
+            let (files, truncated) = workspace::list_markdown_files_cached(&ws_dir);
+            let list: Vec<serde_json::Value> = files
+                .iter()
+                .map(|f| serde_json::json!({ "p": f.full_path, "r": f.rel_path }))
+                .collect();
+            Json(serde_json::json!({ "ok": true, "files": list, "truncated": truncated })).into_response()
+        }
+        // Home remoto (Instabox): el cliente cae a /api/tree-search
+        instabox::FsLocation::Instabox { .. } => Json(serde_json::json!({
+            "ok": false,
+            "unsupported": true,
+            "error": "Índice no disponible en Home remoto"
+        }))
+        .into_response(),
+    })
+    .await;
+    match res {
+        Ok(r) => r,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "Error al indexar archivos" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_md_browse_handler(
@@ -4526,6 +4557,7 @@ fn main() {
             .route("/api/tree", get(api_tree_handler))
             .route("/api/tree-search", get(api_tree_search_handler))
             .route("/api/md-browse", get(api_md_browse_handler))
+            .route("/api/md-files", get(api_md_files_handler))
             .route("/api/doc", get(api_doc_handler))
             .route("/api/prefs", post(api_prefs_handler))
             .route("/api/app-quit", post(api_app_quit_handler))
@@ -4654,6 +4686,10 @@ fn main() {
             .route(
                 "/vendor/xterm/addon-fit.js",
                 get(|| async { assets::serve_bytes(assets::XTERM_FIT_JS, "application/javascript; charset=utf-8", false) }),
+            )
+            .route(
+                "/vendor/fzf/fzf.umd.js",
+                get(|| async { assets::serve_bytes(assets::FZF_JS, "application/javascript; charset=utf-8", false) }),
             )
             .route(
                 "/vendor/highlight/highlight.min.js",

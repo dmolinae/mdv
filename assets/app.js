@@ -10542,12 +10542,13 @@
           case 'Enter':
           case ' ':
             e.preventDefault();
-            if (isCal) toggleSelectedGoogleCalendarTerminal();
+            if (isCal) openSelectedGoogleCalendarDialog();
             else openSelectedGmailDialog();
             return;
           case 'c':
             e.preventDefault();
-            if (!isCal) toggleSelectedGmailTerminal();
+            if (isCal) toggleSelectedGoogleCalendarTerminal();
+            else toggleSelectedGmailTerminal();
             return;
           case 'o':
             e.preventDefault();
@@ -11445,13 +11446,23 @@
     let ctrl = null;
     let debounce = 0;
     let roots = null; // [{id,label,path}]
+    // Índice plano de .md del Home (se pide una vez) + búsqueda fuzzy en el cliente con fzf.
+    // index: null = cargando · false = no disponible (se usa /api/tree-search) · {items, fzf, truncated}
+    let index = null;
+    const fzfLib = window.fzf;
     // Estado del explorador: ex.root === null -> lista de raíces
     const ex = { root: null, dirPath: '', rootPath: '', items: [], rel: '' };
 
     const KBD = (k) => `<kbd class="mdv-kbd">${k}</kbd>`;
+    const indexInfo = () =>
+      index && index.items
+        ? ` · ${index.items.length}${index.truncated ? '+' : ''} archivos`
+        : index === null
+          ? ' · indexando…'
+          : '';
     const hintFor = () =>
       mode === 'search'
-        ? `${KBD('↑↓')} navegar · ${KBD('Enter')} abrir · ${KBD('Shift+Enter')} en panel nuevo · ${KBD('Tab')} explorar · ${KBD('Esc')} cerrar`
+        ? `${KBD('↑↓')} navegar · ${KBD('Enter')} abrir · ${KBD('Shift+Enter')} en panel nuevo · ${KBD('Tab')} explorar · ${KBD('Esc')} cerrar${indexInfo()}`
         : `${KBD('↑↓')} navegar · ${KBD('Enter')} entrar/abrir · ${KBD('←')} o ${KBD('⌫')} subir · ${KBD('Tab')} buscar · ${KBD('Esc')} cerrar`;
 
     const mdBadgeFor = (action) => (action === 'read' ? 'leído' : action === 'write' ? 'creado' : 'editado');
@@ -11586,7 +11597,34 @@
         row.setAttribute('role', 'option');
         const name = document.createElement('span');
         name.className = 'mdv-qp-name';
-        name.textContent = en.kind === 'dir' || en.kind === 'root' ? `▸ ${en.label}${en.kind === 'dir' ? '/' : ''}` : en.label;
+        if (en.positions && en.positions.size) {
+          // Resalta las letras que coincidieron con la búsqueda fuzzy
+          let run = '';
+          let runHit = false;
+          const flush = () => {
+            if (!run) return;
+            if (runHit) {
+              const m = document.createElement('mark');
+              m.className = 'mdv-qp-hit';
+              m.textContent = run;
+              name.appendChild(m);
+            } else {
+              name.appendChild(document.createTextNode(run));
+            }
+            run = '';
+          };
+          Array.from(en.label).forEach((ch, k) => {
+            const hit = en.positions.has(k);
+            if (hit !== runHit) {
+              flush();
+              runHit = hit;
+            }
+            run += ch;
+          });
+          flush();
+        } else {
+          name.textContent = en.kind === 'dir' || en.kind === 'root' ? `▸ ${en.label}${en.kind === 'dir' ? '/' : ''}` : en.label;
+        }
         row.appendChild(name);
         if (en.badge) {
           const b = document.createElement('span');
@@ -11676,6 +11714,39 @@
       openMarkdownBeside(focusedTermPaneId, en.path, { forceNew: Boolean(forceNew) });
     }
 
+    // Carga única del índice; en cuanto está listo, relanza la búsqueda actual.
+    const ensureIndex = async () => {
+      try {
+        if (!fzfLib?.Fzf) throw new Error('fzf no disponible');
+        const res = await fetch('/api/md-files', { cache: 'no-store' });
+        const data = await res.json();
+        if (!data?.ok || !Array.isArray(data.files)) throw new Error('sin índice');
+        const items = data.files;
+        index = {
+          items,
+          truncated: Boolean(data.truncated),
+          fzf: new fzfLib.Fzf(items, {
+            selector: (it) => it.r,
+            limit: 60,
+            casing: 'case-insensitive',
+            normalize: true,
+            tiebreakers: [fzfLib.byLengthAsc]
+          })
+        };
+      } catch {
+        index = false;
+      }
+      if (mdQuickPickerEl === overlay && mode === 'search') search();
+    };
+
+    const fuzzyTouched = (q) => {
+      const items = touchedEntries();
+      if (!fzfLib?.Fzf || !items.length) return items.filter((t) => t.label.toLowerCase().includes(q.toLowerCase()));
+      return new fzfLib.Fzf(items, { selector: (it) => it.label, casing: 'case-insensitive', limit: 5 })
+        .find(q)
+        .map((r) => ({ ...r.item, positions: r.positions }));
+    };
+
     const search = async () => {
       const q = input.value.trim();
       if (!q) {
@@ -11685,6 +11756,33 @@
         render();
         return;
       }
+      // Camino rápido: fuzzy sobre el índice en memoria (sin red, sin recorrer disco)
+      if (index && index.fzf) {
+        const touched = fuzzyTouched(q);
+        const seen = new Set(touched.map((t) => t.path));
+        const found = index.fzf
+          .find(q)
+          .filter((r) => !seen.has(r.item.p))
+          .map((r) => ({
+            section: 'Workspace',
+            kind: 'file',
+            path: r.item.p,
+            label: r.item.r,
+            positions: r.positions
+          }));
+        entries = [...touched, ...found];
+        sel = 0;
+        render();
+        return;
+      }
+      if (index === null) {
+        // Índice todavía cargando: se muestra el estado y se refresca solo al terminar
+        entries = fuzzyTouched(q);
+        sel = 0;
+        render();
+        return;
+      }
+      // Fallback (Home remoto o sin índice): búsqueda por substring en el servidor
       ctrl?.abort();
       ctrl = new AbortController();
       try {
@@ -11739,8 +11837,10 @@
       if (mode === 'explore') {
         sel = 0;
         refreshExplore();
+      } else if (index && index.fzf) {
+        search(); // fuzzy en memoria: instantáneo, sin debounce
       } else {
-        debounce = setTimeout(search, 120);
+        debounce = setTimeout(search, index === false ? 120 : 0);
       }
     });
     input.addEventListener('keydown', (e) => {
@@ -11776,6 +11876,7 @@
 
     entries = touchedEntries();
     render();
+    ensureIndex();
     search();
     input.focus();
   }
@@ -14571,6 +14672,273 @@
     if (url) openExternalUrl(url);
   }
 
+  // ---- Diálogo de detalle de evento (calendario mensual + detalles + "Abrir con Claude") ----
+  const CAL_WEEKDAYS = ['L', 'M', 'X', 'J', 'V', 'S', 'D'];
+
+  function calDayKey(d) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${dd}`;
+  }
+
+  // Días (clave YYYY-MM-DD) que cubre un evento. En eventos de día completo `end` es exclusivo.
+  function calEventDayKeys(ev) {
+    const sMs = parseEventStartMs(ev);
+    if (!sMs) return [];
+    let eMs = parseEventEndMs(ev);
+    const start = new Date(sMs);
+    start.setHours(0, 0, 0, 0);
+    const lastMs = ev.isAllDay ? eMs - 1 : eMs;
+    const keys = [];
+    const cur = new Date(start);
+    let guard = 0;
+    do {
+      keys.push(calDayKey(cur));
+      cur.setDate(cur.getDate() + 1);
+      guard++;
+    } while (cur.getTime() <= Math.max(lastMs, sMs) && guard < 60);
+    return keys;
+  }
+
+  function formatCalendarFullWhen(ev) {
+    const sMs = parseEventStartMs(ev);
+    if (!sMs) return '';
+    const eMs = parseEventEndMs(ev);
+    const dayFmt = { weekday: 'long', day: 'numeric', month: 'long' };
+    const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+    const dayStr = (ms) => cap(new Date(ms).toLocaleDateString('es-ES', dayFmt));
+    const timeStr = (ms) => new Date(ms).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    if (ev.isAllDay) {
+      const lastDay = eMs - 1 > sMs ? eMs - 1 : sMs;
+      const same = calDayKey(new Date(sMs)) === calDayKey(new Date(lastDay));
+      return same ? `${dayStr(sMs)} · Todo el día` : `${dayStr(sMs)} → ${dayStr(lastDay)} · Todo el día`;
+    }
+    if (eMs <= sMs) return `${dayStr(sMs)} · ${timeStr(sMs)}`;
+    const sameDay = calDayKey(new Date(sMs)) === calDayKey(new Date(eMs));
+    return sameDay
+      ? `${dayStr(sMs)} · ${timeStr(sMs)} – ${timeStr(eMs)}`
+      : `${dayStr(sMs)} ${timeStr(sMs)} → ${dayStr(eMs)} ${timeStr(eMs)}`;
+  }
+
+  // La descripción de Google puede traer HTML: se pasa a texto y se enlazan las URLs.
+  function calDescriptionToHtml(raw) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = String(raw || '').replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li)>/gi, '\n');
+    const text = (tmp.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+    return escapeHtmlText(text).replace(
+      /(https?:\/\/[^\s<>"']+)/g,
+      (u) => `<a href="#" data-cal-link="${u}">${u}</a>`
+    );
+  }
+
+  function openCalendarEventDialog(ev) {
+    if (!ev || !modalEl || !modalBodyEl) return;
+    const startMs = parseEventStartMs(ev) || Date.now();
+    const startDate = new Date(startMs);
+    const dlg = {
+      ev,
+      viewYear: startDate.getFullYear(),
+      viewMonth: startDate.getMonth(),
+      selectedDay: calDayKey(startDate),
+      closed: false
+    };
+    const eventsByDay = () => {
+      const map = new Map();
+      for (const e of getMergedCalendarEvents()) {
+        for (const k of calEventDayKeys(e)) {
+          if (!map.has(k)) map.set(k, []);
+          map.get(k).push(e);
+        }
+      }
+      for (const list of map.values()) list.sort((a, b) => parseEventStartMs(a) - parseEventStartMs(b));
+      return map;
+    };
+
+    const render = () => {
+      if (dlg.closed) return;
+      const byDay = eventsByDay();
+      const cur = dlg.ev;
+      const curDays = new Set(calEventDayKeys(cur));
+      const todayKey = calDayKey(new Date());
+      const first = new Date(dlg.viewYear, dlg.viewMonth, 1);
+      const monthLabel = first.toLocaleDateString('es-ES', { month: 'long', year: 'numeric' });
+      const offset = (first.getDay() + 6) % 7; // semana empieza en lunes
+      const cells = [];
+      for (let i = 0; i < 42; i++) {
+        const d = new Date(dlg.viewYear, dlg.viewMonth, 1 - offset + i);
+        const key = calDayKey(d);
+        const inMonth = d.getMonth() === dlg.viewMonth;
+        const n = (byDay.get(key) || []).length;
+        const cls = [
+          'mdv-cal-day',
+          inMonth ? '' : 'is-other',
+          key === todayKey ? 'is-today' : '',
+          curDays.has(key) ? 'is-event-day' : '',
+          key === dlg.selectedDay ? 'is-selected' : '',
+          n ? 'has-events' : ''
+        ]
+          .filter(Boolean)
+          .join(' ');
+        cells.push(
+          `<button type="button" class="${cls}" data-cal-day="${key}" title="${n ? `${n} ${n === 1 ? 'evento' : 'eventos'}` : 'Sin eventos cargados'}"><span>${d.getDate()}</span>${n ? '<i class="mdv-cal-dot"></i>' : ''}</button>`
+        );
+      }
+
+      const dayEvents = byDay.get(dlg.selectedDay) || [];
+      const chips = dayEvents.length
+        ? dayEvents
+            .map((e) => {
+              const t = formatCalendarEventTimePill(e);
+              const active = e.itemKey === cur.itemKey;
+              return `<button type="button" class="mdv-cal-chip${active ? ' is-active' : ''}" data-cal-pick="${escapeHtmlText(e.itemKey)}"><span class="mdv-cal-chip-time">${escapeHtmlText(t.text.replace(/^● Ahora · /, ''))}</span><span class="mdv-cal-chip-title">${escapeHtmlText(e.summary || '(Sin título)')}</span></button>`;
+            })
+            .join('')
+        : '<div class="mdv-mail-note">No hay eventos cargados para este día (solo se cargan los próximos).</div>';
+
+      const att = Array.isArray(cur.attendees) ? cur.attendees : [];
+      const respIcon = (st) =>
+        st === 'accepted' ? '✓' : st === 'declined' ? '✕' : st === 'tentative' ? '~' : '?';
+      const attHtml = att.length
+        ? `<div class="mdv-cal-row"><span class="mdv-cal-label">Asistentes (${att.length})</span><div class="mdv-cal-atts">${att
+            .slice(0, 30)
+            .map(
+              (a) =>
+                `<span class="mdv-cal-att is-${escapeHtmlText(a.responseStatus || 'needsAction')}${a.isSelf ? ' is-self' : ''}" title="${escapeHtmlText(a.email || '')}"><b>${respIcon(a.responseStatus)}</b> ${escapeHtmlText(a.name || a.email || '')}${a.isOrganizer ? ' <em>(organizador)</em>' : ''}${a.isSelf ? ' <em>(tú)</em>' : ''}</span>`
+            )
+            .join('')}${att.length > 30 ? `<span class="mdv-cal-att">… y ${att.length - 30} más</span>` : ''}</div></div>`
+        : '';
+      const respLabel =
+        cur.selfResponseStatus === 'accepted'
+          ? '✓ Asistiré'
+          : cur.selfResponseStatus === 'tentative'
+            ? '~ Quizás'
+            : cur.selfResponseStatus === 'declined'
+              ? '✕ Rechazado'
+              : cur.selfResponseStatus === 'needsAction'
+                ? '? Pendiente de responder'
+                : '';
+      const desc = calDescriptionToHtml(cur.description);
+
+      const wrap = document.createElement('div');
+      wrap.className = 'mdv-cal-dialog';
+      wrap.innerHTML = `
+        <div class="mdv-mail-head">
+          <h3 class="mdv-mail-subject">${escapeHtmlText(cur.summary || '(Sin título)')}</h3>
+          <button type="button" class="mdv-notify-close" data-cal-close title="Cerrar (Esc)">✕</button>
+        </div>
+        <div class="mdv-cal-body">
+        <div class="mdv-cal-month">
+          <div class="mdv-cal-month-head">
+            <button type="button" class="mdv-pane-btn" data-cal-nav="-1" aria-label="Mes anterior">‹</button>
+            <strong class="mdv-cal-month-label">${escapeHtmlText(monthLabel.charAt(0).toUpperCase() + monthLabel.slice(1))}</strong>
+            <button type="button" class="mdv-pane-btn" data-cal-nav="1" aria-label="Mes siguiente">›</button>
+            <button type="button" class="mdv-pane-btn" data-cal-nav="today" style="margin-left:auto">Hoy</button>
+          </div>
+          <div class="mdv-cal-grid mdv-cal-weekdays">${CAL_WEEKDAYS.map((w) => `<span>${w}</span>`).join('')}</div>
+          <div class="mdv-cal-grid">${cells.join('')}</div>
+        </div>
+        <div class="mdv-cal-chips">${chips}</div>
+        <div class="mdv-cal-details">
+          <div class="mdv-cal-row"><span class="mdv-cal-label">Cuándo</span><span>${escapeHtmlText(formatCalendarFullWhen(cur))}</span></div>
+          ${cur.location ? `<div class="mdv-cal-row"><span class="mdv-cal-label">Lugar</span><span>${escapeHtmlText(cur.location)}</span></div>` : ''}
+          ${cur.organizer ? `<div class="mdv-cal-row"><span class="mdv-cal-label">Organiza</span><span>${escapeHtmlText(cur.organizer)}</span></div>` : ''}
+          ${respLabel ? `<div class="mdv-cal-row"><span class="mdv-cal-label">Tu respuesta</span><span>${escapeHtmlText(respLabel)}</span></div>` : ''}
+          ${cur.meetUrl ? `<div class="mdv-cal-row"><span class="mdv-cal-label">Videollamada</span><span><a href="#" data-cal-link="${escapeHtmlText(cur.meetUrl)}">${escapeHtmlText(cur.meetUrl)}</a></span></div>` : ''}
+          ${attHtml}
+          ${desc ? `<div class="mdv-cal-row is-desc"><span class="mdv-cal-label">Descripción</span><div class="mdv-cal-desc">${desc}</div></div>` : ''}
+        </div>
+        </div>
+        <div class="mdv-mail-foot">
+          <button type="button" class="mdv-cu-primary-btn" data-cal-claude>✦ Abrir con Claude</button>
+          ${cur.meetUrl ? '<button type="button" class="mdv-pane-btn" data-cal-meet>🎥 Unirse a Meet</button>' : ''}
+          <button type="button" class="mdv-pane-btn" data-cal-gcal>Ver en Google Calendar ↗</button>
+          <button type="button" class="mdv-pane-btn" data-cal-close style="margin-left:auto">Cerrar</button>
+        </div>`;
+      modalBodyEl.replaceChildren(wrap);
+
+      wrap.addEventListener('click', (e) => {
+        if (e.target.closest('[data-cal-close]')) {
+          closeDialog();
+          return;
+        }
+        const nav = e.target.closest('[data-cal-nav]')?.getAttribute('data-cal-nav');
+        if (nav) {
+          if (nav === 'today') {
+            const t = new Date();
+            dlg.viewYear = t.getFullYear();
+            dlg.viewMonth = t.getMonth();
+            dlg.selectedDay = calDayKey(t);
+          } else {
+            const d = new Date(dlg.viewYear, dlg.viewMonth + Number(nav), 1);
+            dlg.viewYear = d.getFullYear();
+            dlg.viewMonth = d.getMonth();
+          }
+          render();
+          return;
+        }
+        const day = e.target.closest('[data-cal-day]')?.getAttribute('data-cal-day');
+        if (day) {
+          dlg.selectedDay = day;
+          const list = eventsByDay().get(day) || [];
+          // Si el día tiene eventos y el actual no es de ese día, se muestra el primero
+          if (list.length && !list.some((x) => x.itemKey === dlg.ev.itemKey)) dlg.ev = list[0];
+          render();
+          return;
+        }
+        const pick = e.target.closest('[data-cal-pick]')?.getAttribute('data-cal-pick');
+        if (pick) {
+          const next = findGoogleCalendarEventByKey(pick);
+          if (next) dlg.ev = next;
+          render();
+          return;
+        }
+        const link = e.target.closest('[data-cal-link]');
+        if (link) {
+          e.preventDefault();
+          const url = link.getAttribute('data-cal-link');
+          if (/^https?:\/\//i.test(url)) openBrowserPicker(url);
+          return;
+        }
+        if (e.target.closest('[data-cal-claude]')) {
+          // Comportamiento anterior al clic en el evento: abrir/ocultar su terminal con Claude
+          const target = dlg.ev;
+          closeDialog();
+          toggleGoogleCalendarTerminal(target);
+          return;
+        }
+        if (e.target.closest('[data-cal-meet]')) {
+          if (dlg.ev.meetUrl) openBrowserPicker(dlg.ev.meetUrl);
+          return;
+        }
+        if (e.target.closest('[data-cal-gcal]')) {
+          openExternalUrl(dlg.ev.htmlLink || 'https://calendar.google.com');
+        }
+      });
+    };
+
+    const closeDialog = () => {
+      dlg.closed = true;
+      modalEl.hidden = true;
+      modalBodyEl.replaceChildren();
+      if (focusZone === 'terminal') activeTermPane()?.term?.focus?.();
+    };
+
+    if (document.activeElement?.closest?.('.xterm')) document.activeElement.blur();
+    render();
+    modalEl.hidden = false;
+  }
+
+  function openSelectedGoogleCalendarDialog() {
+    let sel = gcalListEl?.querySelector('.mdv-gcal-item.is-selected');
+    if (!sel) {
+      moveGoogleCalendarSelection(0);
+      sel = gcalListEl?.querySelector('.mdv-gcal-item.is-selected');
+    }
+    const ev = findGoogleCalendarEventByKey(sel?.getAttribute('data-gcal-item-key'));
+    if (ev) openCalendarEventDialog(ev);
+  }
+
   // ---- Gmail Controller ----
   function formatGmailShortDate(ms) {
     const num = Number(ms || 0);
@@ -15341,7 +15709,9 @@
       if (idx >= 0) googleState.calendar.selectedIdx = idx;
       const key = cardEl.getAttribute('data-gcal-item-key');
       const ev = findGoogleCalendarEventByKey(key);
-      if (ev) toggleGoogleCalendarTerminal(ev);
+      if (!ev) return;
+      if (e.target.closest('.mdv-cu-term-badge')) toggleGoogleCalendarTerminal(ev);
+      else openCalendarEventDialog(ev);
     }
   });
 

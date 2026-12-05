@@ -676,6 +676,94 @@ fn state_sort_rank(state: &str) -> u8 {
     }
 }
 
+const PR_PAGE_SIZE: usize = 50;
+const PR_MAX_PAGES: usize = 2;
+
+const PR_FIELDS_FRAGMENT: &str = r#"fragment PrFields on PullRequest {
+  number
+  title
+  body
+  url
+  state
+  isDraft
+  reviewDecision
+  mergeable
+  headRefName
+  changedFiles
+  additions
+  deletions
+  repository {
+    name
+    owner { login }
+  }
+  commits(last: 1) {
+    nodes {
+      commit {
+        statusCheckRollup {
+          state
+        }
+      }
+    }
+  }
+}"#;
+
+/// Consulta GraphQL de una página de búsqueda de PRs.
+fn pr_search_query(search: &str, first: usize, after: Option<&str>) -> String {
+    let after_arg = after
+        .map(|c| format!(", after: \"{}\"", escape_gql_string(c)))
+        .unwrap_or_default();
+    format!(
+        "query {{\n  s: search(query: \"{q}\", type: ISSUE, first: {first}{after}) {{\n    pageInfo {{ hasNextPage endCursor }}\n    nodes {{ ...PrFields }}\n  }}\n}}\n{frag}",
+        q = escape_gql_string(search),
+        first = first,
+        after = after_arg,
+        frag = PR_FIELDS_FRAGMENT,
+    )
+}
+
+/// Trae hasta `PR_MAX_PAGES` páginas de una búsqueda. Si GitHub responde 502 (consulta lenta),
+/// reintenta una vez con páginas más chicas.
+async fn fetch_pr_search_nodes(state: &AppState, search: &str) -> Result<Vec<serde_json::Value>, String> {
+    let mut page_size = PR_PAGE_SIZE;
+    let mut retried_smaller = false;
+    let mut nodes: Vec<serde_json::Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    while pages < PR_MAX_PAGES {
+        let gql = pr_search_query(search, page_size, cursor.as_deref());
+        let json = match github_graphql_request(state, &gql).await {
+            Ok(j) => j,
+            Err(e) if e.contains("502") && !retried_smaller && page_size > 20 => {
+                retried_smaller = true;
+                page_size = 20;
+                continue;
+            }
+            Err(e) if nodes.is_empty() => return Err(e),
+            Err(_) => break, // ya hay resultados de páginas anteriores: se usan
+        };
+        let Some(s) = json.get("data").and_then(|d| d.get("s")) else {
+            return Err("GitHub GraphQL sin campo data".to_string());
+        };
+        if let Some(arr) = s.get("nodes").and_then(|n| n.as_array()) {
+            nodes.extend(arr.iter().cloned());
+        }
+        pages += 1;
+        let page_info = s.get("pageInfo");
+        let has_next = page_info
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        cursor = page_info
+            .and_then(|p| p.get("endCursor"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if !has_next || cursor.is_none() {
+            break;
+        }
+    }
+    Ok(nodes)
+}
+
 async fn ensure_pr_index(
     state: &AppState,
     scope: &GitHubScope,
@@ -703,67 +791,25 @@ async fn ensure_pr_index(
         format!("is:pr is:closed {} sort:updated-desc", owners)
     };
 
-    let gql = format!(
-        r#"query {{
-  openPrs: search(query: "{qo}", type: ISSUE, first: 100) {{
-    nodes {{ ...PrFields }}
-  }}
-  closedPrs: search(query: "{qc}", type: ISSUE, first: 100) {{
-    nodes {{ ...PrFields }}
-  }}
-}}
-fragment PrFields on PullRequest {{
-  number
-  title
-  body
-  url
-  state
-  isDraft
-  reviewDecision
-  mergeable
-  headRefName
-  changedFiles
-  additions
-  deletions
-  repository {{
-    name
-    owner {{ login }}
-  }}
-  commits(last: 1) {{
-    nodes {{
-      commit {{
-        statusCheckRollup {{
-          state
-        }}
-      }}
-    }}
-  }}
-}}"#,
-        qo = escape_gql_string(&q_open),
-        qc = escape_gql_string(&q_closed),
+    // Dos búsquedas separadas (abiertos / cerrados), en páginas pequeñas y en paralelo. Una sola
+    // petición con 200 PRs y todos sus campos supera el límite de tiempo de GitHub (HTTP 502).
+    let (open_res, closed_res) = tokio::join!(
+        fetch_pr_search_nodes(state, &q_open),
+        fetch_pr_search_nodes(state, &q_closed)
     );
-
-    let json = github_graphql_request(state, &gql).await?;
-    let data = json
-        .get("data")
-        .ok_or_else(|| "GitHub GraphQL sin campo data".to_string())?;
+    let (open_nodes, closed_nodes) = match (open_res, closed_res) {
+        (Err(e), Err(_)) => return Err(e),
+        (o, c) => (o.unwrap_or_default(), c.unwrap_or_default()),
+    };
 
     let mut by_key: HashMap<String, Vec<GitHubPrSummary>> = HashMap::new();
     let mut seen_key_url: HashSet<(String, String)> = HashSet::new();
 
-    for bucket in ["openPrs", "closedPrs"] {
-        if let Some(arr) = data
-            .get(bucket)
-            .and_then(|s| s.get("nodes"))
-            .and_then(|n| n.as_array())
-        {
-            for node in arr {
-                if let Some((keys, pr)) = parse_pr_node(node, &scope.allowed_owners) {
-                    for key in keys {
-                        if seen_key_url.insert((key.clone(), pr.url.clone())) {
-                            by_key.entry(key).or_default().push(pr.clone());
-                        }
-                    }
+    for node in open_nodes.iter().chain(closed_nodes.iter()) {
+        if let Some((keys, pr)) = parse_pr_node(node, &scope.allowed_owners) {
+            for key in keys {
+                if seen_key_url.insert((key.clone(), pr.url.clone())) {
+                    by_key.entry(key).or_default().push(pr.clone());
                 }
             }
         }
@@ -890,4 +936,23 @@ pub async fn api_github_task_prs_handler(
         "prsByTask": prs_by_task,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pr_search_query_is_paged_and_escaped() {
+        let q = pr_search_query("is:pr is:open user:\"x\" sort:updated-desc", 50, None);
+        assert!(q.contains("first: 50"));
+        assert!(!q.contains("after:"));
+        assert!(q.contains("pageInfo { hasNextPage endCursor }"));
+        assert!(q.contains("...PrFields"));
+        assert!(q.contains("fragment PrFields on PullRequest"));
+        assert!(q.contains("user:\\\"x\\\""));
+
+        let q2 = pr_search_query("is:pr", 20, Some("Y3Vyc29yOjUw"));
+        assert!(q2.contains("first: 20, after: \"Y3Vyc29yOjUw\""));
+    }
 }

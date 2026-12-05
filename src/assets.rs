@@ -33,6 +33,8 @@ pub static OVERLAYSCROLLBARS_JS_GZ: &[u8] =
 pub static XTERM_CSS: &[u8] = include_bytes!("../assets/vendor/xterm.css");
 pub static XTERM_JS_GZ: &[u8] = include_bytes!("../assets/vendor/xterm.js.gz");
 pub static XTERM_FIT_JS: &[u8] = include_bytes!("../assets/vendor/addon-fit.js");
+/// fzf v0.5.2 (BSD-3-Clause, licencia en assets/vendor/fzf.LICENSE.txt): búsqueda fuzzy del buscador Alt+M.
+pub static FZF_JS: &[u8] = include_bytes!("../assets/vendor/fzf.umd.js");
 
 pub static MERMAID_JS_GZ: &[u8] = include_bytes!("../assets/vendor/mermaid.min.js.gz");
 pub static HIGHLIGHT_JS_GZ: &[u8] = include_bytes!("../assets/vendor/highlight.min.js.gz");
