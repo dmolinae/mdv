@@ -139,11 +139,12 @@ mdv --update
 | :--- | :--- |
 | Mover foco entre paneles y zonas | `Alt + ← / ↓ / ↑ / →` (o `Alt + h / j / k / l`) |
 | Cambiar pestaña lateral **ClickUp / Calendar / Mail** | `Alt + 1` / `Alt + 2` / `Alt + 3` (o `Alt + Shift + ← / →`) |
-| Buscador rápido de Markdown (`Tab` = Explorar) | `Alt + M` (`Ctrl + P` fuera de la terminal; en la terminal pasa a Neovim) |
+| Buscador rápido de Markdown (abre en un split nuevo; `Tab` = Explorar) | `Alt + M` (`Ctrl + P` fuera de la terminal; en la terminal pasa a Neovim) |
 | Buscar dentro de la terminal | `Ctrl + Shift + F` |
 | Mover el panel enfocado (intercambia con el vecino o se acopla al borde) | `Alt + Shift + H / J / K / L` (izq / abajo / arriba / der) · macOS `⌘⌥⇧ + Flechas` · o el botón `⋯` del panel |
 | Mostrar / ocultar panel lateral derecho | `Alt + B` |
 | Dividir panel a la derecha / abajo en la zona actual | `Ctrl + Alt + R` / `Ctrl + Alt + D` |
+| Nueva terminal (se abre abajo o al lado según dónde haya más espacio) | `Alt + T` (macOS `⌘T`) |
 | Forzar nuevo Split en la Zona de Terminales | `Alt + Shift + R` / `Alt + Shift + D` |
 | Maximizar / restaurar terminal actual | `Ctrl + Shift + X` |
 | Cerrar terminal o panel en foco | `Ctrl + Shift + W` / `Ctrl + Alt + W` |

@@ -1805,7 +1805,7 @@
     const pane = (resolvedTargetId && termPanes.get(resolvedTargetId)) || activeTermPane();
     if (switchActivePane && pane) {
       if (pane.dedicatedInstabox) {
-        splitTerminalPane(pane.id, 'vertical', '', { wslDistro: chosen });
+        splitTerminalPane(pane.id, null, '', { wslDistro: chosen });
       } else if (String(pane.wslDistro || '').toLowerCase() !== chosen.toLowerCase()) {
         await pane.switchWslDistro?.(chosen);
       } else {
@@ -2689,7 +2689,7 @@
   const TERMINAL_MD_PATH_RE = /(?<![\w./:@~-])(?:~\/|\.{1,2}\/|\/)?(?:[\w.@+-]+\/)*[\w.@+-]+\.(?:md|markdown|mdx)(?![\w/])/g;
 
   // La resolución (`~`, rutas relativas al cwd, WSL) y la comprobación de existencia las hace el servidor.
-  async function openTerminalMdPath(rawPath, pane, forceNew) {
+  async function openTerminalMdPath(rawPath, pane) {
     let data = null;
     try {
       const res = await fetch('/api/resolve-md', {
@@ -2710,7 +2710,7 @@
       showToast(`No existe ${rawPath}`);
       return;
     }
-    await openMarkdownBeside(pane?.id, data.path, { forceNew: Boolean(forceNew) });
+    await openMarkdownBeside(pane?.id, data.path);
   }
 
   function registerTerminalMdPathProvider(term, getPane) {
@@ -2738,7 +2738,7 @@
               activate(ev) {
                 if (term.hasSelection()) return;
                 if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
-                openTerminalMdPath(raw, getPane?.(), Boolean(ev?.shiftKey));
+                openTerminalMdPath(raw, getPane?.());
               }
             });
           }
@@ -6381,7 +6381,7 @@
             !ev.shiftKey &&
             !ev.metaKey &&
             !isAltGraph &&
-            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'Digit3', 'KeyM', 'KeyB'].includes(ev.code)
+            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'Digit3', 'KeyM', 'KeyT', 'KeyB'].includes(ev.code)
           ) {
             return false;
           }
@@ -7026,6 +7026,14 @@
     return branch;
   }
 
+  // Dirección automática de un split nuevo: junto al panel ("vertical") si es más ancho que alto,
+  // debajo ("horizontal") si es más alto que ancho. Un panel oculto/sin medidas cae a "vertical".
+  function autoSplitDirection(el) {
+    const r = el?.getBoundingClientRect?.();
+    if (!r || r.width < 10 || r.height < 10) return 'vertical';
+    return r.width >= r.height ? 'vertical' : 'horizontal';
+  }
+
   // v2.8: los paneles Markdown son hojas del mismo árbol de splits que las terminales.
   function placeMarkdownPane(newPane, targetPane, direction = null) {
     clearZoomedTerminalPane({ fit: false });
@@ -7041,28 +7049,33 @@
       termZoneEl.appendChild(newPane.el);
       return;
     }
-    const rect = target.el.getBoundingClientRect();
-    const dir = direction || (rect.width >= 900 ? 'vertical' : 'horizontal');
+    const dir = direction || autoSplitDirection(target.el);
     const branch = createBranchAround(target, newPane, dir);
     termRootTree = replaceTreeNode(termRootTree, target.id, branch);
   }
 
-  // Abre un .md junto a una terminal (reutiliza el panel Markdown visible salvo forceNew).
-  async function openMarkdownBeside(termPaneId, filePath, { forceNew = false, direction = null, focus = true } = {}) {
+  // Abre un .md en un split NUEVO junto a una terminal (la dirección se elige según el espacio libre).
+  // Nunca reemplaza el contenido de otro panel; si ese mismo archivo ya está abierto, enfoca ese panel.
+  async function openMarkdownBeside(termPaneId, filePath, { direction = null, focus = true } = {}) {
     const file = filePath || initCfg.currentFile || '';
-    let pane = forceNew ? null : activeMdPane();
-    if (!pane) {
-      const refTerm = termPanes.get(termPaneId);
-      const target = refTerm && !refTerm.isHidden ? refTerm : activeTermPane();
-      pane = createMarkdownPane({
-        filePath: file,
-        relPath: file ? file.split(/[\\/]/).pop() : 'Markdown'
-      });
-      placeMarkdownPane(pane, target, direction);
-      updateZoneCounts();
-      requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
-      setTimeout(() => fitAllTerminals(false, { repaint: true }), 80);
+    const sameFile = file
+      ? Array.from(mdPanes.values()).find((mp) => mp.filePath && normalizeComparablePath(mp.filePath) === normalizeComparablePath(file))
+      : null;
+    if (sameFile) {
+      if (focus) setFocusZone('markdown', sameFile.id, false);
+      showToast(`${mdBaseName(file)} ya está abierto`);
+      return sameFile;
     }
+    const refTerm = termPanes.get(termPaneId);
+    const target = refTerm && !refTerm.isHidden ? refTerm : activeTermPane();
+    const pane = createMarkdownPane({
+      filePath: file,
+      relPath: file ? file.split(/[\\/]/).pop() : 'Markdown'
+    });
+    placeMarkdownPane(pane, target, direction);
+    updateZoneCounts();
+    requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
+    setTimeout(() => fitAllTerminals(false, { repaint: true }), 80);
     const loaded = await loadDocumentInPane(pane.id, file, { preserveScroll: false });
     if (loaded === false && !pane.filePath) {
       showToast(`No se pudo abrir ${file ? file.split(/[\\/]/).pop() : 'el documento'}`);
@@ -7078,7 +7091,7 @@
   async function splitMarkdownPane(targetId, direction = 'vertical', filePath = null) {
     const targetPane = mdPanes.get(targetId) || activeMdPane();
     if (!targetPane) {
-      return openMarkdownBeside(focusedTermPaneId, filePath || '', { forceNew: true, direction });
+      return openMarkdownBeside(focusedTermPaneId, filePath || '', { direction });
     }
     const fileToOpen = filePath ?? targetPane.filePath ?? initCfg.currentFile ?? '';
     const newPane = createMarkdownPane({
@@ -7140,8 +7153,7 @@
       termZoneEl.appendChild(pane.el);
       return;
     }
-    const rect = target.el.getBoundingClientRect();
-    const dir = preferredDirection || (rect.width >= 960 ? 'vertical' : 'horizontal');
+    const dir = preferredDirection || autoSplitDirection(target.el);
     const branch = createBranchAround(target, pane, dir);
     termRootTree = replaceTreeNode(termRootTree, target.id, branch);
   }
@@ -7690,7 +7702,8 @@
       instabox: inheritBox,
       remoteCwd: inheritRemote
     });
-    const branch = createBranchAround(targetPane, newPane, direction);
+    const splitDir = direction || autoSplitDirection(targetPane.el);
+    const branch = createBranchAround(targetPane, newPane, splitDir);
     termRootTree = replaceTreeNode(termRootTree, targetPane.id, branch);
     updateZoneCounts();
     newPane.boot();
@@ -7706,7 +7719,7 @@
         ? `Terminal Instabox (${inheritBox})`
         : explicitWsl
           ? `Terminal WSL (${explicitWsl})`
-          : direction === 'vertical'
+          : splitDir === 'vertical'
             ? 'Terminal Split Right'
             : 'Terminal Split Down'
     );
@@ -9397,7 +9410,7 @@
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">⌘B</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar Home · Preferencias</span><span><kbd class="mdv-kbd">⌘L</kbd> · <kbd class="mdv-kbd">⌘,</kbd></span></div>
             <div class="mdv-help-row"><span>Split Derecha / Abajo (zona actual)</span><span><kbd class="mdv-kbd">⌘D</kbd> (<kbd class="mdv-kbd">⌘R</kbd>) / <kbd class="mdv-kbd">⌘⇧D</kbd> (<kbd class="mdv-kbd">⌘E</kbd>)</span></div>
-            <div class="mdv-help-row"><span>Nuevo Split Terminal · Maximizar</span><span><kbd class="mdv-kbd">⌘T</kbd> / <kbd class="mdv-kbd">⌘⇧T</kbd> · <kbd class="mdv-kbd">⌘⏎</kbd></span></div>
+            <div class="mdv-help-row"><span>Nueva terminal (según espacio) / abajo · Maximizar</span><span><kbd class="mdv-kbd">⌘T</kbd> / <kbd class="mdv-kbd">⌘⇧T</kbd> · <kbd class="mdv-kbd">⌘⏎</kbd></span></div>
             <div class="mdv-help-row"><span>Buscar en la terminal</span><span><kbd class="mdv-kbd">⌘⇧F</kbd></span></div>
             <div class="mdv-help-row"><span>Mover el panel enfocado (izq / arriba / abajo / der)</span><span><kbd class="mdv-kbd">⌘⌥⇧ + Flechas</kbd></span></div>
             <div class="mdv-help-row"><span>Cerrar panel/terminal · Copiar/Pegar</span><span><kbd class="mdv-kbd">⌘W</kbd> · <kbd class="mdv-kbd">⌘C</kbd>/<kbd class="mdv-kbd">⌘V</kbd></span></div>
@@ -9411,6 +9424,7 @@
             <div class="mdv-help-row"><span>En el buscador: navegar resultados</span><span><kbd class="mdv-kbd">↑ ↓</kbd> · <kbd class="mdv-kbd">Ctrl+N / P</kbd> · <kbd class="mdv-kbd">Ctrl+J / K</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">Alt+B</kbd></span></div>
             <div class="mdv-help-row"><span>Split Right / Down en zona actual</span><span><kbd class="mdv-kbd">Ctrl+Alt+R</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+D</kbd></span></div>
+            <div class="mdv-help-row"><span>Nueva terminal (abajo o al lado según el espacio)</span><span><kbd class="mdv-kbd">Alt+T</kbd></span></div>
             <div class="mdv-help-row"><span>Forzar nuevo Split Terminal</span><span><kbd class="mdv-kbd">Alt+Shift+R</kbd> / <kbd class="mdv-kbd">Alt+Shift+D</kbd></span></div>
             <div class="mdv-help-row"><span>Maximizar / restaurar terminal</span><span><kbd class="mdv-kbd">Ctrl+Shift+X</kbd></span></div>
             <div class="mdv-help-row"><span>Buscar en la terminal</span><span><kbd class="mdv-kbd">Ctrl+Shift+F</kbd></span></div>
@@ -9581,7 +9595,7 @@
       const srcPaneId = wslState.targetPaneId || focusedTermPaneId;
       closeWslMenu({ restoreTerminalFocus: false });
       if (dName) {
-        splitTerminalPane(srcPaneId, 'vertical', '', { wslDistro: dName });
+        splitTerminalPane(srcPaneId, null, '', { wslDistro: dName });
       }
       return;
     }
@@ -9615,7 +9629,7 @@
       closeIbxMenu({ restoreTerminalFocus: false });
       closeHomeMenu({ restoreTerminalFocus: false });
       if (bname) {
-        splitTerminalPane(focusedTermPaneId, 'vertical', '', { instabox: bname });
+        splitTerminalPane(focusedTermPaneId, null, '', { instabox: bname });
       }
       return;
     }
@@ -9625,7 +9639,7 @@
       e.preventDefault();
       e.stopPropagation();
       const file = splitOpenBtn.getAttribute('data-open-in-split');
-      if (file) await splitMarkdownPane(focusedMdPaneId, 'vertical', file);
+      if (file) await splitMarkdownPane(focusedMdPaneId, null, file);
       return;
     }
 
@@ -9742,7 +9756,7 @@
         const it = tp?.mdAct?.items?.find((x) => x.path === path);
         if (it) it.opened = true;
         syncPaneMdChip(tp);
-        await openMarkdownBeside(pid, path, { forceNew: e.shiftKey });
+        await openMarkdownBeside(pid, path);
       }
       return;
     }
@@ -9887,7 +9901,7 @@
       if (targetFile) {
         const hostPaneId = mdLink.closest('[data-pane-kind="markdown"]')?.getAttribute('data-pane-id');
         if (e.altKey || e.shiftKey) {
-          await splitMarkdownPane(hostPaneId || focusedMdPaneId, 'vertical', targetFile);
+          await splitMarkdownPane(hostPaneId || focusedMdPaneId, null, targetFile);
         } else {
           const mp = (hostPaneId && mdPanes.get(hostPaneId)) || activeMdPane();
           if (mp) {
@@ -10179,7 +10193,7 @@
           if (e.code === 'KeyT' || kLow === 't') {
             e.preventDefault();
             e.stopPropagation();
-            splitTerminalPane(focusedTermPaneId, e.shiftKey ? 'horizontal' : 'vertical');
+            splitTerminalPane(focusedTermPaneId, e.shiftKey ? 'horizontal' : null);
             return;
           }
 
@@ -10464,6 +10478,13 @@
 
       // 2. Quick Side Panel Tab & Visibility Shortcuts (Alt+1..3 = Tabs, Alt+M = buscador Markdown, Alt+B = Toggle Side Panel)
       if (!isMacPlatform && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && !isAltGraph) {
+        if (e.code === 'KeyT') {
+          // Alt+T => nueva terminal; se abre abajo o al lado según dónde haya más espacio
+          e.preventDefault();
+          e.stopPropagation();
+          splitTerminalPane(focusedTermPaneId, null);
+          return;
+        }
         if (e.code === 'KeyM') {
           e.preventDefault();
           e.stopPropagation();
@@ -11716,7 +11737,7 @@
             listEl.querySelectorAll('.mdv-qp-item').forEach((el, k) => el.classList.toggle('is-selected', k === i));
           }
         });
-        row.addEventListener('click', (ev) => choose(i, ev.shiftKey));
+        row.addEventListener('click', () => choose(i));
         listEl.appendChild(row);
       });
       listEl.querySelector('.is-selected')?.scrollIntoView({ block: 'nearest' });
@@ -11772,7 +11793,7 @@
       await loadDir(ex.root, parentAbs);
     }
 
-    function choose(i, forceNew) {
+    function choose(i) {
       const en = entries[i];
       if (!en) return;
       if (en.kind === 'up') {
@@ -11788,7 +11809,7 @@
         return;
       }
       closeMarkdownQuickPicker({ restoreFocus: false });
-      openMarkdownBeside(focusedTermPaneId, en.path, { forceNew: Boolean(forceNew) });
+      openMarkdownBeside(focusedTermPaneId, en.path);
     }
 
     // Carga única del índice; en cuanto está listo, relanza la búsqueda actual.
@@ -11941,7 +11962,7 @@
         render();
       } else if (e.key === 'Enter') {
         e.preventDefault();
-        choose(sel, e.shiftKey);
+        choose(sel);
       } else if (mode === 'explore' && !input.value && (e.key === 'ArrowLeft' || e.key === 'Backspace')) {
         e.preventDefault();
         goUp();
@@ -13859,7 +13880,7 @@
   });
 
   termNewDefaultBtn?.addEventListener('click', () => {
-    splitTerminalPane(null, 'vertical');
+    splitTerminalPane(null, null);
   });
 
   let cuLookupTimer = null;
