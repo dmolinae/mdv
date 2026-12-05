@@ -362,23 +362,18 @@
       const k = btnTermZoomMenu.querySelector('.mdv-kbd');
       if (k) k.textContent = '⌘⏎';
     }
-    document.querySelectorAll('[data-top-tab="markdown"]').forEach((el) => {
-      el.title = 'Abrir tab Markdown (⌘1)';
-    });
+    document.getElementById('mdv-md-open-btn')?.setAttribute('title', 'Abrir un archivo Markdown junto a la terminal (⌘O)');
     document.querySelectorAll('[data-top-tab="clickup"]').forEach((el) => {
-      el.title = 'Abrir tab Clickup (⌘2)';
+      el.title = 'Abrir tab Clickup (⌘1)';
     });
     document.querySelectorAll('[data-top-tab="calendar"]').forEach((el) => {
-      el.title = 'Abrir tab Google Calendar (⌘3)';
+      el.title = 'Abrir tab Google Calendar (⌘2)';
     });
     document.querySelectorAll('[data-top-tab="mail"]').forEach((el) => {
-      el.title = 'Abrir tab Gmail (⌘4)';
+      el.title = 'Abrir tab Gmail (⌘3)';
     });
     if (btnToggleSideZone) {
       btnToggleSideZone.title = 'Mostrar/ocultar panel lateral (⌘B)';
-    }
-    if (fileFilterEl) {
-      fileFilterEl.placeholder = 'Filtrar .md... (⌘P)';
     }
     if (btnSearch) {
       btnSearch.title = 'Buscar en documento (⌘F o /)';
@@ -488,7 +483,7 @@
   let focusedTermPaneId = null;
   let zoomedTermPaneId = null;
   let focusZone = 'terminal'; // 'terminal' | 'files' | 'markdown' | 'clickup'
-  let activeSideTab = 'markdown'; // 'markdown' | 'clickup'
+  let activeSideTab = 'clickup'; // 'clickup' | 'calendar' | 'mail'
   let treeCursorEl = null;
   let syncScroll = false;
   let isSyncingScroll = false;
@@ -628,6 +623,20 @@
     return visibleTermPanes()[0] || null;
   }
 
+  // v2.8: el árbol de splits de la zona principal mezcla terminales y paneles Markdown.
+  function treePaneMap() {
+    const m = new Map();
+    for (const [k, v] of termPanes) if (!v.isHidden) m.set(k, v);
+    for (const [k, v] of mdPanes) m.set(k, v);
+    return m;
+  }
+
+  function firstTermLeaf(node) {
+    if (!node) return null;
+    if (node.type === 'pane') return node.kind === 'markdown' ? null : node;
+    return firstTermLeaf(node.first) || firstTermLeaf(node.second);
+  }
+
   function syncTerminalZoomUi() {
     const visTerms = visibleTermPanes();
     if (zoomedTermPaneId) {
@@ -765,6 +774,15 @@
   function serializeTermTree(node) {
     if (!node) return null;
     if (node.type === 'pane') {
+      if (node.kind === 'markdown') {
+        return {
+          type: 'pane',
+          kind: 'markdown',
+          id: node.id,
+          filePath: node.filePath || '',
+          relPath: node.relPath || ''
+        };
+      }
       return serializeTermPaneRecord(node);
     }
     return {
@@ -2667,6 +2685,69 @@
     });
   }
 
+  // Rutas `.md` impresas en la terminal (p. ej. `docs/PLAN.md`) -> abren el panel Markdown.
+  const TERMINAL_MD_PATH_RE = /(?<![\w./:@~-])(?:~\/|\.{1,2}\/|\/)?(?:[\w.@+-]+\/)*[\w.@+-]+\.(?:md|markdown|mdx)(?![\w/])/g;
+
+  function resolveTerminalMdPath(rawPath, pane) {
+    let p = String(rawPath || '').trim();
+    if (!p || p.startsWith('~')) return '';
+    if (pane?.instabox) return '';
+    const isAbs = p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p);
+    if (!isAbs) {
+      const base = String(pane?.liveCwd || pane?.cwd || pane?.localCwd || '').replace(/[\\/]+$/, '');
+      if (!base) return '';
+      const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
+      p = `${base}${sep}${p.replace(/^\.\//, '')}`;
+    }
+    if (initCfg.platform === 'windows' && pane?.wslDistro && p.startsWith('/')) {
+      p = `\\\\wsl.localhost\\${pane.wslDistro}${p.replace(/\//g, '\\')}`;
+    }
+    return p;
+  }
+
+  function registerTerminalMdPathProvider(term, getPane) {
+    if (!term || typeof term.registerLinkProvider !== 'function') return null;
+    return term.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        try {
+          const line = term.buffer?.active?.getLine(bufferLineNumber - 1);
+          if (!line) return callback(undefined);
+          const text = line.translateToString(true);
+          if (!text || !/\.(?:md|markdown|mdx)/i.test(text)) return callback(undefined);
+          TERMINAL_MD_PATH_RE.lastIndex = 0;
+          const links = [];
+          let m;
+          while ((m = TERMINAL_MD_PATH_RE.exec(text)) !== null) {
+            const raw = m[0];
+            const start = m.index;
+            links.push({
+              text: raw,
+              range: {
+                start: { x: start + 1, y: bufferLineNumber },
+                end: { x: start + raw.length, y: bufferLineNumber }
+              },
+              decorations: { pointerCursor: true, underline: true },
+              activate(ev) {
+                if (term.hasSelection()) return;
+                if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
+                const pane = getPane?.();
+                const abs = resolveTerminalMdPath(raw, pane);
+                if (!abs) {
+                  showToast('No se pudo resolver la ruta del Markdown');
+                  return;
+                }
+                openMarkdownBeside(pane?.id, abs, { forceNew: Boolean(ev?.shiftKey) });
+              }
+            });
+          }
+          callback(links.length ? links : undefined);
+        } catch {
+          callback(undefined);
+        }
+      }
+    });
+  }
+
   window.addEventListener('resize', () => {
     activeOpenCombobox?.positionPopover?.();
     if (isWslMenuOpen()) positionWslPopover();
@@ -2813,7 +2894,6 @@
   }
 
   function toggleFilesPanel() {
-    if (activeSideTab !== 'markdown') switchSideTab('markdown', { announce: false });
     if (document.body.classList.contains('hide-side-zone')) toggleSideZone(false);
     const hidden = document.body.classList.toggle('hide-files');
     btnFiles?.classList.toggle('is-active', !hidden);
@@ -2825,7 +2905,6 @@
   }
 
   function toggleTocPanel() {
-    if (activeSideTab !== 'markdown') switchSideTab('markdown', { announce: false });
     if (document.body.classList.contains('hide-side-zone')) toggleSideZone(false);
     const hidden = document.body.classList.toggle('hide-toc');
     btnToc?.classList.toggle('is-active', !hidden);
@@ -2858,7 +2937,7 @@
     if (announce) showToast(hidden ? 'Panel lateral oculto' : 'Panel lateral visible');
   }
 
-  const SIDE_TABS = ['markdown', 'clickup', 'calendar', 'mail'];
+  const SIDE_TABS = ['clickup', 'calendar', 'mail'];
   const SIDE_TAB_LABELS = {
     markdown: 'Markdown',
     clickup: 'Clickup',
@@ -2867,7 +2946,7 @@
   };
 
   function normalizeSideTabName(tabName) {
-    return SIDE_TABS.includes(tabName) ? tabName : 'markdown';
+    return SIDE_TABS.includes(tabName) ? tabName : 'clickup';
   }
 
   function switchSideTab(tabName, { focusTab = false, announce = true } = {}) {
@@ -2907,17 +2986,11 @@
       if (focusTab || wasSideZoneFocused) {
         setFocusZone('mail', null, false);
       }
-    } else {
-      if (focusTab || (wasSideZoneFocused && focusZone !== 'files')) {
-        setFocusZone('markdown', focusedMdPaneId, false);
-      }
-      const mp = activeMdPane();
-      if (mp) renderMermaidDiagrams(mp.article);
     }
 
     requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
     scheduleSaveWorkspaceState();
-    if (announce) showToast(`Tab: ${SIDE_TAB_LABELS[nextTab] || 'Markdown'}`);
+    if (announce) showToast(`Tab: ${SIDE_TAB_LABELS[nextTab] || 'Clickup'}`);
   }
 
   function toggleWideMode() {
@@ -3134,6 +3207,7 @@
             ${ibxBadge}
             <span class="mdv-pane-title" data-pane-title>${escapeHtmlAttr(titleText)}</span>
             <span class="mdv-pane-activity-pill" data-pane-activity hidden></span>
+            <button type="button" class="mdv-md-chip" data-pane-md-chip="${id}" hidden></button>
           </div>
           <div class="mdv-pane-bar-right">
             ${setHomeBtn}
@@ -3148,13 +3222,14 @@
       <div class="mdv-pane-bar">
         <div class="mdv-pane-bar-left">
           <span class="mdv-pane-dot"></span>
+          <span class="mdv-md-glyph" aria-hidden="true">MD</span>
           <span class="mdv-pane-title" data-pane-title>${escapeHtmlAttr(titleText)}</span>
         </div>
         <div class="mdv-pane-bar-right">
-          <button type="button" class="mdv-pane-btn${syncScroll ? ' is-active' : ''}" data-pane-sync title="Sincronizar scroll Markdown (Espacio y)">Sync</button>
-          <button type="button" class="mdv-pane-btn" data-pane-action="md-right" data-target-pane="${id}" title="Split MD a la derecha (${sc('Ctrl+Alt+R', '⌘D / ⌘R')})">+|</button>
-          <button type="button" class="mdv-pane-btn" data-pane-action="md-down" data-target-pane="${id}" title="Split MD abajo (${sc('Ctrl+Alt+D', '⌘⇧D / ⌘E')})">+—</button>
-          <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="markdown" title="Cerrar este panel MD (${sc('q', '⌘W o q')})">✕</button>
+          <button type="button" class="mdv-pane-btn" data-md-toc="${id}" title="Índice del documento">Índice ▾</button>
+          <button type="button" class="mdv-pane-btn" data-md-reload="${id}" title="Recargar documento">↻</button>
+          <button type="button" class="mdv-pane-btn" data-md-open="${id}" title="Abrir otro .md (${sc('Alt+M', '⌘O')})">Abrir…</button>
+          <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="markdown" title="Cerrar este panel Markdown (${sc('q', '⌘W o q')})">✕</button>
         </div>
       </div>`;
   }
@@ -4181,6 +4256,7 @@
     let selEnd = null;
     let selColMode = false;
     let hoverLinkRange = null;
+    let searchRows = new Map(); // bufRow -> [{ c0, c1, active }]
     let lastCursorVpRow = -1;
     let lastCursorCol = -1;
     let blinkTimer = null;
@@ -4562,6 +4638,7 @@
         const rowHasLinkHover = Boolean(
           hoverLinkRange && vpRow >= hoverLinkRange.y1 && vpRow <= hoverLinkRange.y2
         );
+        const rowSearch = searchRows.size ? searchRows.get(bufRow) : undefined;
 
         let bgRunColor = '';
         let bgRunStartPx = 0;
@@ -4584,7 +4661,7 @@
           const inv = Boolean(workCell.isInverse());
 
           // Fast-path for plain default-background blank/space cells (70%+ of typical Vim/code buffers)
-          if (!rowHasSelection && !isCursorCell && !rowHasLinkHover && bgMode === 0 && !inv) {
+          if (!rowHasSelection && !rowSearch && !isCursorCell && !rowHasLinkHover && bgMode === 0 && !inv) {
             const rawChars = workCell.isInvisible() ? '' : workCell.getChars();
             if (
               (!rawChars || rawChars === ' ') &&
@@ -4647,6 +4724,23 @@
           if (selected) {
             cellBg = selBg;
             if (selFg) cellFg = selFg;
+          }
+          if (rowSearch) {
+            let sm = 0;
+            for (let si = 0; si < rowSearch.length; si++) {
+              const r = rowSearch[si];
+              if (col >= r.c0 && col <= r.c1) {
+                sm = r.active ? 2 : 1;
+                if (r.active) break;
+              }
+            }
+            if (sm === 2) {
+              cellBg = '#ff9e3b';
+              cellFg = '#1a1b26';
+            } else if (sm === 1) {
+              cellBg = 'rgba(224, 175, 104, 0.55)';
+              cellFg = '#ffffff';
+            }
           }
           if (isBlockCursorActive) {
             cellBg = colors.cursor?.css || '#7aa2f7';
@@ -4857,6 +4951,26 @@
         const vpRow = bufferService.buffer.ybase + bufferService.buffer.y - bufferService.buffer.ydisp;
         if (vpRow >= 0) fireRedraw(vpRow, vpRow);
       },
+      setSearchHighlights(matches, activeIdx) {
+        const next = new Map();
+        if (Array.isArray(matches)) {
+          matches.forEach((m, i) => {
+            const active = i === activeIdx;
+            for (let r = m.start.row; r <= m.end.row; r++) {
+              const c0 = r === m.start.row ? m.start.col : 0;
+              const c1 = r === m.end.row ? m.end.col : 9999;
+              let arr = next.get(r);
+              if (!arr) {
+                arr = [];
+                next.set(r, arr);
+              }
+              arr.push({ c0, c1, active });
+            }
+          });
+        }
+        searchRows = next;
+        fireRedraw(0, bufferService.rows - 1);
+      },
       handleSelectionChanged(start, end, columnSelectMode) {
         selStart = start || null;
         selEnd = end || null;
@@ -4915,6 +5029,71 @@
     core._renderService.setRenderer(renderer);
     syncBlinkTimer();
     return renderer;
+  }
+
+  // =========================================================================
+  // TERMINAL SEARCH (Ctrl+Shift+F): pure buffer search + per-pane floating bar
+  // =========================================================================
+  function searchTerminalBuffer(buf, query, { caseSensitive = false, regex = false, maxMatches = 5000 } = {}) {
+    const matches = [];
+    if (!query) return { matches };
+    let re;
+    try {
+      const src = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      re = new RegExp(src, caseSensitive ? 'g' : 'gi');
+    } catch {
+      return { matches, error: 'Expresión regular inválida' };
+    }
+    const nullCell = typeof buf.getNullCell === 'function' ? buf.getNullCell() : null;
+    let row = 0;
+    while (row < buf.length && matches.length < maxMatches) {
+      let text = '';
+      const colMap = [];
+      do {
+        const line = buf.getLine(row);
+        if (line) {
+          if (nullCell && typeof line.getCell === 'function') {
+            for (let c = 0; c < line.length; c++) {
+              const cell = line.getCell(c, nullCell);
+              if (!cell) break;
+              const w = cell.getWidth();
+              if (w === 0) continue;
+              const ch = cell.getChars() || ' ';
+              for (let u = 0; u < ch.length; u++) {
+                colMap.push({ row, col: c, endCol: c + Math.max(1, w) - 1 });
+              }
+              text += ch;
+            }
+          } else {
+            const s = line.translateToString(true);
+            for (let c = 0; c < s.length; c++) colMap.push({ row, col: c, endCol: c });
+            text += s;
+          }
+        }
+        row++;
+      } while (row < buf.length && buf.getLine(row)?.isWrapped);
+      // trim trailing blanks of the logical line
+      let end = text.length;
+      while (end > 0 && text[end - 1] === ' ') end--;
+      const logical = text.slice(0, end);
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(logical)) && matches.length < maxMatches) {
+        if (m[0].length === 0) {
+          re.lastIndex++;
+          continue;
+        }
+        const a = colMap[m.index];
+        const b = colMap[m.index + m[0].length - 1];
+        if (a && b) {
+          matches.push({
+            start: { row: a.row, col: a.col },
+            end: { row: b.row, col: b.endCol }
+          });
+        }
+      }
+    }
+    return { matches };
   }
 
   async function copyTextToClipboard(text) {
@@ -5097,6 +5276,7 @@
     const taskPromptEl = section.querySelector('[data-pane-task-prompt]');
     const titleEl = section.querySelector('[data-pane-title]');
     const activityPillEl = section.querySelector('[data-pane-activity]');
+    const mdChipEl = section.querySelector('[data-pane-md-chip]');
     const wslBadgeEl = section.querySelector('[data-pane-wsl-badge]');
     const ibxBadgeEl = section.querySelector('[data-pane-ibx-badge]');
     let wtSlotEl = section.querySelector('[data-pane-wt-slot]');
@@ -5510,6 +5690,200 @@
       }
     };
 
+    const termSearch = (() => {
+      const st = {
+        query: '',
+        caseSensitive: false,
+        regex: false,
+        matches: [],
+        active: -1,
+        error: '',
+        timer: 0,
+        writeTimer: 0,
+        bar: null,
+        input: null,
+        counter: null,
+        unsub: null
+      };
+
+      const centerOn = (m) => {
+        if (!term || !m) return;
+        try {
+          const top = term.buffer.active.viewportY;
+          if (m.start.row < top || m.start.row >= top + term.rows) {
+            term.scrollToLine(Math.max(0, m.start.row - Math.floor(term.rows / 2)));
+          }
+        } catch {}
+      };
+
+      const paint = () => {
+        fastRenderer?.setSearchHighlights?.(st.matches, st.active);
+        if (!st.counter) return;
+        st.bar?.classList.toggle('is-error', Boolean(st.error));
+        st.bar?.classList.toggle('is-nomatch', Boolean(st.query) && !st.error && st.matches.length === 0);
+        if (st.error) {
+          st.counter.textContent = st.error;
+        } else if (!st.query) {
+          st.counter.textContent = '';
+        } else if (st.matches.length === 0) {
+          st.counter.textContent = '0/0';
+        } else {
+          st.counter.textContent = `${st.active + 1}/${st.matches.length}${st.matches.length >= 5000 ? '+' : ''}`;
+        }
+      };
+
+      const run = ({ keepActive = false } = {}) => {
+        if (!term) return;
+        const prev = keepActive && st.active >= 0 ? st.matches[st.active] : null;
+        const res = searchTerminalBuffer(term.buffer.active, st.query, {
+          caseSensitive: st.caseSensitive,
+          regex: st.regex
+        });
+        st.error = res.error || '';
+        if (st.error) {
+          paint();
+          return;
+        }
+        st.matches = res.matches;
+        if (!st.matches.length) {
+          st.active = -1;
+        } else if (prev) {
+          const same = st.matches.findIndex(
+            (m) => m.start.row === prev.start.row && m.start.col === prev.start.col
+          );
+          st.active = same >= 0 ? same : Math.min(st.active, st.matches.length - 1);
+        } else {
+          const top = term.buffer.active.viewportY;
+          const first = st.matches.findIndex((m) => m.start.row >= top);
+          st.active = first >= 0 ? first : 0;
+          centerOn(st.matches[st.active]);
+        }
+        paint();
+      };
+
+      const step = (dir) => {
+        if (!st.matches.length) return;
+        st.active = (st.active + dir + st.matches.length) % st.matches.length;
+        centerOn(st.matches[st.active]);
+        paint();
+      };
+
+      const schedule = (opts) => {
+        clearTimeout(st.timer);
+        st.timer = setTimeout(() => run(opts), 120);
+      };
+
+      const ensureBar = () => {
+        if (st.bar) return;
+        const bar = document.createElement('div');
+        bar.className = 'mdv-term-search';
+        bar.hidden = true;
+        bar.innerHTML = `
+          <input type="text" class="mdv-term-search-input" placeholder="Buscar en terminal..." spellcheck="false" autocomplete="off" />
+          <span class="mdv-term-search-count"></span>
+          <button type="button" class="mdv-term-search-btn" data-ts="prev" title="Anterior (Shift+Enter)">\u2191</button>
+          <button type="button" class="mdv-term-search-btn" data-ts="next" title="Siguiente (Enter)">\u2193</button>
+          <button type="button" class="mdv-term-search-btn" data-ts="case" title="Distinguir may\u00fasculas (Alt+C)">aA</button>
+          <button type="button" class="mdv-term-search-btn" data-ts="regex" title="Expresi\u00f3n regular (Alt+R)">.*</button>
+          <button type="button" class="mdv-term-search-btn" data-ts="close" title="Cerrar (Esc)">\u2715</button>`;
+        st.bar = bar;
+        st.input = bar.querySelector('input');
+        st.counter = bar.querySelector('.mdv-term-search-count');
+        wrapEl.appendChild(bar);
+
+        const toggleOpt = (key, btnKey) => {
+          st[key] = !st[key];
+          bar.querySelector(`[data-ts="${btnKey}"]`)?.classList.toggle('is-active', st[key]);
+          run();
+        };
+        st.input.addEventListener('input', () => {
+          st.query = st.input.value;
+          schedule();
+        });
+        st.input.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            if (st.timer) {
+              clearTimeout(st.timer);
+              st.timer = 0;
+              run();
+            } else {
+              step(e.shiftKey ? -1 : 1);
+            }
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            api.close();
+          } else if (e.altKey && (e.code === 'KeyC' || e.key.toLowerCase() === 'c')) {
+            e.preventDefault();
+            toggleOpt('caseSensitive', 'case');
+          } else if (e.altKey && (e.code === 'KeyR' || e.key.toLowerCase() === 'r')) {
+            e.preventDefault();
+            toggleOpt('regex', 'regex');
+          } else if (
+            e.shiftKey &&
+            (e.code === 'KeyF' || e.key.toLowerCase() === 'f') &&
+            (isMacPlatform ? e.metaKey : e.ctrlKey)
+          ) {
+            e.preventDefault();
+            st.input.select();
+          }
+        });
+        bar.addEventListener('mousedown', (e) => {
+          if (!e.target.closest('input')) e.preventDefault();
+        });
+        bar.addEventListener('click', (e) => {
+          const b = e.target.closest('[data-ts]');
+          if (!b) return;
+          const k = b.getAttribute('data-ts');
+          if (k === 'next') step(1);
+          else if (k === 'prev') step(-1);
+          else if (k === 'case') toggleOpt('caseSensitive', 'case');
+          else if (k === 'regex') toggleOpt('regex', 'regex');
+          else if (k === 'close') api.close();
+        });
+      };
+
+      const api = {
+        open() {
+          if (disposed || !term || pane.isHidden) return;
+          ensureBar();
+          const sel = term.hasSelection?.() ? term.getSelection() : '';
+          if (sel && !sel.includes('\n') && sel.length <= 200) {
+            st.query = sel;
+            st.input.value = sel;
+          }
+          st.bar.hidden = false;
+          if (!st.unsub && term.onWriteParsed) {
+            st.unsub = term.onWriteParsed(() => {
+              if (st.bar?.hidden || !st.query) return;
+              clearTimeout(st.writeTimer);
+              st.writeTimer = setTimeout(() => run({ keepActive: true }), 300);
+            });
+          }
+          st.input.focus();
+          st.input.select();
+          if (st.query) run();
+        },
+        close() {
+          clearTimeout(st.timer);
+          clearTimeout(st.writeTimer);
+          st.timer = 0;
+          if (st.bar) st.bar.hidden = true;
+          st.matches = [];
+          st.active = -1;
+          fastRenderer?.setSearchHighlights?.([], -1);
+          try {
+            st.unsub?.dispose?.();
+          } catch {}
+          st.unsub = null;
+          if (!pane.isHidden) term?.focus?.();
+        },
+        isOpen: () => Boolean(st.bar && !st.bar.hidden)
+      };
+      return api;
+    })();
+
     const initialLiveCwd = effectiveIbx
       ? `instabox://${effectiveIbx}${effectiveRemoteCwd === '~' ? '/~' : effectiveRemoteCwd.startsWith('~/') ? `/${effectiveRemoteCwd}` : effectiveRemoteCwd}`
       : targetCwd;
@@ -5541,6 +5915,8 @@
       dismissedTaskKeys: new Set(),
       pendingTaskOffer: null,
       activityPillEl,
+      mdChipEl,
+      mdAct: null,
       wslBadgeEl,
       ibxBadgeEl,
       wtSlotEl,
@@ -5695,6 +6071,12 @@
           }
         }
       },
+      openSearch() {
+        termSearch.open();
+      },
+      closeSearch() {
+        termSearch.close();
+      },
       fitTerminal(forceSend = false, { repaint = false } = {}) {
         if (disposed || pane.isHidden || !term || !fitAddon || !mountEl.isConnected) return;
         if (mountEl.clientWidth < 20 || mountEl.clientHeight < 20) return;
@@ -5732,6 +6114,7 @@
           try { fastRenderer = attachFastCanvasRenderer(term); } catch {}
         }
         registerTerminalLinkProvider(term);
+        registerTerminalMdPathProvider(term, () => pane);
 
         // Right-click in terminal: copy active selection (and clear it), or paste clipboard when nothing is selected
         let pendingRightClickSelection = '';
@@ -5803,6 +6186,19 @@
         // Pass app-level spatial & split shortcuts cleanly out of xterm
         term.attachCustomKeyEventHandler((ev) => {
           if (isBrowserPickerOpen()) return false;
+          const isSearchCombo =
+            ev.shiftKey &&
+            !ev.altKey &&
+            (ev.code === 'KeyF' || ev.key === 'F' || ev.key === 'f') &&
+            (isMacPlatform ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey);
+          if (isSearchCombo) {
+            if (ev.type === 'keydown') {
+              ev.preventDefault();
+              ev.stopPropagation();
+              pane.openSearch();
+            }
+            return false;
+          }
           const isAltGraph = Boolean(ev.getModifierState && ev.getModifierState('AltGraph'));
           if (!ev.altKey && !ev.ctrlKey && !ev.metaKey && !isAltGraph) {
             return true;
@@ -5920,7 +6316,7 @@
                     'Digit1',
                     'Digit2',
                     'Digit3',
-                    'Digit4',
+                    'KeyO',
                     'KeyB',
                     'KeyL',
                     'KeyP',
@@ -5981,7 +6377,7 @@
             !ev.shiftKey &&
             !ev.metaKey &&
             !isAltGraph &&
-            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'KeyB'].includes(ev.code)
+            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'Digit3', 'KeyM', 'KeyB'].includes(ev.code)
           ) {
             return false;
           }
@@ -6626,26 +7022,75 @@
     return branch;
   }
 
-  // Split inside Markdown Tab
+  // v2.8: los paneles Markdown son hojas del mismo árbol de splits que las terminales.
+  function placeMarkdownPane(newPane, targetPane, direction = null) {
+    clearZoomedTerminalPane({ fit: false });
+    newPane.el.style.flex = '1 1 100%';
+    if (!termRootTree) {
+      termRootTree = newPane;
+      termZoneEl.appendChild(newPane.el);
+      return;
+    }
+    const target = targetPane || activeTermPane() || firstLeafPane(termRootTree);
+    if (!target) {
+      termRootTree = newPane;
+      termZoneEl.appendChild(newPane.el);
+      return;
+    }
+    const rect = target.el.getBoundingClientRect();
+    const dir = direction || (rect.width >= 900 ? 'vertical' : 'horizontal');
+    const branch = createBranchAround(target, newPane, dir);
+    termRootTree = replaceTreeNode(termRootTree, target.id, branch);
+  }
+
+  // Abre un .md junto a una terminal (reutiliza el panel Markdown visible salvo forceNew).
+  async function openMarkdownBeside(termPaneId, filePath, { forceNew = false, direction = null, focus = true } = {}) {
+    const file = filePath || initCfg.currentFile || '';
+    let pane = forceNew ? null : activeMdPane();
+    if (!pane) {
+      const refTerm = termPanes.get(termPaneId);
+      const target = refTerm && !refTerm.isHidden ? refTerm : activeTermPane();
+      pane = createMarkdownPane({
+        filePath: file,
+        relPath: file ? file.split(/[\\/]/).pop() : 'Markdown'
+      });
+      placeMarkdownPane(pane, target, direction);
+      updateZoneCounts();
+      requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
+      setTimeout(() => fitAllTerminals(false, { repaint: true }), 80);
+    }
+    const loaded = await loadDocumentInPane(pane.id, file, { preserveScroll: false });
+    if (loaded === false && !pane.filePath) {
+      showToast(`No se pudo abrir ${file ? file.split(/[\\/]/).pop() : 'el documento'}`);
+      closeMarkdownPane(pane.id);
+      return null;
+    }
+    if (focus) setFocusZone('markdown', pane.id, false);
+    scheduleSaveWorkspaceState();
+    return pane;
+  }
+
+  // Duplica un panel Markdown en un split (o abre uno nuevo junto a la terminal si no hay ninguno).
   async function splitMarkdownPane(targetId, direction = 'vertical', filePath = null) {
-    if (activeSideTab !== 'markdown') switchSideTab('markdown', { announce: false });
-    if (document.body.classList.contains('hide-side-zone')) toggleSideZone(false);
     const targetPane = mdPanes.get(targetId) || activeMdPane();
-    if (!targetPane) return null;
+    if (!targetPane) {
+      return openMarkdownBeside(focusedTermPaneId, filePath || '', { forceNew: true, direction });
+    }
     const fileToOpen = filePath ?? targetPane.filePath ?? initCfg.currentFile ?? '';
     const newPane = createMarkdownPane({
       filePath: fileToOpen,
-      relPath: fileToOpen ? fileToOpen.split('/').pop() : 'Markdown'
+      relPath: fileToOpen ? fileToOpen.split(/[\\/]/).pop() : 'Markdown'
     });
-    const branch = createBranchAround(targetPane, newPane, direction);
-    mdRootTree = replaceTreeNode(mdRootTree, targetPane.id, branch);
+    placeMarkdownPane(newPane, targetPane, direction);
     updateZoneCounts();
+    requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
 
     await loadDocumentInPane(newPane.id, fileToOpen, { preserveScroll: false });
     if (!filePath) {
       newPane.scroller.scrollTop = targetPane.scroller.scrollTop;
     }
     setFocusZone('markdown', newPane.id, false);
+    scheduleSaveWorkspaceState();
     showToast(direction === 'vertical' ? 'MD Split Right' : 'MD Split Down');
     return newPane;
   }
@@ -6685,7 +7130,7 @@
       termZoneEl.appendChild(pane.el);
       return;
     }
-    const target = activeTermPane() || firstLeafPane(termRootTree);
+    const target = activeTermPane() || firstTermLeaf(termRootTree) || firstLeafPane(termRootTree);
     if (!target) {
       termRootTree = pane;
       termZoneEl.appendChild(pane.el);
@@ -6712,7 +7157,7 @@
     termParkEl?.appendChild(pane.el);
 
     if (focusedTermPaneId === paneId) {
-      const next = firstLeafPane(sibling) || firstLeafPane(termRootTree);
+      const next = firstTermLeaf(sibling) || firstTermLeaf(termRootTree);
       focusedTermPaneId = next ? next.id : null;
       if (focusZone === 'terminal' && next) {
         setFocusZone('terminal', next.id, false);
@@ -7264,41 +7709,61 @@
     return newPane;
   }
 
+  function closeMarkdownTocPopovers() {
+    document.querySelectorAll('.mdv-md-toc-pop').forEach((el) => el.remove());
+  }
+
+  function toggleMarkdownTocPopover(paneId) {
+    const mp = mdPanes.get(paneId);
+    if (!mp) return;
+    const existing = mp.section.querySelector('.mdv-md-toc-pop');
+    closeMarkdownTocPopovers();
+    if (existing) return;
+    const items = mp.toc || [];
+    const pop = document.createElement('div');
+    pop.className = 'mdv-md-toc-pop';
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'mdv-md-toc-empty';
+      empty.textContent = 'Sin encabezados';
+      pop.appendChild(empty);
+    }
+    const decoder = document.createElement('div');
+    for (const it of items) {
+      decoder.innerHTML = String(it.text || '');
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `mdv-md-toc-item mdv-toc-level-${Number(it.level) || 1}`;
+      b.setAttribute('data-md-toc-item', String(it.id || ''));
+      b.textContent = decoder.textContent || '';
+      pop.appendChild(b);
+    }
+    mp.section.appendChild(pop);
+  }
+
   function closeMarkdownPane(paneId) {
     const pane = mdPanes.get(paneId);
     if (!pane) return;
-    if (mdPanes.size <= 1) {
-      setFocusZone('terminal', focusedTermPaneId);
-      return;
-    }
-    const parentBranch = findParentBranch(mdRootTree, pane);
-    if (!parentBranch) return;
-    const sibling = parentBranch.first === pane ? parentBranch.second : parentBranch.first;
-    sibling.el.style.flex = parentBranch.el.style.flex || '1 1 100%';
-    parentBranch.el.replaceWith(sibling.el);
-
-    const grandParent = findParentBranch(mdRootTree, parentBranch);
-    if (!grandParent) {
-      mdRootTree = sibling;
-      sibling.el.style.flex = '1 1 100%';
-    } else {
-      if (grandParent.first === parentBranch) grandParent.first = sibling;
-      else grandParent.second = sibling;
-      applyBranchSizes(grandParent);
-    }
+    const sibling = detachPaneFromTermTree(pane);
     pane.dispose?.();
     mdPanes.delete(paneId);
-    updateZoneCounts();
-
     if (focusedMdPaneId === paneId) {
-      const next = firstLeafPane(sibling) || firstLeafPane(mdRootTree);
-      if (next) {
-        focusedMdPaneId = next.id;
-        if (focusZone === 'markdown') setFocusZone('markdown', next.id, false);
+      focusedMdPaneId = mdPanes.keys().next().value || null;
+    }
+    updateZoneCounts();
+    updateFileTreeMarkers();
+
+    if (focusZone === 'markdown') {
+      if (focusedMdPaneId) {
+        setFocusZone('markdown', focusedMdPaneId, false);
+      } else {
+        const next = firstTermLeaf(sibling) || activeTermPane();
+        if (next) setFocusZone('terminal', next.id, false);
       }
     }
-    updateFileTreeMarkers();
-    showToast('Panel MD cerrado');
+    requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
+    scheduleSaveWorkspaceState();
+    showToast('Panel Markdown cerrado');
   }
 
   function closeTerminalPane(paneId) {
@@ -7337,12 +7802,16 @@
 
     if (termPanes.size === 0) {
       const fresh = createTerminalPane();
-      termRootTree = fresh;
-      termZoneEl.appendChild(fresh.el);
+      if (termRootTree) {
+        attachPaneToTermTree(fresh, 'vertical');
+      } else {
+        termRootTree = fresh;
+        termZoneEl.appendChild(fresh.el);
+      }
       focusedTermPaneId = fresh.id;
       fresh.boot();
     } else if (focusedTermPaneId === paneId) {
-      const next = firstLeafPane(sibling) || firstLeafPane(termRootTree);
+      const next = firstTermLeaf(sibling) || firstTermLeaf(termRootTree);
       focusedTermPaneId = next ? next.id : null;
       if (focusZone === 'terminal' && next) setFocusZone('terminal', next.id, false);
     }
@@ -7519,6 +7988,7 @@
   }
 
   function setFocusZone(zone, targetPaneId = null, announce = true) {
+    if (zone === 'files') zone = 'terminal'; // v2.8: ya no existe el árbol de archivos lateral
     focusZone = zone;
 
     // Clear previous focus visuals
@@ -7604,8 +8074,7 @@
       return;
     }
 
-    if (zone === 'files') {
-      if (activeSideTab !== 'markdown') switchSideTab('markdown', { announce: false });
+    if (zone === 'files' && false) {
       if (document.body.classList.contains('hide-files')) {
         document.body.classList.remove('hide-files');
         btnFiles?.classList.add('is-active');
@@ -7622,7 +8091,6 @@
     }
 
     if (zone === 'markdown') {
-      if (activeSideTab !== 'markdown') switchSideTab('markdown', { announce: false });
       if (document.activeElement?.closest('.xterm')) document.activeElement.blur();
       const mp = mdPanes.get(targetPaneId) || activeMdPane();
       if (!mp) return;
@@ -7642,7 +8110,7 @@
   }
 
   function findNeighborInMap(curPane, paneMap, dir) {
-    if (paneMap === termPanes && zoomedTermPaneId) return null;
+    if (paneMap !== mdPanes && zoomedTermPaneId) return null;
     const curRect = curPane.section.getBoundingClientRect();
     let best = null;
     let bestDist = Infinity;
@@ -7719,39 +8187,33 @@
       document.activeElement.blur();
     }
 
-    // Left (Principal): Terminal Zone -> Right: Side Tab Panel [Markdown | Clickup]
+    // Zona principal (terminales + paneles Markdown) -> derecha: panel lateral [Clickup | Calendar | Mail]
+    const focusSideZone = () => {
+      if (document.body.classList.contains('hide-side-zone')) {
+        toggleSideZone(false);
+      }
+      setFocusZone(SIDE_TABS.includes(activeSideTab) ? activeSideTab : 'clickup');
+    };
     if (focusZone === 'terminal') {
       const curTerm = activeTermPane();
       if (!curTerm) return;
-      const neighborTerm = findNeighborInMap(curTerm, termPanes, dir);
-      if (neighborTerm) {
-        setFocusZone('terminal', neighborTerm.id);
+      const neighbor = findNeighborInMap(curTerm, treePaneMap(), dir);
+      if (neighbor) {
+        if (neighbor.kind === 'markdown') setFocusZone('markdown', neighbor.id);
+        else setFocusZone('terminal', neighbor.id);
         return;
       }
-      if (dir === 'right') {
-        if (document.body.classList.contains('hide-side-zone')) {
-          toggleSideZone(false);
-        }
-        if (activeSideTab === 'clickup') {
-          setFocusZone('clickup');
-        } else if (activeSideTab === 'calendar') {
-          setFocusZone('calendar');
-        } else if (activeSideTab === 'mail') {
-          setFocusZone('mail');
-        } else if (!document.body.classList.contains('hide-files')) {
-          setFocusZone('files');
-        } else {
-          const targetMd = pickEdgePane(mdPanes, 'leftmost', curTerm.section.getBoundingClientRect()) || activeMdPane();
-          if (targetMd) setFocusZone('markdown', targetMd.id);
-        }
-      }
+      if (dir === 'right') focusSideZone();
       return;
     }
 
     if (focusZone === 'clickup' || focusZone === 'calendar' || focusZone === 'mail') {
       if (dir === 'left') {
-        const targetTerm = pickEdgePane(termPanes, 'rightmost') || activeTermPane();
-        if (targetTerm) setFocusZone('terminal', targetTerm.id);
+        const targetEdge = pickEdgePane(treePaneMap(), 'rightmost') || activeTermPane();
+        if (targetEdge) {
+          if (targetEdge.kind === 'markdown') setFocusZone('markdown', targetEdge.id);
+          else setFocusZone('terminal', targetEdge.id);
+        }
       } else if (dir === 'right') {
         const curIdx = SIDE_TABS.indexOf(activeSideTab);
         const nextTab = SIDE_TABS[(curIdx + 1) % SIDE_TABS.length];
@@ -7768,39 +8230,16 @@
       return;
     }
 
-    if (focusZone === 'files') {
-      if (dir === 'left') {
-        const targetTerm = pickEdgePane(termPanes, 'rightmost') || activeTermPane();
-        if (targetTerm) setFocusZone('terminal', targetTerm.id);
-      } else if (dir === 'right') {
-        const targetMd = pickEdgePane(mdPanes, 'leftmost') || activeMdPane();
-        if (targetMd) setFocusZone('markdown', targetMd.id);
-      } else if (dir === 'down') {
-        moveTreeCursor(1);
-      } else if (dir === 'up') {
-        moveTreeCursor(-1);
-      }
-      return;
-    }
-
     if (focusZone === 'markdown') {
       const curMd = activeMdPane();
       if (!curMd) return;
-      const neighborMd = findNeighborInMap(curMd, mdPanes, dir);
-      if (neighborMd) {
-        setFocusZone('markdown', neighborMd.id);
+      const neighbor = findNeighborInMap(curMd, treePaneMap(), dir);
+      if (neighbor) {
+        if (neighbor.kind === 'markdown') setFocusZone('markdown', neighbor.id);
+        else setFocusZone('terminal', neighbor.id);
         return;
       }
-      if (dir === 'left') {
-        if (!document.body.classList.contains('hide-files')) {
-          setFocusZone('files');
-        } else {
-          const targetTerm = pickEdgePane(termPanes, 'rightmost', curMd.section.getBoundingClientRect()) || activeTermPane();
-          if (targetTerm) setFocusZone('terminal', targetTerm.id);
-        }
-      } else if (dir === 'right') {
-        switchSideTab('clickup', { focusTab: true });
-      }
+      if (dir === 'right') focusSideZone();
     }
   }
 
@@ -8779,22 +9218,26 @@
             <div class="mdv-help-row"><span>Inicio / fin de línea en terminal</span><span><kbd class="mdv-kbd">⌘←</kbd> / <kbd class="mdv-kbd">⌘→</kbd></span></div>
             <div class="mdv-help-row"><span>Palabra ant./sig. · Borrar línea/pal.</span><span><kbd class="mdv-kbd">⌥←/→</kbd> · <kbd class="mdv-kbd">⌘⌫</kbd>/<kbd class="mdv-kbd">⌥⌫</kbd></span></div>
             <div class="mdv-help-row"><span>Moverse entre paneles y zonas</span><span><kbd class="mdv-kbd">⌘[</kbd>/<kbd class="mdv-kbd">⌘]</kbd> o <kbd class="mdv-kbd">⌘⌥ + Flechas</kbd></span></div>
-            <div class="mdv-help-row"><span>Cambiar tab Markdown / Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">⌘1</kbd> · <kbd class="mdv-kbd">⌘2</kbd> · <kbd class="mdv-kbd">⌘3</kbd> · <kbd class="mdv-kbd">⌘4</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">⌘1</kbd> · <kbd class="mdv-kbd">⌘2</kbd> · <kbd class="mdv-kbd">⌘3</kbd></span></div>
+            <div class="mdv-help-row"><span>Abrir un .md junto a la terminal</span><span><kbd class="mdv-kbd">⌘O</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">⌘B</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar Home · Preferencias</span><span><kbd class="mdv-kbd">⌘L</kbd> · <kbd class="mdv-kbd">⌘,</kbd></span></div>
             <div class="mdv-help-row"><span>Split Derecha / Abajo (zona actual)</span><span><kbd class="mdv-kbd">⌘D</kbd> (<kbd class="mdv-kbd">⌘R</kbd>) / <kbd class="mdv-kbd">⌘⇧D</kbd> (<kbd class="mdv-kbd">⌘E</kbd>)</span></div>
             <div class="mdv-help-row"><span>Nuevo Split Terminal · Maximizar</span><span><kbd class="mdv-kbd">⌘T</kbd> / <kbd class="mdv-kbd">⌘⇧T</kbd> · <kbd class="mdv-kbd">⌘⏎</kbd></span></div>
+            <div class="mdv-help-row"><span>Buscar en la terminal</span><span><kbd class="mdv-kbd">⌘⇧F</kbd></span></div>
             <div class="mdv-help-row"><span>Cerrar panel/terminal · Copiar/Pegar</span><span><kbd class="mdv-kbd">⌘W</kbd> · <kbd class="mdv-kbd">⌘C</kbd>/<kbd class="mdv-kbd">⌘V</kbd></span></div>
           </div>`
       : `
           <div class="mdv-help-section">
             <h4>Terminales y Tabs</h4>
             <div class="mdv-help-row"><span>Moverse entre paneles y pestañas</span><span><kbd class="mdv-kbd">Alt + ← / ↓ / ↑ / →</kbd></span></div>
-            <div class="mdv-help-row"><span>Cambiar tab MD / Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">Alt+1..4</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">Alt+1..3</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
+            <div class="mdv-help-row"><span>Abrir un .md junto a la terminal</span><span><kbd class="mdv-kbd">Alt+M</kbd> (<kbd class="mdv-kbd">Ctrl+P</kbd> fuera de la terminal)</span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">Alt+B</kbd></span></div>
             <div class="mdv-help-row"><span>Split Right / Down en zona actual</span><span><kbd class="mdv-kbd">Ctrl+Alt+R</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+D</kbd></span></div>
             <div class="mdv-help-row"><span>Forzar nuevo Split Terminal</span><span><kbd class="mdv-kbd">Alt+Shift+R</kbd> / <kbd class="mdv-kbd">Alt+Shift+D</kbd></span></div>
             <div class="mdv-help-row"><span>Maximizar / restaurar terminal</span><span><kbd class="mdv-kbd">Ctrl+Shift+X</kbd></span></div>
+            <div class="mdv-help-row"><span>Buscar en la terminal</span><span><kbd class="mdv-kbd">Ctrl+Shift+F</kbd></span></div>
             <div class="mdv-help-row"><span>Cerrar terminal en foco</span><span><kbd class="mdv-kbd">Ctrl+Shift+W</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+W</kbd></span></div>
             <div class="mdv-help-row"><span>Copiar selección / Pegar</span><span><kbd class="mdv-kbd">Clic derecho</kbd> · <kbd class="mdv-kbd">Ctrl+Shift+C/V</kbd></span></div>
           </div>`;
@@ -8802,14 +9245,14 @@
     modalBodyEl.innerHTML = `
       <div data-help-sheet>
         <h3 class="mdv-help-title">
-          <span>Atajos: Terminales (Principal) | Panel Lateral [Markdown · Clickup]</span>
+          <span>Atajos: Terminales y Markdown (Principal) | Panel Lateral [Clickup · Calendar · Mail]</span>
           <span class="mdv-kbd">Esc / ${sc('?', '⌘/ o ?')}</span>
         </h3>
         <div class="mdv-help-grid">
           ${termShortcutsHtml}
           <div class="mdv-help-section">
-            <h4>Tab Markdown (Archivos y Lectura)</h4>
-            <div class="mdv-help-row"><span>Árbol de archivos / Filtro rápido</span><span><kbd class="mdv-kbd">e</kbd> / <kbd class="mdv-kbd">${sc('Ctrl+P', '⌘P')}</kbd></span></div>
+            <h4>Panel Markdown (junto a las terminales)</h4>
+            <div class="mdv-help-row"><span>Abrir .md · chip de la terminal · ruta clicable</span><span><kbd class="mdv-kbd">${sc('Alt+M', '⌘O')}</kbd></span></div>
             <div class="mdv-help-row"><span>Bajar / Subir · Media pág.</span><span><kbd class="mdv-kbd">j</kbd>/<kbd class="mdv-kbd">k</kbd> · <kbd class="mdv-kbd">d</kbd>/<kbd class="mdv-kbd">u</kbd></span></div>
             <div class="mdv-help-row"><span>Inicio / Final · Secciones</span><span><kbd class="mdv-kbd">gg</kbd>/<kbd class="mdv-kbd">G</kbd> · <kbd class="mdv-kbd">]]</kbd>/<kbd class="mdv-kbd">[[</kbd></span></div>
             <div class="mdv-help-row"><span>Buscar / Índice / Ancho / Tema</span><span><kbd class="mdv-kbd">${sc('/', '⌘F o /')}</kbd> · <kbd class="mdv-kbd">t</kbd> · <kbd class="mdv-kbd">w</kbd> · <kbd class="mdv-kbd">c</kbd></span></div>
@@ -9090,6 +9533,58 @@
       return;
     }
 
+    const mdChipBtn = e.target.closest('[data-pane-md-chip]');
+    if (mdChipBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const pid = mdChipBtn.getAttribute('data-pane-md-chip');
+      const path = mdChipBtn.getAttribute('data-md-path');
+      const tp = termPanes.get(pid);
+      if (path) {
+        const it = tp?.mdAct?.items?.find((x) => x.path === path);
+        if (it) it.opened = true;
+        syncPaneMdChip(tp);
+        await openMarkdownBeside(pid, path, { forceNew: e.shiftKey });
+      }
+      return;
+    }
+    const mdTocBtn = e.target.closest('[data-md-toc]');
+    if (mdTocBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleMarkdownTocPopover(mdTocBtn.getAttribute('data-md-toc'));
+      return;
+    }
+    const mdReloadBtn = e.target.closest('[data-md-reload]');
+    if (mdReloadBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const mp = mdPanes.get(mdReloadBtn.getAttribute('data-md-reload'));
+      if (mp) await loadDocumentInPane(mp.id, mp.filePath, { preserveScroll: true, isLiveReload: true });
+      return;
+    }
+    const mdOpenBtn = e.target.closest('[data-md-open]');
+    if (mdOpenBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openMarkdownQuickPicker();
+      return;
+    }
+    const mdPopItem = e.target.closest('[data-md-toc-item]');
+    if (mdPopItem) {
+      e.preventDefault();
+      e.stopPropagation();
+      const host = mdPopItem.closest('[data-pane-kind="markdown"]');
+      const mp = host ? mdPanes.get(host.getAttribute('data-pane-id')) : null;
+      const hid = mdPopItem.getAttribute('data-md-toc-item');
+      if (mp && hid) {
+        mp.article.querySelector(`#${CSS.escape(hid)}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      closeMarkdownTocPopovers();
+      return;
+    }
+    if (!e.target.closest('.mdv-md-toc-pop')) closeMarkdownTocPopovers();
+
     const paneActionBtn = e.target.closest('[data-pane-action]');
     if (paneActionBtn) {
       const action = paneActionBtn.getAttribute('data-pane-action');
@@ -9192,10 +9687,11 @@
       const url = new URL(mdLink.href, window.location.origin);
       const targetFile = url.searchParams.get('file');
       if (targetFile) {
+        const hostPaneId = mdLink.closest('[data-pane-kind="markdown"]')?.getAttribute('data-pane-id');
         if (e.altKey || e.shiftKey) {
-          await splitMarkdownPane(focusedMdPaneId, 'vertical', targetFile);
+          await splitMarkdownPane(hostPaneId || focusedMdPaneId, 'vertical', targetFile);
         } else {
-          const mp = activeMdPane();
+          const mp = (hostPaneId && mdPanes.get(hostPaneId)) || activeMdPane();
           if (mp) {
             await loadDocumentInPane(mp.id, targetFile, { pushState: true, hash: url.hash });
             setFocusZone('markdown', mp.id, false);
@@ -9394,7 +9890,7 @@
             e.stopPropagation();
             resetVimPending();
             if (e.shiftKey) {
-              const nextTab = activeSideTab === 'clickup' ? 'markdown' : 'clickup';
+              const nextTab = SIDE_TABS[(SIDE_TABS.indexOf(activeSideTab) + 1) % SIDE_TABS.length];
               switchSideTab(nextTab, { focusTab: true });
             } else {
               handleSpatialFocusNavigation(e.code === 'BracketLeft' ? 'left' : 'right');
@@ -9480,29 +9976,30 @@
             return;
           }
 
-          // ⌘1..⌘4 => switch side tab (Markdown / Clickup / Calendar / Mail)
+          // ⌘1..⌘3 => switch side tab (Clickup / Calendar / Mail)
           if (!e.shiftKey && e.code === 'Digit1') {
-            e.preventDefault();
-            e.stopPropagation();
-            switchSideTab('markdown', { focusTab: true });
-            return;
-          }
-          if (!e.shiftKey && e.code === 'Digit2') {
             e.preventDefault();
             e.stopPropagation();
             switchSideTab('clickup', { focusTab: true });
             return;
           }
-          if (!e.shiftKey && e.code === 'Digit3') {
+          if (!e.shiftKey && e.code === 'Digit2') {
             e.preventDefault();
             e.stopPropagation();
             switchSideTab('calendar', { focusTab: true });
             return;
           }
-          if (!e.shiftKey && e.code === 'Digit4') {
+          if (!e.shiftKey && e.code === 'Digit3') {
             e.preventDefault();
             e.stopPropagation();
             switchSideTab('mail', { focusTab: true });
+            return;
+          }
+          // ⌘O => buscador rápido de Markdown
+          if (!e.shiftKey && (e.code === 'KeyO' || kLow === 'o')) {
+            e.preventDefault();
+            e.stopPropagation();
+            openMarkdownQuickPicker();
             return;
           }
 
@@ -9526,11 +10023,7 @@
           if (!e.shiftKey && (e.code === 'KeyP' || kLow === 'p')) {
             e.preventDefault();
             e.stopPropagation();
-            if (activeSideTab !== 'markdown') switchSideTab('markdown', { focusTab: false, announce: false });
-            if (document.body.classList.contains('hide-side-zone')) toggleSideZone(false);
-            if (document.body.classList.contains('hide-files')) toggleFilesPanel();
-            fileFilterEl?.focus();
-            fileFilterEl?.select();
+            openMarkdownQuickPicker();
             return;
           }
 
@@ -9549,7 +10042,6 @@
               gmailSearchInput?.select();
             } else {
               if (document.body.classList.contains('hide-side-zone')) toggleSideZone(false);
-              if (activeSideTab !== 'markdown') switchSideTab('markdown', { focusTab: false, announce: false });
               openSearchBar();
             }
             return;
@@ -9754,27 +10246,27 @@
         }
       }
 
-      // 2. Quick Side Panel Tab & Visibility Shortcuts (Alt+1..4 = Tabs, Alt+B = Toggle Side Panel)
+      // 2. Quick Side Panel Tab & Visibility Shortcuts (Alt+1..3 = Tabs, Alt+M = buscador Markdown, Alt+B = Toggle Side Panel)
       if (!isMacPlatform && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && !isAltGraph) {
-        if (e.code === 'Digit1') {
+        if (e.code === 'KeyM') {
           e.preventDefault();
           e.stopPropagation();
-          switchSideTab('markdown', { focusTab: true });
+          openMarkdownQuickPicker();
           return;
         }
-        if (e.code === 'Digit2') {
+        if (e.code === 'Digit1') {
           e.preventDefault();
           e.stopPropagation();
           switchSideTab('clickup', { focusTab: true });
           return;
         }
-        if (e.code === 'Digit3') {
+        if (e.code === 'Digit2') {
           e.preventDefault();
           e.stopPropagation();
           switchSideTab('calendar', { focusTab: true });
           return;
         }
-        if (e.code === 'Digit4') {
+        if (e.code === 'Digit3') {
           e.preventDefault();
           e.stopPropagation();
           switchSideTab('mail', { focusTab: true });
@@ -9912,7 +10404,11 @@
           case ' ':
             e.preventDefault();
             if (isCal) toggleSelectedGoogleCalendarTerminal();
-            else toggleSelectedGmailTerminal();
+            else openSelectedGmailDialog();
+            return;
+          case 'c':
+            e.preventDefault();
+            if (!isCal) toggleSelectedGmailTerminal();
             return;
           case 'o':
             e.preventDefault();
@@ -9997,9 +10493,7 @@
       if (e.ctrlKey && !e.altKey && !e.metaKey) {
         if (e.key === 'p') {
           e.preventDefault();
-          if (document.body.classList.contains('hide-files')) toggleFilesPanel();
-          fileFilterEl?.focus();
-          fileFilterEl?.select();
+          openMarkdownQuickPicker();
           return;
         }
         if (focusZone === 'markdown' && pane) {
@@ -10493,7 +10987,7 @@
     { pushState = false, hash = '', preserveScroll = false, isLiveReload = false } = {}
   ) {
     const pane = mdPanes.get(paneId);
-    if (!pane) return;
+    if (!pane) return false;
 
     const isSameFile = Boolean(filePath) && filePath === pane.filePath;
     const scrollBefore = pane.scroller.scrollTop;
@@ -10506,7 +11000,7 @@
     const res = await fetch(`/api/doc?${queryParam}_t=${Date.now()}`, {
       cache: 'no-store'
     });
-    if (!res.ok) return;
+    if (!res.ok) return false;
     const data = await res.json();
 
     pane.filePath = data.filePath || '';
@@ -10558,7 +11052,296 @@
       pane.scroller.scrollTop = 0;
     }
     onMarkdownPaneScroll(pane);
+    return true;
   }
+
+  // =========================================================================
+  // CLAUDE TOCÓ UN .md: chip en la cabecera de la terminal + buscador rápido (Alt+M)
+  // =========================================================================
+  const mdTouched = []; // {path, action, ts}  (más reciente primero, máx. 5)
+  const MD_CHIP_TTL_MS = 10 * 60 * 1000;
+
+  function mdBaseName(p) {
+    return String(p || '').split(/[\\/]/).filter(Boolean).pop() || String(p || '');
+  }
+
+  function recordMdTouched(ev) {
+    const idx = mdTouched.findIndex((x) => x.path === ev.path);
+    if (idx >= 0) {
+      const prev = mdTouched[idx];
+      const keepAction = prev.action !== 'read' && ev.action === 'read' ? prev.action : ev.action;
+      mdTouched.splice(idx, 1);
+      mdTouched.unshift({ path: ev.path, action: keepAction, ts: Math.max(prev.ts, ev.ts) });
+    } else {
+      mdTouched.unshift({ path: ev.path, action: ev.action, ts: ev.ts });
+    }
+    mdTouched.sort((a, b) => b.ts - a.ts);
+    mdTouched.length = Math.min(mdTouched.length, 5);
+  }
+
+  function syncPaneMdChip(pane) {
+    const chip = pane?.mdChipEl;
+    if (!chip) return;
+    const items = pane.mdAct?.items || [];
+    const now = Date.now();
+    const fresh = items.filter((it) => now - it.ts < MD_CHIP_TTL_MS && !it.opened);
+    const pick = fresh.find((it) => it.action !== 'read') || fresh[0];
+    if (!pick) {
+      chip.hidden = true;
+      chip.removeAttribute('data-md-path');
+      return;
+    }
+    const verb = pick.action === 'read' ? 'leído' : pick.action === 'write' ? 'creado' : 'editado';
+    chip.textContent = `MD ${mdBaseName(pick.path)} · ${verb}`;
+    chip.title = `Claude ${verb === 'leído' ? 'leyó' : verb === 'creado' ? 'creó' : 'editó'} ${pick.path} — clic para abrirlo junto a esta terminal`;
+    chip.classList.toggle('is-read', pick.action === 'read');
+    chip.setAttribute('data-md-path', pick.path);
+    chip.hidden = false;
+  }
+
+  let mdActivityTimer = null;
+  async function pollMdActivity(pane) {
+    const st = pane.mdAct || (pane.mdAct = { file: '', cursor: null, items: [], nextAt: 0, backoff: 2000, busy: false, firstSeen: 0 });
+    const cwd = pane.liveCwd || pane.localCwd || pane.cwd || '';
+    if (!cwd || pane.instabox || st.busy) return;
+    st.busy = true;
+    try {
+      if (!st.firstSeen) st.firstSeen = Date.now() - 30000;
+      const res = await fetch('/api/claude/md-activity', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cwd,
+          wslDistro: pane.wslDistro || undefined,
+          sinceMs: pane.claudeWatchSince || st.firstSeen,
+          file: st.file || undefined,
+          cursor: st.file ? st.cursor : undefined
+        })
+      });
+      if (!res.ok) throw new Error('md-activity');
+      const data = await res.json();
+      if (data.file) {
+        st.file = data.file;
+        st.cursor = data.cursor;
+      }
+      const events = Array.isArray(data.events) ? data.events : [];
+      for (const ev of events) {
+        if (!ev?.path) continue;
+        const existing = st.items.find((it) => it.path === ev.path);
+        const notable = ev.action !== 'read' && (!existing || existing.action === 'read' || ev.tsMs > existing.ts);
+        if (existing) {
+          if (existing.action === 'read' || ev.action !== 'read') existing.action = ev.action;
+          existing.ts = Math.max(existing.ts, ev.tsMs);
+          existing.opened = false;
+        } else {
+          st.items.unshift({ path: ev.path, action: ev.action, ts: ev.tsMs, opened: false });
+        }
+        recordMdTouched({ path: ev.path, action: ev.action, ts: ev.tsMs });
+        if (notable && Date.now() - ev.tsMs < 20000 && !workspaceRestoring) {
+          showGoogleNotification({
+            kind: 'md',
+            title: `${mdBaseName(ev.path)} · ${ev.action === 'write' ? 'creado' : 'editado'} por Claude`,
+            body: ev.path,
+            ttlMs: 12000,
+            actions: [
+              {
+                label: 'Abrir',
+                primary: true,
+                run: () => openMarkdownBeside(pane.id, ev.path)
+              }
+            ]
+          });
+        }
+      }
+      st.items.sort((a, b) => b.ts - a.ts);
+      st.items.length = Math.min(st.items.length, 5);
+      st.backoff = events.length ? 2000 : Math.min(6000, Math.round(st.backoff * 1.5));
+    } catch {
+      st.backoff = 6000;
+    } finally {
+      st.busy = false;
+      st.nextAt = Date.now() + st.backoff;
+      syncPaneMdChip(pane);
+    }
+  }
+
+  function startMdActivityPolling() {
+    if (mdActivityTimer) return;
+    mdActivityTimer = setInterval(() => {
+      if (document.hidden) return;
+      const now = Date.now();
+      for (const pane of termPanes.values()) {
+        if (pane.isHidden) continue;
+        if (pane.claudeState !== 'none') {
+          if (!pane.mdAct || now >= pane.mdAct.nextAt) pollMdActivity(pane);
+        } else if (pane.mdAct) {
+          syncPaneMdChip(pane);
+        }
+      }
+    }, 1000);
+  }
+
+  // ---- Buscador rápido de Markdown (Alt+M · ⌘O · Ctrl+P fuera de la terminal) ----
+  let mdQuickPickerEl = null;
+
+  function closeMarkdownQuickPicker({ restoreFocus = true } = {}) {
+    if (!mdQuickPickerEl) return;
+    mdQuickPickerEl.remove();
+    mdQuickPickerEl = null;
+    if (restoreFocus) {
+      if (focusZone === 'markdown' && focusedMdPaneId) setFocusZone('markdown', focusedMdPaneId, false);
+      else if (focusedTermPaneId) setFocusZone('terminal', focusedTermPaneId, false);
+    }
+  }
+
+  function openMarkdownQuickPicker() {
+    if (mdQuickPickerEl) {
+      mdQuickPickerEl.querySelector('input')?.focus();
+      return;
+    }
+    const overlay = document.createElement('div');
+    overlay.className = 'mdv-qp-overlay';
+    overlay.innerHTML = `
+      <div class="mdv-qp" role="dialog" aria-label="Abrir Markdown">
+        <input class="mdv-qp-input" type="text" placeholder="Buscar archivo .md del workspace…" autocomplete="off" spellcheck="false" />
+        <div class="mdv-qp-list" role="listbox"></div>
+        <div class="mdv-qp-hint"><kbd class="mdv-kbd">↑↓</kbd> navegar · <kbd class="mdv-kbd">Enter</kbd> abrir · <kbd class="mdv-kbd">Shift+Enter</kbd> en panel nuevo · <kbd class="mdv-kbd">Esc</kbd> cerrar</div>
+      </div>`;
+    document.body.appendChild(overlay);
+    mdQuickPickerEl = overlay;
+    const input = overlay.querySelector('input');
+    const listEl = overlay.querySelector('.mdv-qp-list');
+    let entries = [];
+    let sel = 0;
+    let ctrl = null;
+    let debounce = 0;
+
+    const render = () => {
+      listEl.innerHTML = '';
+      if (!entries.length) {
+        const empty = document.createElement('div');
+        empty.className = 'mdv-qp-empty';
+        empty.textContent = input.value.trim() ? 'Sin resultados' : 'Escribe para buscar un .md';
+        listEl.appendChild(empty);
+        return;
+      }
+      let lastSection = null;
+      entries.forEach((en, i) => {
+        if (en.section !== lastSection) {
+          lastSection = en.section;
+          const h = document.createElement('div');
+          h.className = 'mdv-qp-section';
+          h.textContent = en.section;
+          listEl.appendChild(h);
+        }
+        const row = document.createElement('div');
+        row.className = `mdv-qp-item${i === sel ? ' is-selected' : ''}`;
+        row.setAttribute('role', 'option');
+        const name = document.createElement('span');
+        name.className = 'mdv-qp-name';
+        name.textContent = en.label;
+        row.appendChild(name);
+        if (en.badge) {
+          const b = document.createElement('span');
+          b.className = 'mdv-qp-badge';
+          b.textContent = en.badge;
+          row.appendChild(b);
+        }
+        row.title = en.path;
+        row.addEventListener('mousemove', () => {
+          if (sel !== i) {
+            sel = i;
+            listEl.querySelectorAll('.mdv-qp-item').forEach((el, k) => el.classList.toggle('is-selected', k === i));
+          }
+        });
+        row.addEventListener('click', (ev) => choose(i, ev.shiftKey));
+        listEl.appendChild(row);
+      });
+      listEl.querySelector('.is-selected')?.scrollIntoView({ block: 'nearest' });
+    };
+
+    const touchedEntries = () =>
+      mdTouched.map((t) => ({
+        section: 'Tocados por Claude',
+        path: t.path,
+        label: mdBaseName(t.path),
+        badge: t.action === 'read' ? 'leído' : t.action === 'write' ? 'creado' : 'editado'
+      }));
+
+    const choose = (i, forceNew) => {
+      const en = entries[i];
+      if (!en) return;
+      closeMarkdownQuickPicker({ restoreFocus: false });
+      openMarkdownBeside(focusedTermPaneId, en.path, { forceNew: Boolean(forceNew) });
+    };
+
+    const search = async () => {
+      const q = input.value.trim();
+      if (!q) {
+        entries = touchedEntries();
+        sel = 0;
+        render();
+        return;
+      }
+      ctrl?.abort();
+      ctrl = new AbortController();
+      try {
+        const res = await fetch(`/api/tree-search?q=${encodeURIComponent(q)}&_t=${Date.now()}`, {
+          cache: 'no-store',
+          signal: ctrl.signal
+        });
+        const data = await res.json();
+        const doc = new DOMParser().parseFromString(`<ul>${data.html || ''}</ul>`, 'text/html');
+        const found = Array.from(doc.querySelectorAll('li.mdv-file-item')).map((li) => ({
+          section: 'Workspace',
+          path: li.getAttribute('data-file-path') || '',
+          label: (li.querySelector('a')?.getAttribute('title') || li.getAttribute('data-rel-path') || '').replace(/\s*\(Alt\+Clic.*$/, '')
+        }));
+        const touched = touchedEntries().filter((t) => t.label.toLowerCase().includes(q.toLowerCase()));
+        const seen = new Set(touched.map((t) => t.path));
+        entries = [...touched, ...found.filter((f) => f.path && !seen.has(f.path))];
+        sel = 0;
+        render();
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          entries = [];
+          render();
+        }
+      }
+    };
+
+    input.addEventListener('input', () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(search, 120);
+    });
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMarkdownQuickPicker();
+      } else if (e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n')) {
+        e.preventDefault();
+        if (entries.length) sel = (sel + 1) % entries.length;
+        render();
+      } else if (e.key === 'ArrowUp' || (e.ctrlKey && e.key === 'p')) {
+        e.preventDefault();
+        if (entries.length) sel = (sel - 1 + entries.length) % entries.length;
+        render();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        choose(sel, e.shiftKey);
+      }
+    });
+    overlay.addEventListener('mousedown', (e) => {
+      if (e.target === overlay) closeMarkdownQuickPicker();
+    });
+
+    entries = touchedEntries();
+    render();
+    input.focus();
+  }
+
+  document.getElementById('mdv-md-open-btn')?.addEventListener('click', () => openMarkdownQuickPicker());
 
   window.addEventListener('popstate', (e) => {
     const f = e.state?.file || new URLSearchParams(location.search).get('file');
@@ -12713,17 +13496,20 @@
         ${credsDetailsHtml}
 
         <div class="mdv-cu-actions">
-          <button type="button" class="mdv-cu-primary-btn" data-google-connect-btn${
-            googleState.connecting ? ' disabled' : ''
-          }>
+          <button type="button" class="mdv-cu-primary-btn" data-google-connect-btn>
             ${
               googleState.connecting
-                ? 'Esperando autorización en el navegador...'
+                ? 'Esperando autorización… (clic para reintentar) ↗'
                 : googleState.connected
                   ? 'Reconectar cuenta de Google ↗'
                   : 'Conectar con Google ↗'
             }
           </button>
+          ${
+            googleState.connecting
+              ? `<button type="button" class="mdv-pane-btn" data-google-cancel-btn>Cancelar</button>`
+              : ''
+          }
           ${
             googleState.connected
               ? `<button type="button" class="mdv-pane-btn" data-google-back-btn>Volver a ${tabTitle}</button>
@@ -12740,6 +13526,7 @@
       if (!res.ok) return;
       const st = await res.json();
       googleState.connected = Boolean(st.connected);
+      googleState.gmail.canModify = Boolean(st.canModifyMail);
       googleState.hasClientCredentials = Boolean(st.hasClientCredentials);
       googleState.credentialsSource = st.credentialsSource || '';
       googleState.defaultClientJsonPath =
@@ -12750,8 +13537,18 @@
     } catch {}
   }
 
+  let googleConnectTimer = 0;
+
+  function cancelGoogleConnecting() {
+    clearTimeout(googleConnectTimer);
+    googleConnectTimer = 0;
+    googleState.connecting = false;
+    renderGoogleAuthCards();
+  }
+
   async function startGoogleOAuthFlow(cardContainer) {
-    if (googleState.connecting) return;
+    // Si quedó "esperando" (p.ej. se cerró el navegador), permitir reintentar: se reemplaza el flujo pendiente.
+    clearTimeout(googleConnectTimer);
     googleState.authError = '';
     const jsonTextarea = cardContainer?.querySelector('[data-google-client-json]');
     const customClientJson = (jsonTextarea?.value || '').trim();
@@ -12780,12 +13577,13 @@
         googleState.credentialsSource = 'custom';
       }
       await openExternalUrl(data.authUrl);
-      setTimeout(() => {
+      googleConnectTimer = setTimeout(() => {
         if (googleState.connecting) {
           googleState.connecting = false;
+          googleState.authError = 'No se completó la autorización. Pulsa «Conectar con Google» para reintentar.';
           renderGoogleAuthCards();
         }
-      }, 45000);
+      }, 120000);
     } catch {
       googleState.connecting = false;
       googleState.authError = 'Error de red local al preparar inicio OAuth con Google.';
@@ -12821,6 +13619,13 @@
       e.stopPropagation();
       const card = connectBtn.closest('[data-google-auth-card]');
       await startGoogleOAuthFlow(card);
+      return;
+    }
+    const cancelBtn = e.target.closest('[data-google-cancel-btn]');
+    if (cancelBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelGoogleConnecting();
       return;
     }
     const backBtn = e.target.closest('[data-google-back-btn]');
@@ -13385,7 +14190,7 @@
               m.fromName || '',
               m.fromEmail || '',
               m.snippet || '',
-              ...(Array.isArray(m.attachments) ? m.attachments : [])
+              ...(Array.isArray(m.attachments) ? m.attachments.map((a) => a.filename) : [])
             ]
               .join(' ')
               .toLowerCase();
@@ -13513,7 +14318,7 @@
           <div class="mdv-cu-task-meta">
             ${dateStr ? `<span>${escapeHtmlText(dateStr)}</span>` : ''}
             ${m.fromEmail && m.fromEmail !== senderLabel ? `<span class="mdv-cu-list-crumb">${escapeHtmlText(m.fromEmail)}</span>` : ''}
-            ${attCount > 0 ? `<span class="mdv-gmail-att-chip" title="${escapeHtmlText(m.attachments.join(', '))}">📎 ${attCount}</span>` : ''}
+            ${attCount > 0 ? `<span class="mdv-gmail-att-chip" title="${escapeHtmlText(m.attachments.map((a) => a.filename).join(', '))}">📎 ${attCount}</span>` : ''}
           </div>
         </li>`);
     });
@@ -13706,6 +14511,17 @@
     items[googleState.gmail.selectedIdx]?.scrollIntoView({ block: 'nearest' });
   }
 
+  function openSelectedGmailDialog() {
+    let sel = gmailListEl?.querySelector('.mdv-gmail-item.is-selected');
+    if (!sel) {
+      moveGmailSelection(0);
+      sel = gmailListEl?.querySelector('.mdv-gmail-item.is-selected');
+    }
+    const key = sel?.getAttribute('data-gmail-item-key');
+    const msg = findGmailMessageByKey(key);
+    if (msg) openGmailDetailDialog(msg);
+  }
+
   function toggleSelectedGmailTerminal() {
     let sel = gmailListEl?.querySelector('.mdv-gmail-item.is-selected');
     if (!sel) {
@@ -13725,6 +14541,304 @@
     }
     const url = sel?.getAttribute('data-gmail-url');
     if (url) openExternalUrl(url);
+  }
+
+  // ---- Gmail detail dialog (hilo completo, adjuntos, marcar como leído) ----
+  function formatBytes(n) {
+    const v = Number(n || 0);
+    if (v < 1024) return `${v} B`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(v < 10240 ? 1 : 0)} KB`;
+    return `${(v / 1048576).toFixed(1)} MB`;
+  }
+
+  function formatGmailFullDate(m) {
+    const ms = Number(m?.internalDateMs || 0);
+    if (ms) {
+      try {
+        return new Date(ms).toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' });
+      } catch {}
+    }
+    return m?.dateHeader || '';
+  }
+
+  function buildGmailHtmlSrcdoc(html) {
+    const csp =
+      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
+    const stripped = String(html || '')
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
+      .replace(/<object[\s\S]*?<\/object>/gi, '')
+      .replace(/<embed[^>]*>/gi, '');
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><base target="_blank"><style>html,body{margin:0;padding:8px;background:#fff;color:#111;font:14px/1.45 -apple-system,Segoe UI,Roboto,sans-serif;word-break:break-word}img{max-width:100%;height:auto}table{max-width:100%}a{color:#1a56db}</style></head><body>${stripped}</body></html>`;
+  }
+
+  function markGmailThreadReadLocally(threadId) {
+    for (const m of googleState.gmail.messages) {
+      if (m.threadId === threadId) m.isUnread = false;
+    }
+    for (const m of googleState.gmail.pinnedMessages.values()) {
+      if (m.threadId === threadId) m.isUnread = false;
+    }
+    for (const m of googleState.gmail.messages) {
+      if (m.threadId === threadId && m.id) gnotify.seenMailIds.add(m.id);
+    }
+    persistGnotifyState();
+    renderGmailMessagesList();
+  }
+
+  function openOrFocusGmailTerminal(msg) {
+    const pid = taskTerminals.get(msg.itemKey);
+    const p = pid ? termPanes.get(pid) : null;
+    if (p && !p.isHidden) {
+      setFocusZone('terminal', p.id, false);
+    } else {
+      toggleGmailMessageTerminal(msg);
+    }
+  }
+
+  async function openGmailDetailDialog(msg) {
+    if (!msg || !modalEl || !modalBodyEl) return;
+    const dlg = {
+      msg,
+      messages: [msg],
+      total: 1,
+      expanded: new Set(),
+      htmlMode: new Set(),
+      needsReconnect: false,
+      loading: true,
+      error: '',
+      downloading: new Set(),
+      closed: false
+    };
+
+    const render = () => {
+      if (dlg.closed) return;
+      const last = dlg.messages.length - 1;
+      const msgsHtml = dlg.messages
+        .map((m, idx) => {
+          const isOpen = idx === last || dlg.expanded.has(idx);
+          const showHtml = dlg.htmlMode.has(idx) && m.bodyHtml;
+          const bodyHtml = showHtml
+            ? `<iframe class="mdv-mail-html" data-mail-iframe="${idx}" sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe>`
+            : `<pre class="mdv-mail-body">${escapeHtmlText((m.bodyText || m.snippet || '').trim() || '(Sin contenido de texto)')}</pre>`;
+          const attHtml =
+            Array.isArray(m.attachments) && m.attachments.length
+              ? `<div class="mdv-mail-atts"><div class="mdv-mail-atts-title">Adjuntos (${m.attachments.length})</div>${m.attachments
+                  .map((a, ai) => {
+                    const key = `${idx}:${ai}`;
+                    const busy = dlg.downloading.has(key);
+                    return `<div class="mdv-mail-att"><span class="mdv-mail-att-name" title="${escapeHtmlText(a.filename)}">📎 ${escapeHtmlText(a.filename)}</span><span class="mdv-mail-att-size">${escapeHtmlText(formatBytes(a.size))}</span><button type="button" class="mdv-pane-btn" data-mail-dl="${key}"${busy ? ' disabled' : ''}>${busy ? 'Descargando…' : 'Descargar'}</button></div>`;
+                  })
+                  .join('')}</div>`
+              : '';
+          const toggleHtml = m.bodyHtml
+            ? `<button type="button" class="mdv-pane-btn" data-mail-html-toggle="${idx}">${showHtml ? 'Ver texto limpio' : 'Ver con formato (HTML)'}</button>`
+            : '';
+          return `
+            <details class="mdv-mail-msg" data-mail-msg="${idx}"${isOpen ? ' open' : ''}>
+              <summary>
+                <strong>${escapeHtmlText(m.fromName || m.fromEmail || m.from || 'Remitente')}</strong>
+                <span class="mdv-mail-msg-date">${escapeHtmlText(formatGmailFullDate(m))}</span>
+                ${isOpen ? '' : `<span class="mdv-mail-msg-snip">${escapeHtmlText((m.snippet || '').slice(0, 90))}</span>`}
+              </summary>
+              <div class="mdv-mail-msg-meta">
+                <div><span>De</span> ${escapeHtmlText(m.from || '')}</div>
+                ${m.to ? `<div><span>Para</span> ${escapeHtmlText(m.to)}</div>` : ''}
+                ${m.cc ? `<div><span>CC</span> ${escapeHtmlText(m.cc)}</div>` : ''}
+              </div>
+              <div class="mdv-mail-msg-actions">${toggleHtml}</div>
+              ${bodyHtml}
+              ${attHtml}
+            </details>`;
+        })
+        .join('');
+
+      const subject = dlg.messages[last]?.subject || msg.subject || '(Sin asunto)';
+      const wrap = document.createElement('div');
+      wrap.className = 'mdv-mail-dialog';
+      wrap.innerHTML = `
+        <div class="mdv-mail-head">
+          <h3 class="mdv-mail-subject">${escapeHtmlText(subject)}</h3>
+          <button type="button" class="mdv-notify-close" data-mail-close title="Cerrar (Esc)">✕</button>
+        </div>
+        ${dlg.needsReconnect ? `<div class="mdv-cu-error">Para marcar el correo como leído en Gmail debes reconectar tu cuenta (nuevo permiso). <button type="button" class="mdv-pane-btn" data-mail-reconnect>Reconectar Google</button></div>` : ''}
+        ${dlg.error ? `<div class="mdv-cu-error">${escapeHtmlText(dlg.error)}</div>` : ''}
+        ${dlg.total > dlg.messages.length ? `<div class="mdv-mail-note">Mostrando los últimos ${dlg.messages.length} de ${dlg.total} mensajes del hilo.</div>` : ''}
+        ${dlg.loading ? '<div class="mdv-mail-note">Cargando el hilo completo…</div>' : ''}
+        <div class="mdv-mail-thread">${msgsHtml}</div>
+        <div class="mdv-mail-foot">
+          <button type="button" class="mdv-cu-primary-btn" data-mail-claude>✦ Abrir con Claude</button>
+          <button type="button" class="mdv-pane-btn" data-mail-gmail>Ver en Gmail ↗</button>
+          <button type="button" class="mdv-pane-btn" data-mail-close style="margin-left:auto">Cerrar</button>
+        </div>`;
+      modalBodyEl.replaceChildren(wrap);
+
+      wrap.querySelectorAll('details.mdv-mail-msg').forEach((d) => {
+        d.addEventListener('toggle', () => {
+          const i = Number(d.getAttribute('data-mail-msg'));
+          if (d.open) dlg.expanded.add(i);
+          else dlg.expanded.delete(i);
+        });
+      });
+      wrap.querySelectorAll('iframe[data-mail-iframe]').forEach((fr) => {
+        const i = Number(fr.getAttribute('data-mail-iframe'));
+        fr.srcdoc = buildGmailHtmlSrcdoc(dlg.messages[i]?.bodyHtml || '');
+        fr.addEventListener('load', () => {
+          try {
+            const doc = fr.contentDocument;
+            if (!doc) return;
+            doc.addEventListener('click', (ev) => {
+              const a = ev.target.closest?.('a[href]');
+              if (!a) return;
+              ev.preventDefault();
+              const href = a.getAttribute('href') || '';
+              if (/^https?:\/\//i.test(href)) openBrowserPicker(href);
+            });
+            fr.style.height = `${Math.min(900, Math.max(120, doc.documentElement.scrollHeight + 8))}px`;
+          } catch {}
+        });
+      });
+
+      wrap.addEventListener('click', async (e) => {
+        if (e.target.closest('[data-mail-close]')) {
+          closeDialog();
+          return;
+        }
+        if (e.target.closest('[data-mail-claude]')) {
+          closeDialog();
+          openOrFocusGmailTerminal(msg);
+          return;
+        }
+        if (e.target.closest('[data-mail-gmail]')) {
+          openExternalUrl(msg.webUrl || 'https://mail.google.com');
+          return;
+        }
+        if (e.target.closest('[data-mail-reconnect]')) {
+          closeDialog();
+          switchSideTab('mail', { focusTab: false, announce: false });
+          googleState.showingSettings = true;
+          renderGoogleAuthCards();
+          showToast('Pulsa «Reconectar cuenta de Google» para otorgar el permiso');
+          return;
+        }
+        const tog = e.target.closest('[data-mail-html-toggle]');
+        if (tog) {
+          const i = Number(tog.getAttribute('data-mail-html-toggle'));
+          if (dlg.htmlMode.has(i)) dlg.htmlMode.delete(i);
+          else dlg.htmlMode.add(i);
+          render();
+          return;
+        }
+        const dl = e.target.closest('[data-mail-dl]');
+        if (dl) {
+          const [mi, ai] = dl.getAttribute('data-mail-dl').split(':').map(Number);
+          const att = dlg.messages[mi]?.attachments?.[ai];
+          if (!att) return;
+          const key = `${mi}:${ai}`;
+          dlg.downloading.add(key);
+          render();
+          try {
+            const res = await fetch('/api/google/gmail/attachment', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                messageId: att.messageId,
+                attachmentId: att.attachmentId,
+                filename: att.filename
+              })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.ok) {
+              showGoogleNotification({
+                kind: 'download',
+                title: `Guardado: ${data.fileName || att.filename}`,
+                body: data.path,
+                actions: [
+                  {
+                    label: 'Abrir archivo',
+                    primary: true,
+                    run: () =>
+                      fetch('/api/open-path', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ path: data.path, reveal: false })
+                      })
+                  },
+                  {
+                    label: 'Mostrar en carpeta',
+                    run: () =>
+                      fetch('/api/open-path', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ path: data.path, reveal: true })
+                      })
+                  }
+                ],
+                ttlMs: 20000
+              });
+            } else {
+              dlg.error = data.error || `No se pudo descargar ${att.filename}`;
+            }
+          } catch {
+            dlg.error = `Error de red al descargar ${att.filename}`;
+          }
+          dlg.downloading.delete(key);
+          render();
+        }
+      });
+    };
+
+    const closeDialog = () => {
+      dlg.closed = true;
+      modalEl.hidden = true;
+      modalBodyEl.replaceChildren();
+      if (focusZone === 'terminal') activeTermPane()?.term?.focus?.();
+    };
+
+    if (document.activeElement?.closest?.('.xterm')) document.activeElement.blur();
+    render();
+    modalEl.hidden = false;
+
+    // 1) Marcar como leído (inmediato)
+    if (msg.isUnread) {
+      fetch('/api/google/gmail/mark-read', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ threadId: msg.threadId })
+      })
+        .then((r) => r.json().catch(() => ({})))
+        .then((data) => {
+          if (data?.ok) {
+            markGmailThreadReadLocally(msg.threadId);
+            msg.isUnread = false;
+          } else if (data?.needsReconnect) {
+            googleState.gmail.canModify = false;
+            dlg.needsReconnect = true;
+            render();
+          }
+        })
+        .catch(() => {});
+    }
+
+    // 2) Cargar el hilo completo
+    try {
+      const res = await fetch(
+        `/api/google/gmail/thread?threadId=${encodeURIComponent(msg.threadId)}`,
+        { cache: 'no-store' }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok && Array.isArray(data.messages) && data.messages.length) {
+        dlg.messages = data.messages;
+        dlg.total = data.totalInThread || data.messages.length;
+        googleState.gmail.canModify = Boolean(data.canModifyMail);
+      } else if (!res.ok) {
+        dlg.error = data.error || 'No se pudo cargar el hilo completo.';
+      }
+    } catch {
+      dlg.error = 'Error de red al cargar el hilo.';
+    }
+    dlg.loading = false;
+    render();
   }
 
   // Toolbar & Filter Listeners for Calendar & Gmail
@@ -13880,7 +14994,9 @@
       if (idx >= 0) googleState.gmail.selectedIdx = idx;
       const key = cardEl.getAttribute('data-gmail-item-key');
       const msg = findGmailMessageByKey(key);
-      if (msg) toggleGmailMessageTerminal(msg);
+      if (!msg) return;
+      if (e.target.closest('.mdv-cu-term-badge')) toggleGmailMessageTerminal(msg);
+      else openGmailDetailDialog(msg);
     }
   });
 
@@ -13944,7 +15060,7 @@
       .join('');
     card.innerHTML = `
       <div class="mdv-notify-head">
-        <span class="mdv-notify-kind">${kind === 'mail' ? '✉ Correo nuevo' : '📅 Evento'}</span>
+        <span class="mdv-notify-kind">${kind === 'mail' ? '✉ Correo nuevo' : kind === 'download' ? '⬇ Descarga' : kind === 'md' ? 'Markdown' : '📅 Evento'}</span>
         <button type="button" class="mdv-notify-close" data-notify-close title="Cerrar">✕</button>
       </div>
       <div class="mdv-notify-title">${escapeHtmlText(title)}</div>
@@ -14059,7 +15175,8 @@
                   title: m.subject || '(Sin asunto)',
                   body: `De: ${m.fromName || m.fromEmail || m.from || '—'}${m.snippet ? '\n' + String(m.snippet).slice(0, 140) : ''}`,
                   actions: [
-                    { label: '✦ Abrir con Claude', primary: true, run: () => toggleGmailMessageTerminal(m) },
+                    { label: '📖 Ver correo', primary: true, run: () => openGmailDetailDialog(m) },
+                    { label: '✦ Abrir con Claude', run: () => toggleGmailMessageTerminal(m) },
                     { label: 'Ver en Gmail ↗', run: () => openExternalUrl(m.webUrl || 'https://mail.google.com') }
                   ]
                 });
@@ -14485,6 +15602,7 @@
       try { payload = JSON.parse(ev.data || '{}'); } catch {}
 
       if (payload.reason === 'google_auth') {
+        clearTimeout(googleConnectTimer);
         googleState.connecting = false;
         googleState.connected = Boolean(payload.connected);
         if (payload.email) googleState.email = payload.email;
@@ -14525,8 +15643,17 @@
   //      — restores saved workspace terminal split tree & task terminals when present!
   //   2) Tabbed Side Panel on the Right (#mdv-side-zone: [Markdown | Clickup])
   // =========================================================================
+  const pendingMdRestore = [];
   function restoreTermTreeNode(savedNode) {
     if (!savedNode || typeof savedNode !== 'object') return null;
+    if (savedNode.type === 'pane' && savedNode.kind === 'markdown') {
+      const mp = createMarkdownPane({
+        filePath: savedNode.filePath || '',
+        relPath: savedNode.relPath || savedNode.filePath || 'Markdown'
+      });
+      pendingMdRestore.push(mp);
+      return mp;
+    }
     if (savedNode.type === 'pane') {
       if (!savedNode.id || termPanes.has(savedNode.id)) return null;
       const pane = createTerminalPane({
@@ -14698,14 +15825,28 @@
       reconcilePrimaryTaskTerminal(tid);
     }
 
-    if (termPanes.size === 0) return false;
+    if (termPanes.size === 0) {
+      // Sin terminales no hay a qué anclar los paneles Markdown restaurados: se descartan.
+      for (const mp of Array.from(mdPanes.values())) {
+        mp.dispose?.();
+        mp.el.remove();
+        mdPanes.delete(mp.id);
+      }
+      pendingMdRestore.length = 0;
+      termRootTree = null;
+      return false;
+    }
 
     for (const tp of termPanes.values()) {
       tp.boot();
     }
+    for (const mp of pendingMdRestore.splice(0)) {
+      if (mp.filePath) loadDocumentInPane(mp.id, mp.filePath, { preserveScroll: false }).catch(() => {});
+    }
+    if (!focusedMdPaneId) focusedMdPaneId = mdPanes.keys().next().value || null;
 
     const reqFocus = saved?.focusedTermPaneId ? termPanes.get(saved.focusedTermPaneId) : null;
-    const initialLeaf = (reqFocus && !reqFocus.isHidden ? reqFocus : null) || firstLeafPane(termRootTree);
+    const initialLeaf = (reqFocus && !reqFocus.isHidden ? reqFocus : null) || firstTermLeaf(termRootTree);
     focusedTermPaneId = initialLeaf ? initialLeaf.id : null;
     return true;
   }
@@ -14728,16 +15869,6 @@
     localStorage.setItem('mdv-hide-side', '1');
   }
 
-  const rootMdPane = createMarkdownPane({
-    filePath: initCfg.currentFile || '',
-    relPath: initCfg.initialRelPath || 'Sin .md',
-    html: initialHtml,
-    toc: initCfg.initialToc || []
-  });
-  mdRootTree = rootMdPane;
-  mdZoneEl.appendChild(rootMdPane.el);
-  focusedMdPaneId = rootMdPane.id;
-
   const restoredTerms = restoreWorkspaceTerminals(savedWs);
   if (!restoredTerms) {
     const rootTermPane = createTerminalPane();
@@ -14754,45 +15885,25 @@
   if (musicState.enabled) {
     startMusicPolling();
   }
-  initCarouselsForPane(rootMdPane);
-  renderMermaidDiagrams(rootMdPane.article).then(() => initHorizontalBlockScrollbars(rootMdPane.article));
-  initHorizontalBlockScrollbars(rootMdPane.article);
-  refreshHeadings(rootMdPane);
-  updateFileTreeMarkers();
 
-  const initialTab = normalizeSideTabName(
-    explicitDocPassed
-      ? 'markdown'
-      : savedWs?.activeSideTab || localStorage.getItem('mdv-side-tab') || 'markdown'
-  );
-  if (initialTab !== 'markdown') {
-    if (savedWs?.sideZoneHidden && !explicitDocPassed) {
-      activeSideTab = initialTab;
-      sideZoneEl?.setAttribute('data-active-tab', initialTab);
-      if (tabMarkdownPanelEl) tabMarkdownPanelEl.hidden = true;
-      if (tabClickupPanelEl) tabClickupPanelEl.hidden = initialTab !== 'clickup';
-      if (tabCalendarPanelEl) tabCalendarPanelEl.hidden = initialTab !== 'calendar';
-      if (tabMailPanelEl) tabMailPanelEl.hidden = initialTab !== 'mail';
-      if (mdToolbarEl) mdToolbarEl.hidden = true;
-      if (cuToolbarEl) cuToolbarEl.hidden = initialTab !== 'clickup';
-      if (gcalToolbarEl) gcalToolbarEl.hidden = initialTab !== 'calendar';
-      if (gmailToolbarEl) gmailToolbarEl.hidden = initialTab !== 'mail';
-      syncTabButtonsUi();
-      if (initialTab === 'clickup') ensureClickUpBootstrapped();
-      else if (initialTab === 'calendar') ensureGoogleCalendarBootstrapped();
-      else if (initialTab === 'mail') ensureGmailBootstrapped();
-    } else {
-      switchSideTab(initialTab, { focusTab: false, announce: false });
-    }
-  } else {
+  const initialTab = normalizeSideTabName(savedWs?.activeSideTab || localStorage.getItem('mdv-side-tab') || 'clickup');
+  if (savedWs?.sideZoneHidden && !explicitDocPassed) {
+    activeSideTab = initialTab;
+    sideZoneEl?.setAttribute('data-active-tab', initialTab);
+    if (tabMarkdownPanelEl) tabMarkdownPanelEl.hidden = true;
+    if (tabClickupPanelEl) tabClickupPanelEl.hidden = initialTab !== 'clickup';
+    if (tabCalendarPanelEl) tabCalendarPanelEl.hidden = initialTab !== 'calendar';
+    if (tabMailPanelEl) tabMailPanelEl.hidden = initialTab !== 'mail';
+    if (mdToolbarEl) mdToolbarEl.hidden = true;
+    if (cuToolbarEl) cuToolbarEl.hidden = initialTab !== 'clickup';
+    if (gcalToolbarEl) gcalToolbarEl.hidden = initialTab !== 'calendar';
+    if (gmailToolbarEl) gmailToolbarEl.hidden = initialTab !== 'mail';
     syncTabButtonsUi();
-    if (cuState.connected) {
-      setTimeout(() => {
-        if (cuState.connected && !cuState.loadedOnce) {
-          ensureClickUpBootstrapped();
-        }
-      }, 800);
-    }
+    if (initialTab === 'clickup') ensureClickUpBootstrapped();
+    else if (initialTab === 'calendar') ensureGoogleCalendarBootstrapped();
+    else if (initialTab === 'mail') ensureGmailBootstrapped();
+  } else {
+    switchSideTab(initialTab, { focusTab: false, announce: false });
   }
   renderGoogleAuthCards();
   if (googleState.connected) {
@@ -14817,13 +15928,25 @@
   scheduleSaveWorkspaceState();
   refreshTaskTerminalWorktrees();
   connectEvents();
+  startMdActivityPolling();
   startPeriodicUpdateChecks();
 
-  if (initCfg.splitFile) {
-    splitMarkdownPane(rootMdPane.id, initCfg.splitDirection || 'vertical', initCfg.splitFile).then(() => {
+  // `mdv archivo.md`: el documento se abre como panel a la derecha de la terminal principal.
+  const bootDocs = [];
+  if (!initCfg.dirMode && initCfg.currentFile) bootDocs.push(initCfg.currentFile);
+  if (initCfg.splitFile && initCfg.splitFile !== initCfg.currentFile) bootDocs.push(initCfg.splitFile);
+  if (bootDocs.length) {
+    (async () => {
+      const first = await openMarkdownBeside(focusedTermPaneId, bootDocs[0], {
+        direction: initCfg.splitDirection || 'vertical',
+        focus: false
+      });
+      if (bootDocs[1] && first) {
+        await splitMarkdownPane(first.id, initCfg.splitDirection || 'vertical', bootDocs[1]);
+      }
       if (focusedTermPaneId) {
         setFocusZone('terminal', focusedTermPaneId, false);
       }
-    });
+    })().catch(() => {});
   }
 })();

@@ -27,7 +27,7 @@ static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_AUTH_URI: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
-const GOOGLE_OAUTH_SCOPES: &str = "openid email profile https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/gmail.readonly";
+const GOOGLE_OAUTH_SCOPES: &str = "openid email profile https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/gmail.modify";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -46,9 +46,17 @@ pub struct GoogleConfig {
     pub user_picture: Option<String>,
     #[serde(default)]
     pub custom_client_json: Option<String>,
+    #[serde(default)]
+    pub granted_scopes: Option<String>,
 }
 
 impl GoogleConfig {
+    pub fn can_modify_mail(&self) -> bool {
+        self.granted_scopes
+            .as_deref()
+            .map(|s| s.contains("gmail.modify"))
+            .unwrap_or(false)
+    }
     pub fn is_connected(&self) -> bool {
         self.refresh_token
             .as_deref()
@@ -120,6 +128,16 @@ pub struct GoogleCalendarEventSummary {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct GmailAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub attachment_id: String,
+    pub message_id: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct GmailMessageSummary {
     pub id: String,
     pub thread_id: String,
@@ -138,7 +156,9 @@ pub struct GmailMessageSummary {
     pub is_starred: bool,
     pub is_important: bool,
     pub label_ids: Vec<String>,
-    pub attachments: Vec<String>,
+    pub attachments: Vec<GmailAttachment>,
+    #[serde(default)]
+    pub body_html: Option<String>,
     pub web_url: String,
 }
 
@@ -459,6 +479,25 @@ async fn google_http_request(
     bearer_token: Option<&str>,
     form_body: Option<&str>,
 ) -> Result<(u16, serde_json::Value), String> {
+    google_http_request_ct(method, url, bearer_token, form_body, "application/x-www-form-urlencoded").await
+}
+
+async fn google_http_request_json(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    json_body: &str,
+) -> Result<(u16, serde_json::Value), String> {
+    google_http_request_ct(method, url, bearer_token, Some(json_body), "application/json").await
+}
+
+async fn google_http_request_ct(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    form_body: Option<&str>,
+    content_type: &str,
+) -> Result<(u16, serde_json::Value), String> {
     let mut cfg = String::new();
     cfg.push_str(&format!("url = \"{}\"\n", escape_curl_cfg(url)));
     cfg.push_str(&format!("request = \"{}\"\n", escape_curl_cfg(method)));
@@ -470,7 +509,7 @@ async fn google_http_request(
         ));
     }
     if let Some(form) = form_body {
-        cfg.push_str("header = \"Content-Type: application/x-www-form-urlencoded\"\n");
+        cfg.push_str(&format!("header = \"Content-Type: {}\"\n", content_type));
         cfg.push_str(&format!("data = \"{}\"\n", escape_curl_cfg(form)));
     }
 
@@ -851,9 +890,10 @@ pub fn html_to_readable_text(html: &str) -> String {
 
 fn collect_gmail_mime_parts(
     part: &serde_json::Value,
+    message_id: &str,
     plain_parts: &mut Vec<String>,
     html_parts: &mut Vec<String>,
-    attachments: &mut Vec<String>,
+    attachments: &mut Vec<GmailAttachment>,
 ) {
     let mime = part
         .get("mimeType")
@@ -866,8 +906,28 @@ fn collect_gmail_mime_parts(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if !attachments.iter().any(|a| a == fname) {
-            attachments.push(fname.to_string());
+        let att_id = part
+            .get("body")
+            .and_then(|b| b.get("attachmentId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let size = part
+            .get("body")
+            .and_then(|b| b.get("size"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if !attachments
+            .iter()
+            .any(|a| a.filename == fname && a.attachment_id == att_id)
+        {
+            attachments.push(GmailAttachment {
+                filename: fname.to_string(),
+                mime_type: mime.clone(),
+                size,
+                attachment_id: att_id,
+                message_id: message_id.to_string(),
+            });
         }
     }
 
@@ -892,7 +952,7 @@ fn collect_gmail_mime_parts(
 
     if let Some(subparts) = part.get("parts").and_then(|v| v.as_array()) {
         for sp in subparts {
-            collect_gmail_mime_parts(sp, plain_parts, html_parts, attachments);
+            collect_gmail_mime_parts(sp, message_id, plain_parts, html_parts, attachments);
         }
     }
 }
@@ -1006,8 +1066,22 @@ pub fn parse_gmail_message_json(
     let mut html_parts = Vec::new();
     let mut attachments = Vec::new();
     if let Some(payload) = msg.get("payload") {
-        collect_gmail_mime_parts(payload, &mut plain_parts, &mut html_parts, &mut attachments);
+        collect_gmail_mime_parts(payload, &id, &mut plain_parts, &mut html_parts, &mut attachments);
     }
+    let body_html = if html_parts.is_empty() {
+        None
+    } else {
+        let joined = html_parts.join("\n<hr>\n");
+        Some(if joined.len() > 300_000 {
+            let mut cut = 300_000;
+            while !joined.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            joined[..cut].to_string()
+        } else {
+            joined
+        })
+    };
 
     let body_raw = if !plain_parts.is_empty() {
         plain_parts.join("\n\n")
@@ -1049,6 +1123,7 @@ pub fn parse_gmail_message_json(
         is_important,
         label_ids,
         attachments,
+        body_html,
         web_url,
     })
 }
@@ -1391,7 +1466,11 @@ fn build_gmail_markdown_context(messages: &[GmailMessageSummary]) -> String {
         if !m.attachments.is_empty() {
             md.push_str(&format!(
                 "- **Adjuntos**: {}\n",
-                m.attachments.join(", ")
+                m.attachments
+                    .iter()
+                    .map(|a| a.filename.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         md.push_str("\n### Contenido\n\n");
@@ -1421,6 +1500,7 @@ pub async fn api_google_status_handler() -> impl IntoResponse {
         "email": cfg.user_email,
         "name": cfg.user_name,
         "picture": cfg.user_picture,
+        "canModifyMail": cfg.can_modify_mail(),
     }))
 }
 
@@ -1776,8 +1856,13 @@ pub async fn api_google_oauth_callback_handler(
         cache.clear();
     }
 
+    let granted_scope = tok_json
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let updated = update_user_config(|c| {
         c.google.access_token = Some(access_token.clone());
+        c.google.granted_scopes = granted_scope.clone();
         if let Some(rt) = refresh_token {
             c.google.refresh_token = Some(rt);
         }
@@ -2257,9 +2342,350 @@ pub async fn api_google_prepare_context_handler(
     .into_response()
 }
 
+// ============================================================================
+// GMAIL DETAIL DIALOG: thread, mark-read, attachments download, open-path
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailThreadQuery {
+    pub thread_id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkReadPayload {
+    pub thread_id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadAttachmentPayload {
+    pub message_id: String,
+    pub attachment_id: String,
+    pub filename: String,
+}
+
+#[derive(Deserialize, Default)]
+pub struct OpenPathPayload {
+    pub path: String,
+    #[serde(default)]
+    pub reveal: bool,
+}
+
+pub fn downloads_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("mdv-downloads")))
+        .unwrap_or_else(|| std::env::temp_dir().join("mdv-downloads"))
+}
+
+pub fn sanitize_download_filename(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut out: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    out = out.trim().trim_matches('.').trim().to_string();
+    if out.is_empty() {
+        out = "adjunto".to_string();
+    }
+    let stem_upper = out
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3",
+    ];
+    if reserved.contains(&stem_upper.as_str()) {
+        out = format!("_{}", out);
+    }
+    if out.chars().count() > 150 {
+        let ext = Path::new(&out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.chars().take(10).collect::<String>()))
+            .unwrap_or_default();
+        let stem: String = out.chars().take(120).collect();
+        out = format!("{}{}", stem, ext);
+    }
+    out
+}
+
+pub fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let first = dir.join(filename);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(filename);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("adjunto");
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e))
+        .unwrap_or_default();
+    for n in 1..10_000 {
+        let cand = dir.join(format!("{} ({}){}", stem, n, ext));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{}-{}{}", stem, now_unix_secs(), ext))
+}
+
+fn gmail_auth_error_response(code: u16, err: String) -> Response {
+    (
+        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+        Json(serde_json::json!({
+            "ok": false,
+            "unauthorized": code == 401,
+            "error": err,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn api_google_gmail_thread_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GmailThreadQuery>,
+) -> Response {
+    let (access_token, cfg) = match ensure_valid_access_token(&state).await {
+        Ok(pair) => pair,
+        Err((code, err)) => return gmail_auth_error_response(code, err),
+    };
+    let url = format!(
+        "https://gmail.googleapis.com/gmail/v1/users/me/threads/{}?format=full",
+        urlencoding::encode(q.thread_id.trim())
+    );
+    let (status, json) = match google_http_request("GET", &url, Some(&access_token), None).await {
+        Ok(r) => r,
+        Err(e) => return gmail_auth_error_response(502, e),
+    };
+    if status == 401 {
+        return gmail_auth_error_response(401, "Sesión de Google expirada.".to_string());
+    }
+    if !(200..300).contains(&status) {
+        return gmail_auth_error_response(502, extract_google_error(status, &json));
+    }
+    let mut messages: Vec<GmailMessageSummary> = json
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| parse_gmail_message_json(m, cfg.user_email.as_deref()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = messages.len();
+    if total > 20 {
+        messages = messages.split_off(total - 20);
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "messages": messages,
+        "totalInThread": total,
+        "canModifyMail": cfg.can_modify_mail(),
+    }))
+    .into_response()
+}
+
+pub async fn api_google_gmail_mark_read_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<MarkReadPayload>,
+) -> Response {
+    let (access_token, cfg) = match ensure_valid_access_token(&state).await {
+        Ok(pair) => pair,
+        Err((code, err)) => return gmail_auth_error_response(code, err),
+    };
+    if !cfg.can_modify_mail() {
+        return Json(serde_json::json!({
+            "ok": false,
+            "needsReconnect": true,
+            "error": "Para marcar como leído debes reconectar tu cuenta de Google (nuevo permiso).",
+        }))
+        .into_response();
+    }
+    let thread_id = payload.thread_id.trim().to_string();
+    let url = format!(
+        "https://gmail.googleapis.com/gmail/v1/users/me/threads/{}/modify",
+        urlencoding::encode(&thread_id)
+    );
+    let body = "{\"removeLabelIds\":[\"UNREAD\"]}";
+    let (status, json) =
+        match google_http_request_json("POST", &url, Some(&access_token), body).await {
+            Ok(r) => r,
+            Err(e) => return gmail_auth_error_response(502, e),
+        };
+    if status == 403 {
+        return Json(serde_json::json!({
+            "ok": false,
+            "needsReconnect": true,
+            "error": "Permiso insuficiente: reconecta tu cuenta de Google.",
+        }))
+        .into_response();
+    }
+    if !(200..300).contains(&status) {
+        return gmail_auth_error_response(502, extract_google_error(status, &json));
+    }
+    if let Ok(mut cache) = state.google.cached_messages.lock() {
+        for m in cache.values_mut() {
+            if m.thread_id == thread_id {
+                m.is_unread = false;
+                m.label_ids.retain(|l| l != "UNREAD");
+            }
+        }
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+pub async fn api_google_gmail_attachment_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<DownloadAttachmentPayload>,
+) -> Response {
+    let (access_token, _cfg) = match ensure_valid_access_token(&state).await {
+        Ok(pair) => pair,
+        Err((code, err)) => return gmail_auth_error_response(code, err),
+    };
+    if payload.attachment_id.trim().is_empty() {
+        return gmail_auth_error_response(400, "El adjunto no tiene identificador.".to_string());
+    }
+    let url = format!(
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}/attachments/{}",
+        urlencoding::encode(payload.message_id.trim()),
+        urlencoding::encode(payload.attachment_id.trim())
+    );
+    let (status, json) = match google_http_request("GET", &url, Some(&access_token), None).await {
+        Ok(r) => r,
+        Err(e) => return gmail_auth_error_response(502, e),
+    };
+    if !(200..300).contains(&status) {
+        return gmail_auth_error_response(502, extract_google_error(status, &json));
+    }
+    let Some(data_b64) = json.get("data").and_then(|v| v.as_str()) else {
+        return gmail_auth_error_response(502, "Gmail no devolvió datos del adjunto.".to_string());
+    };
+    let cleaned: String = data_b64.chars().filter(|c| !c.is_whitespace()).collect();
+    let unpadded = cleaned.trim_end_matches('=');
+    let bytes = match URL_SAFE_NO_PAD
+        .decode(unpadded)
+        .or_else(|_| STANDARD_NO_PAD.decode(unpadded))
+    {
+        Ok(b) => b,
+        Err(_) => return gmail_auth_error_response(502, "Adjunto con codificación inválida.".to_string()),
+    };
+    if bytes.len() > 50 * 1024 * 1024 {
+        return gmail_auth_error_response(413, "El adjunto supera el límite de 50 MB.".to_string());
+    }
+    let dir = downloads_dir();
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return gmail_auth_error_response(500, format!("No se pudo crear la carpeta de descargas: {}", e));
+    }
+    let name = sanitize_download_filename(&payload.filename);
+    let path = unique_download_path(&dir, &name);
+    if let Err(e) = fs::write(&path, &bytes) {
+        return gmail_auth_error_response(500, format!("No se pudo guardar el adjunto: {}", e));
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "path": path.to_string_lossy(),
+        "fileName": path.file_name().map(|n| n.to_string_lossy().to_string()),
+        "size": bytes.len(),
+    }))
+    .into_response()
+}
+
+pub async fn api_open_path_handler(Json(payload): Json<OpenPathPayload>) -> Response {
+    let dir = downloads_dir();
+    let (Ok(canon_dir), Ok(canon_path)) = (dir.canonicalize(), PathBuf::from(&payload.path).canonicalize())
+    else {
+        return gmail_auth_error_response(404, "Archivo no encontrado.".to_string());
+    };
+    if !canon_path.starts_with(&canon_dir) {
+        return gmail_auth_error_response(403, "Solo se pueden abrir archivos de la carpeta de descargas.".to_string());
+    }
+    let target = canon_path.to_string_lossy().to_string();
+    #[cfg(windows)]
+    let target_clean = target.strip_prefix(r"\\?\").unwrap_or(&target).to_string();
+    #[cfg(not(windows))]
+    let target_clean = target.clone();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = if payload.reveal {
+            let mut c = std::process::Command::new("explorer");
+            c.arg(format!("/select,{}", target_clean));
+            c
+        } else {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/c", "start", "", &target_clean]);
+            c.creation_flags(0x08000000);
+            c
+        };
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut c = std::process::Command::new("/usr/bin/open");
+        if payload.reveal {
+            c.arg("-R");
+        }
+        let _ = c.arg(&target_clean).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let open_target = if payload.reveal {
+            canon_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or(target_clean.clone())
+        } else {
+            target_clean.clone()
+        };
+        let _ = std::process::Command::new("xdg-open").arg(open_target).spawn();
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitizes_download_names_and_dedupes_with_counter() {
+        assert_eq!(sanitize_download_filename("../../x.exe"), "x.exe");
+        assert_eq!(sanitize_download_filename("C:\\a\\b\\inf?orme*.pdf"), "inf_orme_.pdf");
+        assert_eq!(sanitize_download_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_download_filename("  ..  "), "adjunto");
+        let dir = std::env::temp_dir().join(format!("mdv_dl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = unique_download_path(&dir, "informe.pdf");
+        assert_eq!(p1.file_name().unwrap(), "informe.pdf");
+        fs::write(&p1, b"a").unwrap();
+        let p2 = unique_download_path(&dir, "informe.pdf");
+        assert_eq!(p2.file_name().unwrap(), "informe (1).pdf");
+        fs::write(&p2, b"b").unwrap();
+        let p3 = unique_download_path(&dir, "informe.pdf");
+        assert_eq!(p3.file_name().unwrap(), "informe (2).pdf");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn can_modify_mail_depends_on_granted_scopes() {
+        let mut cfg = GoogleConfig::default();
+        assert!(!cfg.can_modify_mail());
+        cfg.granted_scopes = Some("openid https://www.googleapis.com/auth/gmail.readonly".into());
+        assert!(!cfg.can_modify_mail());
+        cfg.granted_scopes = Some("openid https://www.googleapis.com/auth/gmail.modify".into());
+        assert!(cfg.can_modify_mail());
+    }
 
     #[test]
     fn sha256_and_pkce_s256_match_rfc7636_test_vectors() {
@@ -2336,7 +2762,12 @@ mod tests {
         assert_eq!(parsed_msg.from_email, "ana@empresa.cl");
         assert!(parsed_msg.is_unread);
         assert!(parsed_msg.is_important);
-        assert_eq!(parsed_msg.attachments, vec!["informe-q4.pdf".to_string()]);
+        assert_eq!(parsed_msg.attachments.len(), 1);
+        assert_eq!(parsed_msg.attachments[0].filename, "informe-q4.pdf");
+        assert_eq!(parsed_msg.attachments[0].attachment_id, "att-1");
+        assert_eq!(parsed_msg.attachments[0].size, 42000);
+        assert_eq!(parsed_msg.attachments[0].message_id, "18f123abc");
+        assert!(parsed_msg.body_html.as_deref().unwrap_or("").contains("<b>equipo</b>"));
         assert!(parsed_msg.body_text.contains("Hola equipo,"));
         assert!(parsed_msg.body_text.contains("- Punto 2 & final"));
         assert!(!parsed_msg.body_text.contains("color:red"));

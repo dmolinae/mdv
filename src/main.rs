@@ -995,6 +995,7 @@ fn build_html_shell(
         "google": {
             "connected": g_cfg.is_connected(),
             "hasClientCredentials": g_creds.is_some(),
+            "canModifyMail": g_cfg.can_modify_mail(),
             "credentialsSource": g_creds.map(|c| c.source),
             "email": g_cfg.user_email,
             "name": g_cfg.user_name,
@@ -1231,16 +1232,16 @@ fn build_html_shell(
       </div>
 
       <div class="mdv-btn-pill-group" role="group" aria-label="Panel lateral">
-        <button type="button" class="mdv-tool-btn is-active" data-top-tab="markdown" title="Abrir tab Markdown (Alt+1)">
+        <button type="button" class="mdv-tool-btn" id="mdv-md-open-btn" title="Abrir un archivo Markdown junto a la terminal (Alt+M)">
           <span>Markdown</span>
         </button>
-        <button type="button" class="mdv-tool-btn" data-top-tab="clickup" title="Abrir tab Clickup (Alt+2)">
+        <button type="button" class="mdv-tool-btn is-active" data-top-tab="clickup" title="Abrir tab Clickup (Alt+1)">
           <span>Clickup</span>
         </button>
-        <button type="button" class="mdv-tool-btn" data-top-tab="calendar" title="Abrir tab Google Calendar (Alt+3)">
+        <button type="button" class="mdv-tool-btn" data-top-tab="calendar" title="Abrir tab Google Calendar (Alt+2)">
           <span>Calendar</span>
         </button>
-        <button type="button" class="mdv-tool-btn" data-top-tab="mail" title="Abrir tab Gmail (Alt+4)">
+        <button type="button" class="mdv-tool-btn" data-top-tab="mail" title="Abrir tab Gmail (Alt+3)">
           <span>Mail</span>
         </button>
         <button type="button" id="mdv-toggle-side-zone" class="mdv-tool-btn is-active" title="Mostrar/ocultar panel lateral (Alt+B)">
@@ -1276,14 +1277,10 @@ fn build_html_shell(
 
     <div id="mdv-zone-resizer" class="mdv-zone-resizer" title="Arrastra para redimensionar · Doble clic restablecer"></div>
 
-    <section id="mdv-side-zone" class="mdv-side-zone" data-active-tab="markdown" aria-label="Panel lateral con pestañas">
+    <section id="mdv-side-zone" class="mdv-side-zone" data-active-tab="clickup" aria-label="Panel lateral con pestañas">
       <div class="mdv-side-tabbar">
         <div class="mdv-side-tabs" role="tablist">
-          <button type="button" class="mdv-side-tab is-active" role="tab" aria-selected="true" data-side-tab="markdown">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M1.75 2h12.5c.966 0 1.75.784 1.75 1.75v8.5A1.75 1.75 0 0 1 14.25 14H1.75A1.75 1.75 0 0 1 0 12.25v-8.5C0 2.784.784 2 1.75 2ZM1.5 3.75v8.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25v-8.5a.25.25 0 0 0-.25-.25H1.75a.25.25 0 0 0-.25.25ZM3 10.5v-5h1.5l1.5 2 1.5-2H9v5H7.5V7.6L6 9.6l-1.5-2v2.9H3Zm8.5 0L9.5 8h1.25V5.5h1.5V8h1.25l-2 2.5Z"/></svg>
-            <span>Markdown</span>
-          </button>
-          <button type="button" class="mdv-side-tab" role="tab" aria-selected="false" data-side-tab="clickup">
+          <button type="button" class="mdv-side-tab is-active" role="tab" aria-selected="true" data-side-tab="clickup">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M8 1.5 2.5 6.3l1.8 2.05L8 5.1l3.7 3.25 1.8-2.05L8 1.5Zm-4.3 8.15-1.6 2.1C3.75 13.3 5.75 14.2 8 14.2s4.25-.9 5.9-2.45l-1.6-2.1C11.1 10.8 9.65 11.5 8 11.5s-3.1-.7-4.3-1.85Z"/></svg>
             <span>Clickup</span>
             <span id="mdv-cu-count-chip" class="mdv-count-chip" hidden>0</span>
@@ -1300,7 +1297,7 @@ fn build_html_shell(
           </button>
         </div>
 
-        <div id="mdv-md-toolbar" class="mdv-side-toolbar" data-overlayscrollbars-initialize>
+        <div id="mdv-md-toolbar" class="mdv-side-toolbar" data-overlayscrollbars-initialize hidden style="display:none">
           <div class="mdv-side-toolbar-inner">
             <button type="button" id="mdv-toggle-files" class="mdv-pane-btn{active_btn_cls}" title="Mostrar/ocultar árbol de archivos .md (e)">
               <span>Archivos</span>
@@ -1337,7 +1334,8 @@ fn build_html_shell(
         </div>
       </div>
 
-      <div id="mdv-tab-markdown" class="mdv-side-tabpanel">
+      <!-- v2.8: el visor Markdown vive ahora como panel dentro de las terminales. Este bloque queda oculto solo como andamiaje interno. -->
+      <div id="mdv-tab-markdown" class="mdv-side-tabpanel" hidden style="display:none" aria-hidden="true">
         <aside class="mdv-sidebar-files">
           <div class="mdv-explorer-top">
             <div class="mdv-explorer-header">
@@ -1369,7 +1367,7 @@ fn build_html_shell(
         </aside>
       </div>
 
-      <div id="mdv-tab-clickup" class="mdv-side-tabpanel mdv-cu-panel" hidden>
+      <div id="mdv-tab-clickup" class="mdv-side-tabpanel mdv-cu-panel">
         <div id="mdv-cu-auth-view" class="mdv-cu-auth-wrap" data-overlayscrollbars-initialize>
           <div class="mdv-cu-card">
             <div class="mdv-cu-card-head">
@@ -4324,6 +4322,10 @@ fn main() {
                 "/api/clickup/resolve-claude-session",
                 post(claude_sessions::api_resolve_claude_session_handler),
             )
+            .route(
+                "/api/claude/md-activity",
+                post(claude_sessions::api_claude_md_activity_handler),
+            )
             .route("/api/google/status", get(google::api_google_status_handler))
             .route(
                 "/api/google/save-client-json",
@@ -4353,6 +4355,16 @@ fn main() {
                 "/api/google/prepare-context",
                 post(google::api_google_prepare_context_handler),
             )
+            .route("/api/google/gmail/thread", get(google::api_google_gmail_thread_handler))
+            .route(
+                "/api/google/gmail/mark-read",
+                post(google::api_google_gmail_mark_read_handler),
+            )
+            .route(
+                "/api/google/gmail/attachment",
+                post(google::api_google_gmail_attachment_handler),
+            )
+            .route("/api/open-path", post(google::api_open_path_handler))
             .route("/api/github/task-prs", post(github::api_github_task_prs_handler))
             .route("/api/update/check", get(updater::api_update_check_handler))
             .route("/api/update/install", post(updater::api_update_install_handler))

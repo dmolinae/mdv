@@ -239,6 +239,8 @@ struct HistorySessionHint {
 pub struct ClaudeSessionsRuntime {
     jsonl_cache: Mutex<HashMap<PathBuf, CachedJsonlEntry>>,
     history_cache: Mutex<HashMap<PathBuf, CachedHistoryEntry>>,
+    /// `.jsonl` -> `cwd` (el cwd de una sesión no cambia; evita releer la cabecera en cada sondeo).
+    md_cwd_cache: Mutex<HashMap<PathBuf, String>>,
 }
 
 fn system_time_to_ms(st: Option<SystemTime>) -> u64 {
@@ -1719,6 +1721,369 @@ pub async fn api_resolve_claude_session_handler(
     Json(resp)
 }
 
+
+// ============================================================================
+// MD ACTIVITY: detecta qué archivos .md toca Claude Code en una carpeta (chip en el pane)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MdActivityRequest {
+    pub cwd: Option<String>,
+    pub wsl_distro: Option<String>,
+    /// Solo eventos con timestamp >= este valor (inicio de Claude en ese pane).
+    #[serde(default)]
+    pub since_ms: u64,
+    /// `.jsonl` leído en la respuesta anterior (si cambia de sesión se ignora `cursor`).
+    pub file: Option<String>,
+    /// Offset de bytes ya consumido en `file`.
+    pub cursor: Option<u64>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MdActivityEvent {
+    pub path: String,
+    /// `read` | `edit` | `write`
+    pub action: String,
+    pub ts_ms: u64,
+}
+
+#[derive(Serialize, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MdActivityResponse {
+    pub ok: bool,
+    pub found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub cursor: u64,
+    pub events: Vec<MdActivityEvent>,
+}
+
+const MD_ACTIVITY_FIRST_READ_BYTES: u64 = 256 * 1024;
+const MD_ACTIVITY_MAX_CHUNK_BYTES: u64 = 1024 * 1024;
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// `2026-12-05T17:10:29.123Z` -> ms desde epoch (UTC). Ignora offsets distintos de `Z`.
+fn parse_iso8601_ms(ts: &str) -> Option<u64> {
+    let t = ts.trim();
+    let (date, time) = t.split_once('T')?;
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let mo: i64 = dp.next()?.parse().ok()?;
+    let d: i64 = dp.next()?.parse().ok()?;
+    let time = time.trim_end_matches('Z');
+    let (hms, frac) = match time.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (time, ""),
+    };
+    let mut tp = hms.split(':');
+    let h: i64 = tp.next()?.parse().ok()?;
+    let mi: i64 = tp.next()?.parse().ok()?;
+    let sec: i64 = tp.next()?.parse().ok()?;
+    let mut ms: i64 = 0;
+    if !frac.is_empty() {
+        let digits: String = frac.chars().filter(|c| c.is_ascii_digit()).take(3).collect();
+        if !digits.is_empty() {
+            ms = format!("{:0<3}", digits).parse().ok()?;
+        }
+    }
+    let days = days_from_civil(y, mo, d);
+    let total = ((days * 24 + h) * 60 + mi) * 60 + sec;
+    if total < 0 {
+        return None;
+    }
+    Some(total as u64 * 1000 + ms as u64)
+}
+
+fn is_markdown_like_path(p: &str) -> bool {
+    let low = p.trim().to_ascii_lowercase();
+    low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdx")
+}
+
+/// Ruta tal como la reporta Claude -> ruta que mdv puede abrir en este host.
+fn md_activity_host_path(raw: &str, session_cwd: &str, wsl_distro: Option<&str>) -> String {
+    let raw = raw.trim();
+    let is_abs = raw.starts_with('/') || raw.starts_with('\\') || raw.as_bytes().get(1) == Some(&b':');
+    let abs = if is_abs || session_cwd.is_empty() {
+        raw.to_string()
+    } else {
+        format!("{}/{}", session_cwd.trim_end_matches('/'), raw.trim_start_matches("./"))
+    };
+    if cfg!(windows) {
+        if let Some(distro) = wsl_distro.filter(|d| !d.is_empty()) {
+            if abs.starts_with('/') {
+                let rel = abs.trim_start_matches('/').replace('/', "\\");
+                return format!(r"\\wsl.localhost\{}\{}", distro, rel);
+            }
+        }
+    }
+    abs
+}
+
+/// Extrae los `tool_use` sobre archivos .md de un trozo de `.jsonl` (líneas completas).
+fn md_activity_from_jsonl_chunk(
+    chunk: &str,
+    since_ms: u64,
+    session_cwd: &str,
+    wsl_distro: Option<&str>,
+) -> Vec<MdActivityEvent> {
+    let mut best: HashMap<(String, String), MdActivityEvent> = HashMap::new();
+    for line in chunk.lines() {
+        let line = line.trim();
+        if line.is_empty() || !line.contains("tool_use") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let ts_ms = val
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso8601_ms)
+            .unwrap_or(0);
+        if ts_ms < since_ms {
+            continue;
+        }
+        let Some(blocks) = val
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_array())
+        else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
+                continue;
+            }
+            let action = match block.get("name").and_then(|v| v.as_str()) {
+                Some("Read") => "read",
+                Some("Edit") | Some("MultiEdit") | Some("NotebookEdit") => "edit",
+                Some("Write") => "write",
+                _ => continue,
+            };
+            let input = block.get("input");
+            let Some(raw_path) = input
+                .and_then(|i| i.get("file_path").or_else(|| i.get("notebook_path")))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            if !is_markdown_like_path(raw_path) {
+                continue;
+            }
+            let path = md_activity_host_path(raw_path, session_cwd, wsl_distro);
+            let key = (path.clone(), action.to_string());
+            let ev = MdActivityEvent {
+                path,
+                action: action.to_string(),
+                ts_ms,
+            };
+            match best.get(&key) {
+                Some(prev) if prev.ts_ms >= ts_ms => {}
+                _ => {
+                    best.insert(key, ev);
+                }
+            }
+        }
+    }
+    let mut out: Vec<MdActivityEvent> = best.into_values().collect();
+    out.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.path.cmp(&b.path)));
+    out
+}
+
+/// Lee solo la cola del archivo: desde `cursor` (si es válido) o los últimos 256 KB.
+/// Devuelve el texto de las líneas completas y el nuevo offset.
+fn read_jsonl_new_lines(path: &Path, cursor: Option<u64>) -> Option<(String, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut start = match cursor {
+        Some(c) if c <= len => c,
+        _ => len.saturating_sub(MD_ACTIVITY_FIRST_READ_BYTES),
+    };
+    if len.saturating_sub(start) > MD_ACTIVITY_MAX_CHUNK_BYTES {
+        start = len - MD_ACTIVITY_MAX_CHUNK_BYTES;
+    }
+    // Si empezamos a mitad de archivo hay que descartar la línea parcial inicial.
+    let drop_first_partial = start > 0 && cursor.map(|c| c != start).unwrap_or(true);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.take(len - start).read_to_end(&mut buf).ok()?;
+
+    let mut begin = 0usize;
+    if drop_first_partial {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(i) => begin = i + 1,
+            None => return Some((String::new(), start + buf.len() as u64)),
+        }
+    }
+    let last_nl = buf.iter().rposition(|b| *b == b'\n');
+    let Some(last_nl) = last_nl else {
+        // Sin línea completa nueva: mantener el cursor donde estaba.
+        return Some((String::new(), start + begin as u64));
+    };
+    if last_nl < begin {
+        return Some((String::new(), start + begin as u64));
+    }
+    let text = String::from_utf8_lossy(&buf[begin..=last_nl]).to_string();
+    Some((text, start + last_nl as u64 + 1))
+}
+
+fn jsonl_file_cwd(runtime: &ClaudeSessionsRuntime, path: &Path) -> Option<String> {
+    if let Ok(g) = runtime.md_cwd_cache.lock() {
+        if let Some(c) = g.get(path) {
+            return Some(c.clone());
+        }
+    }
+    let f = File::open(path).ok()?;
+    for line in BufReader::new(f).lines().take(60).flatten() {
+        if !line.contains("\"cwd\"") {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+            if let Some(cwd) = val.get("cwd").and_then(|v| v.as_str()).filter(|c| !c.is_empty()) {
+                if let Ok(mut g) = runtime.md_cwd_cache.lock() {
+                    g.insert(path.to_path_buf(), cwd.to_string());
+                }
+                return Some(cwd.to_string());
+            }
+        }
+    }
+    None
+}
+
+struct ActiveSessionFile {
+    path: PathBuf,
+    wsl_distro: Option<String>,
+    raw_cwd: String,
+}
+
+/// `.jsonl` más reciente (por mtime) cuyo cwd coincide con el del pane.
+fn find_active_session_file(
+    runtime: &ClaudeSessionsRuntime,
+    roots: &[(Option<String>, PathBuf)],
+    req_cwd: &str,
+    since_ms: u64,
+) -> Option<ActiveSessionFile> {
+    let mut candidates: Vec<(u64, PathBuf, Option<String>)> = Vec::new();
+    for (distro, claude_dir) in roots {
+        let Ok(proj_entries) = fs::read_dir(claude_dir.join("projects")) else {
+            continue;
+        };
+        for proj in proj_entries.flatten() {
+            if !proj.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(proj.path()) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let path = f.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let name = f.file_name().to_string_lossy().to_string();
+                if name.starts_with("agent-") || name.starts_with('.') {
+                    continue;
+                }
+                let mtime = system_time_to_ms(f.metadata().ok().and_then(|m| m.modified().ok()));
+                if mtime.saturating_add(5_000) < since_ms {
+                    continue;
+                }
+                candidates.push((mtime, path, distro.clone()));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path, distro) in candidates.into_iter().take(40) {
+        if let Some(cwd) = jsonl_file_cwd(runtime, &path) {
+            if session_cwd_matches_request(&cwd, req_cwd) {
+                return Some(ActiveSessionFile {
+                    path,
+                    wsl_distro: distro,
+                    raw_cwd: cwd,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn scan_md_activity(
+    runtime: &ClaudeSessionsRuntime,
+    roots: &[(Option<String>, PathBuf)],
+    req: &MdActivityRequest,
+) -> MdActivityResponse {
+    let req_cwd = req.cwd.as_deref().unwrap_or("").trim();
+    if req_cwd.is_empty() {
+        return MdActivityResponse {
+            ok: true,
+            ..Default::default()
+        };
+    }
+    let Some(active) = find_active_session_file(runtime, roots, req_cwd, req.since_ms) else {
+        return MdActivityResponse {
+            ok: true,
+            ..Default::default()
+        };
+    };
+    let file_str = active.path.to_string_lossy().to_string();
+    // Si la sesión activa cambió, el cursor anterior no sirve.
+    let cursor = if req.file.as_deref() == Some(file_str.as_str()) {
+        req.cursor
+    } else {
+        None
+    };
+    let Some((chunk, new_cursor)) = read_jsonl_new_lines(&active.path, cursor) else {
+        return MdActivityResponse {
+            ok: true,
+            found: true,
+            file: Some(file_str),
+            cursor: cursor.unwrap_or(0),
+            events: Vec::new(),
+        };
+    };
+    let events = md_activity_from_jsonl_chunk(
+        &chunk,
+        req.since_ms,
+        &active.raw_cwd,
+        active.wsl_distro.as_deref().or(req.wsl_distro.as_deref()),
+    );
+    MdActivityResponse {
+        ok: true,
+        found: true,
+        file: Some(file_str),
+        cursor: new_cursor,
+        events,
+    }
+}
+
+pub async fn api_claude_md_activity_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MdActivityRequest>,
+) -> impl IntoResponse {
+    let resp = tokio::task::spawn_blocking(move || {
+        let roots = discover_claude_roots(&state, req.wsl_distro.as_deref());
+        scan_md_activity(&state.claude_sessions, &roots, &req)
+    })
+    .await
+    .unwrap_or_default();
+    Json(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2036,5 +2401,140 @@ mod tests {
         );
         assert!(!r4.found_session);
         assert_eq!(r4.candidate_tokens, vec!["DEV-777"]);
+    }
+
+    #[test]
+    fn md_activity_filters_markdown_tool_uses_and_respects_cursor_and_cwd() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdv-md-activity-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let claude = tmp.join(".claude");
+        let proj = claude.join("projects").join("-home-dev-app");
+        let other = claude.join("projects").join("-home-dev-other");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        let line = |ts: &str, name: &str, key: &str, path: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "cwd": "/home/dev/app",
+                "timestamp": ts,
+                "message": { "role": "assistant", "content": [
+                    { "type": "text", "text": "ok" },
+                    { "type": "tool_use", "name": name, "input": { key: path } }
+                ]}
+            })
+            .to_string()
+        };
+        let user = serde_json::json!({
+            "type": "user", "cwd": "/home/dev/app", "timestamp": "2026-12-05T10:00:00.000Z",
+            "message": { "role": "user", "content": "hola" }
+        })
+        .to_string();
+
+        let f = proj.join("aaaaaaaa-0000-0000-0000-000000000001.jsonl");
+        let body1 = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            user,
+            line("2026-12-05T10:00:01.000Z", "Read", "file_path", "/home/dev/app/README.md"),
+            line("2026-12-05T10:00:02.000Z", "Edit", "file_path", "/home/dev/app/docs/PLAN.md"),
+            line("2026-12-05T10:00:03.000Z", "Edit", "file_path", "/home/dev/app/src/main.rs"),
+            line("2026-12-05T10:00:04.000Z", "Write", "file_path", "docs/NEW.mdx"),
+        );
+        fs::write(&f, &body1).unwrap();
+
+        // Sesión de otra carpeta: no debe aparecer.
+        let other_line = serde_json::json!({
+            "type": "assistant", "cwd": "/home/dev/other", "timestamp": "2026-12-05T10:00:05.000Z",
+            "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "name": "Edit", "input": { "file_path": "/home/dev/other/SECRET.md" } }
+            ]}
+        })
+        .to_string();
+        fs::write(
+            other.join("bbbbbbbb-0000-0000-0000-000000000002.jsonl"),
+            format!("{}\n", other_line),
+        )
+        .unwrap();
+
+        let rt = ClaudeSessionsRuntime::default();
+        let roots = vec![(None, claude.clone())];
+        let req = MdActivityRequest {
+            cwd: Some("/home/dev/app".to_string()),
+            ..Default::default()
+        };
+        let r1 = scan_md_activity(&rt, &roots, &req);
+        assert!(r1.found);
+        let paths: Vec<(&str, &str)> = r1
+            .events
+            .iter()
+            .map(|e| (e.path.as_str(), e.action.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("/home/dev/app/README.md", "read"),
+                ("/home/dev/app/docs/PLAN.md", "edit"),
+                ("/home/dev/app/docs/NEW.mdx", "write"),
+            ]
+        );
+        assert_eq!(r1.cursor, body1.len() as u64);
+
+        // Segunda lectura con cursor: solo lo nuevo (y una línea parcial queda pendiente).
+        let new_line = line("2026-12-05T10:01:00.000Z", "Edit", "file_path", "/home/dev/app/README.md");
+        let partial = &new_line[..new_line.len() / 2];
+        let mut body2 = body1.clone();
+        body2.push_str(&format!("{}\n{}", new_line, partial));
+        fs::write(&f, &body2).unwrap();
+        let req2 = MdActivityRequest {
+            cwd: Some("/home/dev/app".to_string()),
+            file: r1.file.clone(),
+            cursor: Some(r1.cursor),
+            ..Default::default()
+        };
+        let r2 = scan_md_activity(&rt, &roots, &req2);
+        assert_eq!(r2.events.len(), 1);
+        assert_eq!(r2.events[0].action, "edit");
+        assert_eq!(r2.events[0].path, "/home/dev/app/README.md");
+        assert_eq!(r2.cursor, (body1.len() + new_line.len() + 1) as u64);
+
+        // since_ms posterior a todo: sin eventos.
+        let req3 = MdActivityRequest {
+            cwd: Some("/home/dev/app".to_string()),
+            since_ms: parse_iso8601_ms("2026-12-05T11:00:00Z").unwrap(),
+            ..Default::default()
+        };
+        assert!(scan_md_activity(&rt, &roots, &req3).events.is_empty());
+
+        // cwd sin sesión: found=false.
+        let req4 = MdActivityRequest {
+            cwd: Some("/home/dev/ninguna".to_string()),
+            ..Default::default()
+        };
+        assert!(!scan_md_activity(&rt, &roots, &req4).found);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_iso8601_timestamps_to_epoch_ms() {
+        assert_eq!(parse_iso8601_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601_ms("1970-01-02T00:00:01.5Z"), Some(86_401_500));
+        assert_eq!(parse_iso8601_ms("2026-12-05T17:10:29.123Z"), Some(1_796_490_629_123));
+        assert_eq!(parse_iso8601_ms("basura"), None);
+    }
+
+    #[test]
+    fn md_activity_converts_relative_paths_against_session_cwd() {
+        assert_eq!(
+            md_activity_host_path("docs/A.md", "/home/dev/app", None),
+            "/home/dev/app/docs/A.md"
+        );
+        assert_eq!(md_activity_host_path("/x/y.md", "/home/dev/app", None), "/x/y.md");
     }
 }

@@ -2833,7 +2833,7 @@ html, body {
   contain: layout style paint;
 }
 
-.mdv-term-zone[data-total-terms="1"] .mdv-pane:not([data-task-id]) [data-pane-close] {
+.mdv-term-zone[data-total-terms="1"] .mdv-pane:not([data-task-id]):not([data-pane-kind="markdown"]) [data-pane-close] {
   display: none;
 }
 
@@ -6133,6 +6133,257 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   font-weight: 650;
 }
 
+.mdv-term-search {
+  position: absolute;
+  top: 8px;
+  right: 18px;
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+.mdv-term-search[hidden] {
+  display: none !important;
+}
+
+.mdv-term-search-input {
+  width: 190px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-heading);
+  font-family: inherit;
+  font-size: 0.8rem;
+  outline: none;
+}
+
+.mdv-term-search-input:focus {
+  border-color: var(--accent);
+}
+
+.mdv-term-search.is-error .mdv-term-search-input,
+.mdv-term-search.is-nomatch .mdv-term-search-input {
+  border-color: #ef4444;
+}
+
+.mdv-term-search-count {
+  min-width: 52px;
+  text-align: center;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.mdv-term-search.is-error .mdv-term-search-count,
+.mdv-term-search.is-nomatch .mdv-term-search-count {
+  color: #f87171;
+}
+
+.mdv-term-search-btn {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 0.76rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.mdv-term-search-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-heading);
+}
+
+.mdv-term-search-btn.is-active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.mdv-mail-dialog {
+  width: min(760px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mdv-mail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mdv-mail-subject {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 700;
+  color: var(--text-heading);
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.mdv-mail-note {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.mdv-mail-thread {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+
+.mdv-mail-msg {
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  padding: 8px 12px;
+}
+
+.mdv-mail-msg > summary {
+  cursor: pointer;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 0.84rem;
+  color: var(--text-heading);
+  list-style: none;
+}
+
+.mdv-mail-msg > summary::-webkit-details-marker {
+  display: none;
+}
+
+.mdv-mail-msg-date {
+  margin-left: auto;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.mdv-mail-msg-snip {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.mdv-mail-msg-meta {
+  margin: 8px 0 4px;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  word-break: break-word;
+}
+
+.mdv-mail-msg-meta span {
+  display: inline-block;
+  min-width: 34px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.mdv-mail-msg-actions {
+  margin: 6px 0;
+}
+
+.mdv-mail-body {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+
+.mdv-mail-html {
+  width: 100%;
+  min-height: 140px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.mdv-mail-atts {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mdv-mail-atts-title {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.mdv-mail-att {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.mdv-mail-att-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8rem;
+  color: var(--text-heading);
+}
+
+.mdv-mail-att-size {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.mdv-mail-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .mdv-gmail-att-chip {
   display: inline-flex;
   align-items: center;
@@ -6146,3 +6397,186 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
 }
 
 
+
+
+/* ===== v2.8: Markdown como panel dentro de las terminales ===== */
+.mdv-term-zone .mdv-pane[data-pane-kind="markdown"] {
+  background: var(--bg-app);
+  min-width: 160px;
+}
+.mdv-term-zone .mdv-pane[data-pane-kind="markdown"].is-zone-focused {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+.mdv-term-zone .mdv-pane[data-pane-kind="markdown"] .mdv-article {
+  padding: 20px 26px 72px;
+}
+.mdv-md-glyph {
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.mdv-md-toc-pop {
+  position: absolute;
+  top: 34px;
+  right: 8px;
+  z-index: 25;
+  min-width: 200px;
+  max-width: min(360px, 90%);
+  max-height: 60%;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+.mdv-md-toc-item {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  text-align: left;
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mdv-md-toc-item:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text);
+}
+.mdv-md-toc-item.mdv-toc-level-2 { padding-left: 18px; }
+.mdv-md-toc-item.mdv-toc-level-3 { padding-left: 28px; }
+.mdv-md-toc-item.mdv-toc-level-4,
+.mdv-md-toc-item.mdv-toc-level-5,
+.mdv-md-toc-item.mdv-toc-level-6 { padding-left: 38px; }
+.mdv-md-toc-empty {
+  padding: 6px 10px;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+/* Chip "Claude tocó un .md" en la cabecera de la terminal */
+.mdv-md-chip {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, #3fb950 55%, transparent);
+  background: color-mix(in srgb, #3fb950 14%, transparent);
+  color: #3fb950;
+  font: inherit;
+  font-size: 0.72rem;
+  line-height: 1;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mdv-md-chip:hover {
+  background: color-mix(in srgb, #3fb950 26%, transparent);
+}
+.mdv-md-chip.is-read {
+  border-color: var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+}
+.mdv-md-chip[hidden] {
+  display: none !important;
+}
+
+/* Buscador rápido de Markdown */
+.mdv-qp-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 12vh;
+  background: rgba(0, 0, 0, 0.35);
+}
+.mdv-qp {
+  width: min(640px, 92vw);
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+}
+.mdv-qp-input {
+  appearance: none;
+  border: 0;
+  border-bottom: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+  padding: 14px 16px;
+  outline: none;
+}
+.mdv-qp-list {
+  max-height: 48vh;
+  overflow: auto;
+  padding: 6px;
+}
+.mdv-qp-section {
+  padding: 8px 10px 4px;
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.mdv-qp-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 0.88rem;
+  color: var(--text);
+}
+.mdv-qp-item.is-selected {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.mdv-qp-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mdv-qp-badge {
+  flex: 0 0 auto;
+  font-size: 0.68rem;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: #3fb950;
+  background: color-mix(in srgb, #3fb950 14%, transparent);
+}
+.mdv-qp-empty {
+  padding: 18px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+.mdv-qp-hint {
+  padding: 8px 14px;
+  border-top: 1px solid var(--border-strong);
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
