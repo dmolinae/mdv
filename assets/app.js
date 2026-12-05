@@ -247,8 +247,44 @@
   // Side Panel Tabs & Toolbars
   const tabMarkdownPanelEl = document.getElementById('mdv-tab-markdown');
   const tabClickupPanelEl = document.getElementById('mdv-tab-clickup');
+  const tabCalendarPanelEl = document.getElementById('mdv-tab-calendar');
+  const tabMailPanelEl = document.getElementById('mdv-tab-mail');
   const mdToolbarEl = document.getElementById('mdv-md-toolbar');
   const cuToolbarEl = document.getElementById('mdv-cu-toolbar');
+  const gcalToolbarEl = document.getElementById('mdv-gcal-toolbar');
+  const gmailToolbarEl = document.getElementById('mdv-gmail-toolbar');
+
+  // Google Calendar & Gmail elements
+  const gcalCountChipEl = document.getElementById('mdv-gcal-count-chip');
+  const gcalRefreshBtn = document.getElementById('mdv-gcal-refresh');
+  const gcalSettingsBtn = document.getElementById('mdv-gcal-settings-btn');
+  const gcalAuthViewEl = document.getElementById('mdv-gcal-auth-view');
+  const gcalEventsViewEl = document.getElementById('mdv-gcal-events-view');
+  const gcalRangeSelect = document.getElementById('mdv-gcal-range-select');
+  const gcalUserBadgeEl = document.getElementById('mdv-gcal-user-badge');
+  const gcalSearchInput = document.getElementById('mdv-gcal-search');
+  const gcalSearchClearBtn = document.getElementById('mdv-gcal-search-clear');
+  const gcalErrorEl = document.getElementById('mdv-gcal-error');
+  const gcalLoadingEl = document.getElementById('mdv-gcal-loading');
+  const gcalEmptyEl = document.getElementById('mdv-gcal-empty');
+  const gcalListEl = document.getElementById('mdv-gcal-list');
+
+  const gmailCountChipEl = document.getElementById('mdv-gmail-count-chip');
+  const gmailRefreshBtn = document.getElementById('mdv-gmail-refresh');
+  const gmailSettingsBtn = document.getElementById('mdv-gmail-settings-btn');
+  const gmailAuthViewEl = document.getElementById('mdv-gmail-auth-view');
+  const gmailMessagesViewEl = document.getElementById('mdv-gmail-messages-view');
+  const gmailFilterSelect = document.getElementById('mdv-gmail-filter-select');
+  const gmailUserBadgeEl = document.getElementById('mdv-gmail-user-badge');
+  const gmailSearchInput = document.getElementById('mdv-gmail-search');
+  const gmailSearchClearBtn = document.getElementById('mdv-gmail-search-clear');
+  const gmailQueryBtn = document.getElementById('mdv-gmail-query-btn');
+  const gmailErrorEl = document.getElementById('mdv-gmail-error');
+  const gmailLoadingEl = document.getElementById('mdv-gmail-loading');
+  const gmailEmptyEl = document.getElementById('mdv-gmail-empty');
+  const gmailListEl = document.getElementById('mdv-gmail-list');
+  const gmailMoreWrapEl = document.getElementById('mdv-gmail-more-wrap');
+  const gmailLoadMoreBtn = document.getElementById('mdv-gmail-load-more');
 
   // ClickUp & Task Terminal elements
   const termParkEl = document.getElementById('mdv-term-park');
@@ -331,6 +367,12 @@
     });
     document.querySelectorAll('[data-top-tab="clickup"]').forEach((el) => {
       el.title = 'Abrir tab Clickup (⌘2)';
+    });
+    document.querySelectorAll('[data-top-tab="calendar"]').forEach((el) => {
+      el.title = 'Abrir tab Google Calendar (⌘3)';
+    });
+    document.querySelectorAll('[data-top-tab="mail"]').forEach((el) => {
+      el.title = 'Abrir tab Gmail (⌘4)';
     });
     if (btnToggleSideZone) {
       btnToggleSideZone.title = 'Mostrar/ocultar panel lateral (⌘B)';
@@ -532,6 +574,46 @@
     loading: false
   };
 
+  function isGoogleCalendarItemKey(id) {
+    return String(id || '').startsWith('gcal:');
+  }
+  function isGmailItemKey(id) {
+    return String(id || '').startsWith('gmail:');
+  }
+  function isGoogleItemKey(id) {
+    return isGoogleCalendarItemKey(id) || isGmailItemKey(id);
+  }
+
+  const googleState = {
+    connected: Boolean(initCfg.google?.connected),
+    hasClientCredentials: Boolean(initCfg.google?.hasClientCredentials),
+    credentialsSource: initCfg.google?.credentialsSource || '',
+    defaultClientJsonPath: initCfg.google?.defaultClientJsonPath || '',
+    email: initCfg.google?.email || '',
+    name: initCfg.google?.name || '',
+    showingSettings: false,
+    connecting: false,
+    authError: '',
+    calendar: {
+      range: localStorage.getItem('mdv-gcal-range') || 'upcoming',
+      events: [],
+      pinnedEvents: new Map(), // itemKey -> event
+      selectedIdx: -1,
+      loadedOnce: false,
+      loading: false
+    },
+    gmail: {
+      filter: localStorage.getItem('mdv-gmail-filter') || 'inbox',
+      serverQuery: '',
+      messages: [],
+      pinnedMessages: new Map(), // itemKey -> message
+      nextPageToken: '',
+      selectedIdx: -1,
+      loadedOnce: false,
+      loading: false
+    }
+  };
+
   function activeMdPane() {
     return mdPanes.get(focusedMdPaneId) || mdPanes.values().next().value || null;
   }
@@ -709,8 +791,20 @@
     }
     const pinnedTasks = [];
     for (const [taskId, taskObj] of cuState.pinnedTasks.entries()) {
-      if (openTaskIds.has(taskId)) {
+      if (openTaskIds.has(taskId) && !isGoogleItemKey(taskId)) {
         pinnedTasks.push(taskObj);
+      }
+    }
+    const pinnedGoogleEvents = [];
+    for (const [itemKey, evObj] of googleState.calendar.pinnedEvents.entries()) {
+      if (openTaskIds.has(itemKey)) {
+        pinnedGoogleEvents.push(evObj);
+      }
+    }
+    const pinnedGmailMessages = [];
+    for (const [itemKey, msgObj] of googleState.gmail.pinnedMessages.entries()) {
+      if (openTaskIds.has(itemKey)) {
+        pinnedGmailMessages.push(msgObj);
       }
     }
     return {
@@ -721,7 +815,9 @@
       focusedTermPaneId,
       termTree: serializeTermTree(termRootTree),
       hiddenTerms,
-      pinnedTasks
+      pinnedTasks,
+      pinnedGoogleEvents,
+      pinnedGmailMessages
     };
   }
 
@@ -2584,6 +2680,8 @@
   let cuTeamCombobox = null;
   let cuAreaCombobox = null;
   let cuGroupCombobox = null;
+  let gcalRangeCombobox = null;
+  let gmailFilterCombobox = null;
 
   function applyTermFont(fontKey, persist = true) {
     const validKey = TERM_FONTS[fontKey] ? fontKey : 'iosevka';
@@ -2760,8 +2858,20 @@
     if (announce) showToast(hidden ? 'Panel lateral oculto' : 'Panel lateral visible');
   }
 
+  const SIDE_TABS = ['markdown', 'clickup', 'calendar', 'mail'];
+  const SIDE_TAB_LABELS = {
+    markdown: 'Markdown',
+    clickup: 'Clickup',
+    calendar: 'Calendar',
+    mail: 'Mail'
+  };
+
+  function normalizeSideTabName(tabName) {
+    return SIDE_TABS.includes(tabName) ? tabName : 'markdown';
+  }
+
   function switchSideTab(tabName, { focusTab = false, announce = true } = {}) {
-    const nextTab = tabName === 'clickup' ? 'clickup' : 'markdown';
+    const nextTab = normalizeSideTabName(tabName);
     activeSideTab = nextTab;
     localStorage.setItem('mdv-side-tab', nextTab);
 
@@ -2773,17 +2883,32 @@
     sideZoneEl?.setAttribute('data-active-tab', nextTab);
     if (tabMarkdownPanelEl) tabMarkdownPanelEl.hidden = nextTab !== 'markdown';
     if (tabClickupPanelEl) tabClickupPanelEl.hidden = nextTab !== 'clickup';
+    if (tabCalendarPanelEl) tabCalendarPanelEl.hidden = nextTab !== 'calendar';
+    if (tabMailPanelEl) tabMailPanelEl.hidden = nextTab !== 'mail';
     if (mdToolbarEl) mdToolbarEl.hidden = nextTab !== 'markdown';
     if (cuToolbarEl) cuToolbarEl.hidden = nextTab !== 'clickup';
+    if (gcalToolbarEl) gcalToolbarEl.hidden = nextTab !== 'calendar';
+    if (gmailToolbarEl) gmailToolbarEl.hidden = nextTab !== 'mail';
     syncTabButtonsUi();
 
+    const wasSideZoneFocused = ['markdown', 'files', 'clickup', 'calendar', 'mail'].includes(focusZone);
     if (nextTab === 'clickup') {
       ensureClickUpBootstrapped();
-      if (focusTab || focusZone === 'markdown' || focusZone === 'files') {
+      if (focusTab || wasSideZoneFocused) {
         setFocusZone('clickup', null, false);
       }
+    } else if (nextTab === 'calendar') {
+      ensureGoogleCalendarBootstrapped();
+      if (focusTab || wasSideZoneFocused) {
+        setFocusZone('calendar', null, false);
+      }
+    } else if (nextTab === 'mail') {
+      ensureGmailBootstrapped();
+      if (focusTab || wasSideZoneFocused) {
+        setFocusZone('mail', null, false);
+      }
     } else {
-      if (focusTab || focusZone === 'clickup') {
+      if (focusTab || (wasSideZoneFocused && focusZone !== 'files')) {
         setFocusZone('markdown', focusedMdPaneId, false);
       }
       const mp = activeMdPane();
@@ -2792,7 +2917,7 @@
 
     requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
     scheduleSaveWorkspaceState();
-    if (announce) showToast(`Tab: ${nextTab === 'clickup' ? 'Clickup' : 'Markdown'}`);
+    if (announce) showToast(`Tab: ${SIDE_TAB_LABELS[nextTab] || 'Markdown'}`);
   }
 
   function toggleWideMode() {
@@ -5794,6 +5919,8 @@
                     'Enter',
                     'Digit1',
                     'Digit2',
+                    'Digit3',
+                    'Digit4',
                     'KeyB',
                     'KeyL',
                     'KeyP',
@@ -5854,7 +5981,7 @@
             !ev.shiftKey &&
             !ev.metaKey &&
             !isAltGraph &&
-            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'KeyB'].includes(ev.code)
+            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'KeyB'].includes(ev.code)
           ) {
             return false;
           }
@@ -6679,6 +6806,7 @@
 
   function extractCleanTaskCodeForPane(pane) {
     if (!pane?.taskMeta) return '';
+    if (isGoogleItemKey(pane.taskMeta.id)) return '';
     const rawCode = String(pane.taskMeta.code || '').trim().replace(/^#/, '');
     if (/^[A-Za-z]{2,12}-\d+$/.test(rawCode)) return rawCode.toUpperCase();
     const m = String(pane.taskMeta.name || '').match(/\b([A-Za-z]{2,12}-\d+)\b/);
@@ -7332,25 +7460,62 @@
   }
 
   function syncFocusedTerminalTaskHighlight({ scrollCard = false } = {}) {
-    if (!cuTaskListEl) return;
     const activeTaskId = getActiveTerminalTaskId();
     const zoneIsTerm = focusZone === 'terminal';
-    cuTaskListEl.querySelectorAll('.mdv-cu-task-item').forEach((li) => {
-      const tid = li.getAttribute('data-cu-task-id');
-      const isMatch = Boolean(activeTaskId && tid === activeTaskId);
-      li.classList.toggle('is-term-focused', isMatch);
-      li.classList.toggle('is-term-zone-live', isMatch && zoneIsTerm);
-      const pill = li.querySelector('[data-cu-focus-pill]');
-      if (pill) pill.hidden = !isMatch;
-      if (
-        isMatch &&
-        scrollCard &&
-        activeSideTab === 'clickup' &&
-        !document.body.classList.contains('hide-side-zone')
-      ) {
-        li.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-      }
-    });
+    if (cuTaskListEl) {
+      cuTaskListEl.querySelectorAll('.mdv-cu-task-item').forEach((li) => {
+        const tid = li.getAttribute('data-cu-task-id');
+        const isMatch = Boolean(activeTaskId && tid === activeTaskId);
+        li.classList.toggle('is-term-focused', isMatch);
+        li.classList.toggle('is-term-zone-live', isMatch && zoneIsTerm);
+        const pill = li.querySelector('[data-cu-focus-pill]');
+        if (pill) pill.hidden = !isMatch;
+        if (
+          isMatch &&
+          scrollCard &&
+          activeSideTab === 'clickup' &&
+          !document.body.classList.contains('hide-side-zone')
+        ) {
+          li.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      });
+    }
+    if (gcalListEl) {
+      gcalListEl.querySelectorAll('.mdv-gcal-item').forEach((li) => {
+        const key = li.getAttribute('data-gcal-item-key');
+        const isMatch = Boolean(activeTaskId && key === activeTaskId);
+        li.classList.toggle('is-term-focused', isMatch);
+        li.classList.toggle('is-term-zone-live', isMatch && zoneIsTerm);
+        const pill = li.querySelector('[data-cu-focus-pill]');
+        if (pill) pill.hidden = !isMatch;
+        if (
+          isMatch &&
+          scrollCard &&
+          activeSideTab === 'calendar' &&
+          !document.body.classList.contains('hide-side-zone')
+        ) {
+          li.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      });
+    }
+    if (gmailListEl) {
+      gmailListEl.querySelectorAll('.mdv-gmail-item').forEach((li) => {
+        const key = li.getAttribute('data-gmail-item-key');
+        const isMatch = Boolean(activeTaskId && key === activeTaskId);
+        li.classList.toggle('is-term-focused', isMatch);
+        li.classList.toggle('is-term-zone-live', isMatch && zoneIsTerm);
+        const pill = li.querySelector('[data-cu-focus-pill]');
+        if (pill) pill.hidden = !isMatch;
+        if (
+          isMatch &&
+          scrollCard &&
+          activeSideTab === 'mail' &&
+          !document.body.classList.contains('hide-side-zone')
+        ) {
+          li.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      });
+    }
   }
 
   function setFocusZone(zone, targetPaneId = null, announce = true) {
@@ -7359,6 +7524,8 @@
     // Clear previous focus visuals
     sidebarFilesEl?.classList.remove('is-zone-focused');
     tabClickupPanelEl?.classList.remove('is-zone-focused');
+    tabCalendarPanelEl?.classList.remove('is-zone-focused');
+    tabMailPanelEl?.classList.remove('is-zone-focused');
     btnFocusTermZone?.classList.toggle('is-active', zone === 'terminal');
     if (zone !== 'files' && treeCursorEl) treeCursorEl.classList.remove('is-tree-cursor');
     for (const mp of mdPanes.values()) {
@@ -7416,6 +7583,24 @@
       tabClickupPanelEl?.classList.add('is-zone-focused');
       if (vimPosEl) vimPosEl.textContent = 'CLICKUP';
       if (announce) showToast('Foco: Clickup');
+      return;
+    }
+
+    if (zone === 'calendar') {
+      if (activeSideTab !== 'calendar') switchSideTab('calendar', { announce: false });
+      if (document.activeElement?.closest('.xterm')) document.activeElement.blur();
+      tabCalendarPanelEl?.classList.add('is-zone-focused');
+      if (vimPosEl) vimPosEl.textContent = 'CALENDAR';
+      if (announce) showToast('Foco: Google Calendar');
+      return;
+    }
+
+    if (zone === 'mail') {
+      if (activeSideTab !== 'mail') switchSideTab('mail', { announce: false });
+      if (document.activeElement?.closest('.xterm')) document.activeElement.blur();
+      tabMailPanelEl?.classList.add('is-zone-focused');
+      if (vimPosEl) vimPosEl.textContent = 'MAIL';
+      if (announce) showToast('Foco: Gmail');
       return;
     }
 
@@ -7549,6 +7734,10 @@
         }
         if (activeSideTab === 'clickup') {
           setFocusZone('clickup');
+        } else if (activeSideTab === 'calendar') {
+          setFocusZone('calendar');
+        } else if (activeSideTab === 'mail') {
+          setFocusZone('mail');
         } else if (!document.body.classList.contains('hide-files')) {
           setFocusZone('files');
         } else {
@@ -7559,16 +7748,22 @@
       return;
     }
 
-    if (focusZone === 'clickup') {
+    if (focusZone === 'clickup' || focusZone === 'calendar' || focusZone === 'mail') {
       if (dir === 'left') {
         const targetTerm = pickEdgePane(termPanes, 'rightmost') || activeTermPane();
         if (targetTerm) setFocusZone('terminal', targetTerm.id);
       } else if (dir === 'right') {
-        switchSideTab('markdown', { focusTab: true });
+        const curIdx = SIDE_TABS.indexOf(activeSideTab);
+        const nextTab = SIDE_TABS[(curIdx + 1) % SIDE_TABS.length];
+        switchSideTab(nextTab, { focusTab: true });
       } else if (dir === 'down') {
-        moveClickUpSelection(1);
+        if (focusZone === 'clickup') moveClickUpSelection(1);
+        else if (focusZone === 'calendar') moveGoogleCalendarSelection(1);
+        else moveGmailSelection(1);
       } else if (dir === 'up') {
-        moveClickUpSelection(-1);
+        if (focusZone === 'clickup') moveClickUpSelection(-1);
+        else if (focusZone === 'calendar') moveGoogleCalendarSelection(-1);
+        else moveGmailSelection(-1);
       }
       return;
     }
@@ -7639,6 +7834,18 @@
   tabClickupPanelEl?.addEventListener('pointerdown', (e) => {
     if (focusZone !== 'clickup' && !e.target.closest('button, a')) {
       setFocusZone('clickup', null, false);
+    }
+  });
+
+  tabCalendarPanelEl?.addEventListener('pointerdown', (e) => {
+    if (focusZone !== 'calendar' && !e.target.closest('button, a')) {
+      setFocusZone('calendar', null, false);
+    }
+  });
+
+  tabMailPanelEl?.addEventListener('pointerdown', (e) => {
+    if (focusZone !== 'mail' && !e.target.closest('button, a')) {
+      setFocusZone('mail', null, false);
     }
   });
 
@@ -7734,6 +7941,20 @@
       return '';
     }
   });
+  if (gcalRangeSelect) {
+    gcalRangeSelect.value = googleState.calendar.range || 'upcoming';
+    gcalRangeCombobox = createMdvCombobox(gcalRangeSelect, {
+      kind: 'gcalrange',
+      searchable: false
+    });
+  }
+  if (gmailFilterSelect) {
+    gmailFilterSelect.value = googleState.gmail.filter || 'inbox';
+    gmailFilterCombobox = createMdvCombobox(gmailFilterSelect, {
+      kind: 'gmailfilter',
+      searchable: false
+    });
+  }
   uiScaleSelect?.addEventListener('change', (e) => applyUiScale(Number(e.target.value), true));
   fontPtSelect?.addEventListener('change', (e) => applyFontPt(Number(e.target.value), true));
   termFontSelect?.addEventListener('change', (e) => applyTermFont(e.target.value, true));
@@ -8558,7 +8779,7 @@
             <div class="mdv-help-row"><span>Inicio / fin de línea en terminal</span><span><kbd class="mdv-kbd">⌘←</kbd> / <kbd class="mdv-kbd">⌘→</kbd></span></div>
             <div class="mdv-help-row"><span>Palabra ant./sig. · Borrar línea/pal.</span><span><kbd class="mdv-kbd">⌥←/→</kbd> · <kbd class="mdv-kbd">⌘⌫</kbd>/<kbd class="mdv-kbd">⌥⌫</kbd></span></div>
             <div class="mdv-help-row"><span>Moverse entre paneles y zonas</span><span><kbd class="mdv-kbd">⌘[</kbd>/<kbd class="mdv-kbd">⌘]</kbd> o <kbd class="mdv-kbd">⌘⌥ + Flechas</kbd></span></div>
-            <div class="mdv-help-row"><span>Cambiar tab Markdown / Clickup</span><span><kbd class="mdv-kbd">⌘1</kbd> / <kbd class="mdv-kbd">⌘2</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar tab Markdown / Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">⌘1</kbd> · <kbd class="mdv-kbd">⌘2</kbd> · <kbd class="mdv-kbd">⌘3</kbd> · <kbd class="mdv-kbd">⌘4</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">⌘B</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar Home · Preferencias</span><span><kbd class="mdv-kbd">⌘L</kbd> · <kbd class="mdv-kbd">⌘,</kbd></span></div>
             <div class="mdv-help-row"><span>Split Derecha / Abajo (zona actual)</span><span><kbd class="mdv-kbd">⌘D</kbd> (<kbd class="mdv-kbd">⌘R</kbd>) / <kbd class="mdv-kbd">⌘⇧D</kbd> (<kbd class="mdv-kbd">⌘E</kbd>)</span></div>
@@ -8569,7 +8790,7 @@
           <div class="mdv-help-section">
             <h4>Terminales y Tabs</h4>
             <div class="mdv-help-row"><span>Moverse entre paneles y pestañas</span><span><kbd class="mdv-kbd">Alt + ← / ↓ / ↑ / →</kbd></span></div>
-            <div class="mdv-help-row"><span>Cambiar tab Markdown / Clickup</span><span><kbd class="mdv-kbd">Alt+1/2</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar tab MD / Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">Alt+1..4</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">Alt+B</kbd></span></div>
             <div class="mdv-help-row"><span>Split Right / Down en zona actual</span><span><kbd class="mdv-kbd">Ctrl+Alt+R</kbd> / <kbd class="mdv-kbd">Ctrl+Alt+D</kbd></span></div>
             <div class="mdv-help-row"><span>Forzar nuevo Split Terminal</span><span><kbd class="mdv-kbd">Alt+Shift+R</kbd> / <kbd class="mdv-kbd">Alt+Shift+D</kbd></span></div>
@@ -8672,7 +8893,9 @@
         }
         return;
       }
-      const cuItem = e.target.closest?.('.mdv-cu-task-item[data-cu-task-id]');
+      const cuItem = e.target.closest?.(
+        '.mdv-cu-task-item[data-cu-task-id], .mdv-gcal-item[data-gcal-item-key], .mdv-gmail-item[data-gmail-item-key]'
+      );
       if (cuItem) {
         requestPtyPrewarm(resolveTaskTerminalSpawnSpec());
       }
@@ -9257,7 +9480,7 @@
             return;
           }
 
-          // ⌘1 / ⌘2 => switch side tab (Markdown / Clickup)
+          // ⌘1..⌘4 => switch side tab (Markdown / Clickup / Calendar / Mail)
           if (!e.shiftKey && e.code === 'Digit1') {
             e.preventDefault();
             e.stopPropagation();
@@ -9268,6 +9491,18 @@
             e.preventDefault();
             e.stopPropagation();
             switchSideTab('clickup', { focusTab: true });
+            return;
+          }
+          if (!e.shiftKey && e.code === 'Digit3') {
+            e.preventDefault();
+            e.stopPropagation();
+            switchSideTab('calendar', { focusTab: true });
+            return;
+          }
+          if (!e.shiftKey && e.code === 'Digit4') {
+            e.preventDefault();
+            e.stopPropagation();
+            switchSideTab('mail', { focusTab: true });
             return;
           }
 
@@ -9299,13 +9534,19 @@
             return;
           }
 
-          // ⌘F => search in ClickUp (when in ClickUp) or open Markdown search bar
+          // ⌘F => search in active side tab or open Markdown search bar
           if (!e.shiftKey && (e.code === 'KeyF' || kLow === 'f')) {
             e.preventDefault();
             e.stopPropagation();
             if (activeSideTab === 'clickup' && !document.body.classList.contains('hide-side-zone')) {
               cuSearchInput?.focus();
               cuSearchInput?.select();
+            } else if (activeSideTab === 'calendar' && !document.body.classList.contains('hide-side-zone')) {
+              gcalSearchInput?.focus();
+              gcalSearchInput?.select();
+            } else if (activeSideTab === 'mail' && !document.body.classList.contains('hide-side-zone')) {
+              gmailSearchInput?.focus();
+              gmailSearchInput?.select();
             } else {
               if (document.body.classList.contains('hide-side-zone')) toggleSideZone(false);
               if (activeSideTab !== 'markdown') switchSideTab('markdown', { focusTab: false, announce: false });
@@ -9505,13 +9746,15 @@
         if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
           e.preventDefault();
           e.stopPropagation();
-          const nextTab = activeSideTab === 'clickup' ? 'markdown' : 'clickup';
+          const curIdx = Math.max(0, SIDE_TABS.indexOf(activeSideTab));
+          const delta = e.code === 'ArrowRight' ? 1 : -1;
+          const nextTab = SIDE_TABS[(curIdx + delta + SIDE_TABS.length) % SIDE_TABS.length];
           switchSideTab(nextTab, { focusTab: true });
           return;
         }
       }
 
-      // 2. Quick Side Panel Tab & Visibility Shortcuts (Alt+1 = Markdown, Alt+2 = Clickup, Alt+B = Toggle Side Panel)
+      // 2. Quick Side Panel Tab & Visibility Shortcuts (Alt+1..4 = Tabs, Alt+B = Toggle Side Panel)
       if (!isMacPlatform && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && !isAltGraph) {
         if (e.code === 'Digit1') {
           e.preventDefault();
@@ -9523,6 +9766,18 @@
           e.preventDefault();
           e.stopPropagation();
           switchSideTab('clickup', { focusTab: true });
+          return;
+        }
+        if (e.code === 'Digit3') {
+          e.preventDefault();
+          e.stopPropagation();
+          switchSideTab('calendar', { focusTab: true });
+          return;
+        }
+        if (e.code === 'Digit4') {
+          e.preventDefault();
+          e.stopPropagation();
+          switchSideTab('mail', { focusTab: true });
           return;
         }
         if (e.code === 'KeyB') {
@@ -9616,6 +9871,68 @@
           case 'r':
             e.preventDefault();
             loadClickUpTasks({ reset: true, refreshMeta: true });
+            return;
+          case '?':
+            e.preventDefault();
+            toggleHelpModal();
+            return;
+          case 'q':
+            e.preventDefault();
+            setFocusZone('terminal', focusedTermPaneId);
+            return;
+        }
+        return;
+      }
+
+      if (focusZone === 'calendar' || focusZone === 'mail') {
+        const isCal = focusZone === 'calendar';
+        if (e.key === 'Escape') {
+          if (modalEl && !modalEl.hidden) {
+            modalEl.hidden = true;
+          } else {
+            setFocusZone('terminal', focusedTermPaneId);
+          }
+          return;
+        }
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        switch (e.key) {
+          case 'j':
+          case 'ArrowDown':
+            e.preventDefault();
+            if (isCal) moveGoogleCalendarSelection(1);
+            else moveGmailSelection(1);
+            return;
+          case 'k':
+          case 'ArrowUp':
+            e.preventDefault();
+            if (isCal) moveGoogleCalendarSelection(-1);
+            else moveGmailSelection(-1);
+            return;
+          case 'Enter':
+          case ' ':
+            e.preventDefault();
+            if (isCal) toggleSelectedGoogleCalendarTerminal();
+            else toggleSelectedGmailTerminal();
+            return;
+          case 'o':
+            e.preventDefault();
+            if (isCal) openSelectedGoogleCalendarEvent();
+            else openSelectedGmailMessage();
+            return;
+          case '/':
+            e.preventDefault();
+            if (isCal) {
+              gcalSearchInput?.focus();
+              gcalSearchInput?.select();
+            } else {
+              gmailSearchInput?.focus();
+              gmailSearchInput?.select();
+            }
+            return;
+          case 'r':
+            e.preventDefault();
+            if (isCal) loadGoogleCalendarEvents({ silent: false });
+            else loadGmailMessages({ reset: true, refresh: true });
             return;
           case '?':
             e.preventDefault();
@@ -10744,11 +11061,9 @@
     };
   }
 
-  function syncSingleTaskCardTermBadge(taskId) {
-    if (!cuTaskListEl || !taskId) return false;
-    const cardEl = cuTaskListEl.querySelector(`.mdv-cu-task-item[data-cu-task-id="${CSS.escape(taskId)}"]`);
-    if (!cardEl) return false;
-    const paneId = taskTerminals.get(taskId);
+  function applyTermVisualSpecToCardEl(cardEl, itemKey, killAttrName) {
+    if (!cardEl || !itemKey) return false;
+    const paneId = taskTerminals.get(itemKey);
     const termPane = paneId ? termPanes.get(paneId) : null;
     const spec = getTaskTermVisualSpec(termPane);
 
@@ -10771,13 +11086,13 @@
 
     const wrapEl = cardEl.querySelector('.mdv-cu-term-wrap');
     if (wrapEl) {
-      let killBtn = wrapEl.querySelector('[data-cu-kill-term]');
+      let killBtn = wrapEl.querySelector(`[${killAttrName}]`);
       if (termPane) {
         if (!killBtn) {
           killBtn = document.createElement('button');
           killBtn.type = 'button';
           killBtn.className = 'mdv-cu-term-kill';
-          killBtn.setAttribute('data-cu-kill-term', taskId);
+          killBtn.setAttribute(killAttrName, itemKey);
           killBtn.title = 'Cerrar y terminar proceso del terminal';
           killBtn.textContent = '✕';
           if (badgeEl && badgeEl.nextSibling) {
@@ -10793,13 +11108,59 @@
     return true;
   }
 
+  function syncSingleTaskCardTermBadge(taskId) {
+    if (!taskId) return false;
+    if (isGoogleCalendarItemKey(taskId)) {
+      const cardEl = gcalListEl?.querySelector(
+        `.mdv-gcal-item[data-gcal-item-key="${CSS.escape(taskId)}"]`
+      );
+      return applyTermVisualSpecToCardEl(cardEl, taskId, 'data-gcal-kill-term');
+    }
+    if (isGmailItemKey(taskId)) {
+      const cardEl = gmailListEl?.querySelector(
+        `.mdv-gmail-item[data-gmail-item-key="${CSS.escape(taskId)}"]`
+      );
+      return applyTermVisualSpecToCardEl(cardEl, taskId, 'data-gmail-kill-term');
+    }
+    if (!cuTaskListEl) return false;
+    const cardEl = cuTaskListEl.querySelector(`.mdv-cu-task-item[data-cu-task-id="${CSS.escape(taskId)}"]`);
+    return applyTermVisualSpecToCardEl(cardEl, taskId, 'data-cu-kill-term');
+  }
+
   function syncTaskCardAfterTermChange(taskId) {
     if (!taskId) return;
+    const pid = taskTerminals.get(taskId);
+    const nowHasTerm = Boolean(pid && termPanes.has(pid));
+
+    if (isGoogleCalendarItemKey(taskId)) {
+      const cardEl = gcalListEl?.querySelector(
+        `.mdv-gcal-item[data-gcal-item-key="${CSS.escape(taskId)}"]`
+      );
+      const wasInOpenGroup = cardEl?.getAttribute('data-cu-has-term') === '1';
+      if (!cardEl || nowHasTerm !== wasInOpenGroup) {
+        renderGoogleCalendarList();
+        return;
+      }
+      syncSingleTaskCardTermBadge(taskId);
+      return;
+    }
+
+    if (isGmailItemKey(taskId)) {
+      const cardEl = gmailListEl?.querySelector(
+        `.mdv-gmail-item[data-gmail-item-key="${CSS.escape(taskId)}"]`
+      );
+      const wasInOpenGroup = cardEl?.getAttribute('data-cu-has-term') === '1';
+      if (!cardEl || nowHasTerm !== wasInOpenGroup) {
+        renderGmailMessagesList();
+        return;
+      }
+      syncSingleTaskCardTermBadge(taskId);
+      return;
+    }
+
     const cardEl = cuTaskListEl?.querySelector(
       `.mdv-cu-task-item[data-cu-task-id="${CSS.escape(taskId)}"]`
     );
-    const pid = taskTerminals.get(taskId);
-    const nowHasTerm = Boolean(pid && termPanes.has(pid));
     const wasInOpenGroup = cardEl?.getAttribute('data-cu-has-term') === '1';
     if (!cardEl || nowHasTerm !== wasInOpenGroup) {
       renderClickUpTasksList();
@@ -11778,7 +12139,7 @@
       ...taskTerminals.keys()
     ]);
     const idsToLookup = Array.from(candidateIds)
-      .filter((tid) => tid && !alreadyFreshIds.has(tid))
+      .filter((tid) => tid && !isGoogleItemKey(tid) && !alreadyFreshIds.has(tid))
       .slice(0, 8);
     if (!idsToLookup.length) return;
     await Promise.allSettled(
@@ -12258,6 +12619,1283 @@
   });
 
   // =========================================================================
+  // GOOGLE OAUTH 2.0 + CALENDAR & GMAIL INTERACTIVE CLAUDE CARDS CONTROLLER
+  // =========================================================================
+  function googleItemHasOpenTerminal(itemKey) {
+    if (!itemKey) return false;
+    const pid = taskTerminals.get(itemKey);
+    return Boolean(pid && termPanes.has(pid));
+  }
+
+  function renderGoogleAuthCards() {
+    const showAuth = !googleState.connected || googleState.showingSettings;
+    if (gcalAuthViewEl) gcalAuthViewEl.hidden = !showAuth;
+    if (gcalEventsViewEl) gcalEventsViewEl.hidden = showAuth;
+    if (gmailAuthViewEl) gmailAuthViewEl.hidden = !showAuth;
+    if (gmailMessagesViewEl) gmailMessagesViewEl.hidden = showAuth;
+
+    const userBadgeText = googleState.email || googleState.name || '';
+    if (gcalUserBadgeEl) {
+      gcalUserBadgeEl.textContent = userBadgeText;
+      gcalUserBadgeEl.hidden = !userBadgeText;
+    }
+    if (gmailUserBadgeEl) {
+      gmailUserBadgeEl.textContent = userBadgeText;
+      gmailUserBadgeEl.hidden = !userBadgeText;
+    }
+
+    const cards = document.querySelectorAll('[data-google-auth-card]');
+    if (!cards.length) return;
+
+    const needsClientJson = !googleState.hasClientCredentials;
+
+    cards.forEach((card) => {
+      const tabKind = card.getAttribute('data-google-auth-card') || 'calendar';
+      const tabTitle = tabKind === 'mail' ? 'Gmail' : 'Google Calendar';
+      const accountHtml = googleState.connected
+        ? `
+          <div class="mdv-google-account-box">
+            <div class="mdv-google-account-meta">
+              <strong>${escapeHtmlText(googleState.name || googleState.email || 'Cuenta de Google conectada')}</strong>
+              <span>${escapeHtmlText(googleState.email || 'Calendar y Gmail (solo lectura)')}</span>
+            </div>
+            <span class="mdv-cu-term-badge is-open"><span class="mdv-cu-term-dot"></span><span>Conectada</span></span>
+          </div>`
+        : '';
+
+      const credsDetailsHtml = `
+        <div class="mdv-google-adv-creds">
+          <div class="mdv-google-adv-body">
+            <p class="mdv-google-adv-hint">
+              ${
+                needsClientJson
+                  ? 'Paso 1: carga el JSON de credenciales OAuth de Google (tipo <em>Desktop app</em>, descargado desde Google Cloud Console → APIs y servicios → Credenciales). Paso 2: pulsa <strong>Conectar con Google</strong>.'
+                  : '✓ Credenciales OAuth cargadas. Puedes reemplazarlas cargando otro JSON.'
+              }
+            </p>
+            <div class="mdv-cu-actions">
+              <label class="mdv-pane-btn" style="cursor:pointer">
+                📂 Cargar archivo JSON…
+                <input type="file" accept=".json,application/json" data-google-json-file hidden />
+              </label>
+              <button type="button" class="mdv-pane-btn" data-google-save-json>Guardar credenciales</button>
+              ${
+                !needsClientJson
+                  ? `<button type="button" class="mdv-pane-btn mdv-cu-danger-btn" data-google-clear-json>Quitar credenciales</button>`
+                  : ''
+              }
+            </div>
+            <textarea class="mdv-google-json-textarea" data-google-client-json placeholder='o pega aquí el contenido: {"installed":{"client_id":"...apps.googleusercontent.com","client_secret":"GOCSPX-..."}}' spellcheck="false"></textarea>
+          </div>
+        </div>`;
+
+      card.innerHTML = `
+        <div class="mdv-cu-card-head">
+          <div>
+            <h3>${googleState.connected ? `Cuenta de Google (${tabTitle})` : 'Conectar con Google'}</h3>
+            <p>Conecta una sola vez tu cuenta de Google en modo <strong>solo lectura</strong> para ver tus eventos de <strong>Calendar</strong> y correos de <strong>Gmail</strong>, y haz clic en cualquier tarjeta para abrir una terminal con <strong>Claude</strong> sobre ese tema.</p>
+          </div>
+        </div>
+
+        <div class="mdv-google-scopes-list">
+          <span class="mdv-google-scope-pill">📅 calendar.readonly</span>
+          <span class="mdv-google-scope-pill">✉ gmail.readonly</span>
+        </div>
+
+        ${accountHtml}
+
+        ${
+          googleState.authError
+            ? `<div class="mdv-cu-error">${escapeHtmlText(googleState.authError)}</div>`
+            : ''
+        }
+
+        ${credsDetailsHtml}
+
+        <div class="mdv-cu-actions">
+          <button type="button" class="mdv-cu-primary-btn" data-google-connect-btn${
+            googleState.connecting ? ' disabled' : ''
+          }>
+            ${
+              googleState.connecting
+                ? 'Esperando autorización en el navegador...'
+                : googleState.connected
+                  ? 'Reconectar cuenta de Google ↗'
+                  : 'Conectar con Google ↗'
+            }
+          </button>
+          ${
+            googleState.connected
+              ? `<button type="button" class="mdv-pane-btn" data-google-back-btn>Volver a ${tabTitle}</button>
+                 <button type="button" class="mdv-pane-btn mdv-cu-danger-btn" data-google-disconnect-btn>Desconectar cuenta</button>`
+              : ''
+          }
+        </div>`;
+    });
+  }
+
+  async function refreshGoogleStatus() {
+    try {
+      const res = await fetch('/api/google/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const st = await res.json();
+      googleState.connected = Boolean(st.connected);
+      googleState.hasClientCredentials = Boolean(st.hasClientCredentials);
+      googleState.credentialsSource = st.credentialsSource || '';
+      googleState.defaultClientJsonPath =
+        st.defaultClientJsonPath || googleState.defaultClientJsonPath;
+      googleState.email = st.email || '';
+      googleState.name = st.name || '';
+      renderGoogleAuthCards();
+    } catch {}
+  }
+
+  async function startGoogleOAuthFlow(cardContainer) {
+    if (googleState.connecting) return;
+    googleState.authError = '';
+    const jsonTextarea = cardContainer?.querySelector('[data-google-client-json]');
+    const customClientJson = (jsonTextarea?.value || '').trim();
+
+    googleState.connecting = true;
+    renderGoogleAuthCards();
+    try {
+      const res = await fetch('/api/google/auth/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(customClientJson ? { customClientJson } : {})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !data.authUrl) {
+        googleState.connecting = false;
+        if (data.needsClientJson) {
+          googleState.hasClientCredentials = false;
+        }
+        googleState.authError =
+          data.error || 'No se pudo iniciar la autorización OAuth con Google.';
+        renderGoogleAuthCards();
+        return;
+      }
+      if (customClientJson) {
+        googleState.hasClientCredentials = true;
+        googleState.credentialsSource = 'custom';
+      }
+      await openExternalUrl(data.authUrl);
+      setTimeout(() => {
+        if (googleState.connecting) {
+          googleState.connecting = false;
+          renderGoogleAuthCards();
+        }
+      }, 45000);
+    } catch {
+      googleState.connecting = false;
+      googleState.authError = 'Error de red local al preparar inicio OAuth con Google.';
+      renderGoogleAuthCards();
+    }
+  }
+
+  async function disconnectGoogleAccount() {
+    googleState.connecting = false;
+    googleState.authError = '';
+    try {
+      await fetch('/api/google/disconnect', { method: 'POST' });
+    } catch {}
+    googleState.connected = false;
+    googleState.showingSettings = false;
+    googleState.email = '';
+    googleState.name = '';
+    googleState.calendar.events = [];
+    googleState.gmail.messages = [];
+    googleState.gmail.nextPageToken = '';
+    if (gcalCountChipEl) gcalCountChipEl.hidden = true;
+    if (gmailCountChipEl) gmailCountChipEl.hidden = true;
+    renderGoogleAuthCards();
+    renderGoogleCalendarList();
+    renderGmailMessagesList();
+    showToast('Cuenta de Google desconectada');
+  }
+
+  document.addEventListener('click', async (e) => {
+    const connectBtn = e.target.closest('[data-google-connect-btn]');
+    if (connectBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = connectBtn.closest('[data-google-auth-card]');
+      await startGoogleOAuthFlow(card);
+      return;
+    }
+    const backBtn = e.target.closest('[data-google-back-btn]');
+    if (backBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      googleState.showingSettings = false;
+      googleState.authError = '';
+      renderGoogleAuthCards();
+      return;
+    }
+    const discBtn = e.target.closest('[data-google-disconnect-btn]');
+    if (discBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      await disconnectGoogleAccount();
+      return;
+    }
+    const clearJsonBtn = e.target.closest('[data-google-clear-json]');
+    if (clearJsonBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      await fetch('/api/google/save-client-json', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customClientJson: '' })
+      }).catch(() => {});
+      await refreshGoogleStatus();
+      showToast('Credenciales OAuth eliminadas');
+      return;
+    }
+    const saveJsonBtn = e.target.closest('[data-google-save-json]');
+    if (saveJsonBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = saveJsonBtn.closest('[data-google-auth-card]');
+      const raw = (card?.querySelector('[data-google-client-json]')?.value || '').trim();
+      if (!raw) {
+        googleState.authError = 'Carga un archivo JSON o pega su contenido primero.';
+        renderGoogleAuthCards();
+        return;
+      }
+      try {
+        const res = await fetch('/api/google/save-client-json', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ customClientJson: raw })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          googleState.authError = data.error || 'JSON de credenciales inválido.';
+        } else {
+          googleState.authError = '';
+          showToast('Credenciales OAuth guardadas');
+        }
+      } catch {
+        googleState.authError = 'No se pudo guardar el JSON.';
+      }
+      await refreshGoogleStatus();
+      renderGoogleAuthCards();
+    }
+  });
+
+  document.addEventListener('change', async (e) => {
+    const fileInput = e.target.closest?.('[data-google-json-file]');
+    if (!fileInput) return;
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const ta = fileInput.closest('[data-google-auth-card]')?.querySelector('[data-google-client-json]');
+      if (ta) ta.value = text;
+      showToast(`Archivo cargado: ${file.name} — pulsa «Guardar credenciales»`);
+    } catch {
+      showToast('No se pudo leer el archivo');
+    }
+    fileInput.value = '';
+  });
+
+  function computeCalendarRangeIsoBounds(rangeKey) {
+    const now = new Date();
+    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    if (rangeKey === 'today') {
+      const endToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      return { timeMin: startToday.toISOString(), timeMax: endToday.toISOString() };
+    }
+    if (rangeKey === 'week') {
+      const endWeek = new Date(startToday.getTime() + 7 * 86400000);
+      return { timeMin: startToday.toISOString(), timeMax: endWeek.toISOString() };
+    }
+    if (rangeKey === 'recent') {
+      const startPast = new Date(startToday.getTime() - 7 * 86400000);
+      const endFuture = new Date(startToday.getTime() + 7 * 86400000);
+      return { timeMin: startPast.toISOString(), timeMax: endFuture.toISOString() };
+    }
+    const endUpcoming = new Date(startToday.getTime() + 14 * 86400000);
+    return { timeMin: startToday.toISOString(), timeMax: endUpcoming.toISOString() };
+  }
+
+  function parseEventStartMs(ev) {
+    if (!ev?.startIso) return 0;
+    if (ev.isAllDay && /^\d{4}-\d{2}-\d{2}$/.test(ev.startIso)) {
+      const [y, m, d] = ev.startIso.split('-').map(Number);
+      return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+    }
+    const t = Date.parse(ev.startIso);
+    return Number.isNaN(t) ? 0 : t;
+  }
+
+  function parseEventEndMs(ev) {
+    if (!ev?.endIso) return parseEventStartMs(ev);
+    if (ev.isAllDay && /^\d{4}-\d{2}-\d{2}$/.test(ev.endIso)) {
+      const [y, m, d] = ev.endIso.split('-').map(Number);
+      return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+    }
+    const t = Date.parse(ev.endIso);
+    return Number.isNaN(t) ? parseEventStartMs(ev) : t;
+  }
+
+  function formatCalendarDayGroupHeader(ev) {
+    const ms = parseEventStartMs(ev);
+    if (!ms) return 'Eventos';
+    const dt = new Date(ms);
+    const now = new Date();
+    const today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const target0 = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+    const diffDays = Math.round((target0 - today0) / 86400000);
+    const fullDate = dt.toLocaleDateString('es-ES', {
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short'
+    });
+    if (diffDays === 0) return `Hoy · ${fullDate}`;
+    if (diffDays === 1) return `Mañana · ${fullDate}`;
+    if (diffDays === -1) return `Ayer · ${fullDate}`;
+    return fullDate.charAt(0).toUpperCase() + fullDate.slice(1);
+  }
+
+  function formatCalendarEventTimePill(ev) {
+    if (ev.isAllDay) {
+      return { text: 'Todo el día', shortCode: '📅 Día', isLiveNow: false };
+    }
+    const sMs = parseEventStartMs(ev);
+    const eMs = parseEventEndMs(ev);
+    if (!sMs) {
+      return { text: 'Evento', shortCode: '📅 Evento', isLiveNow: false };
+    }
+    const fmt = (ms) =>
+      new Date(ms).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    const startStr = fmt(sMs);
+    const endStr = eMs > sMs ? fmt(eMs) : '';
+    const nowMs = Date.now();
+    const isLiveNow = nowMs >= sMs && nowMs <= eMs;
+    return {
+      text: isLiveNow
+        ? `● Ahora · ${startStr}${endStr ? '–' + endStr : ''}`
+        : `${startStr}${endStr ? ' – ' + endStr : ''}`,
+      shortCode: `📅 ${startStr}`,
+      isLiveNow
+    };
+  }
+
+  function getMergedCalendarEvents() {
+    const byKey = new Map();
+    for (const ev of googleState.calendar.events) {
+      if (ev?.itemKey) byKey.set(ev.itemKey, ev);
+    }
+    for (const [k, ev] of googleState.calendar.pinnedEvents.entries()) {
+      if (!byKey.has(k) && googleItemHasOpenTerminal(k)) {
+        byKey.set(k, ev);
+      }
+    }
+    return Array.from(byKey.values());
+  }
+
+  function findGoogleCalendarEventByKey(itemKey) {
+    if (!itemKey) return null;
+    return (
+      googleState.calendar.events.find((e) => e.itemKey === itemKey) ||
+      googleState.calendar.pinnedEvents.get(itemKey) ||
+      null
+    );
+  }
+
+  function getFilteredCalendarEvents() {
+    const q = (gcalSearchInput?.value || '').trim().toLowerCase();
+    const all = getMergedCalendarEvents();
+    const filtered = !q
+      ? all
+      : all.filter((ev) => {
+          if (googleItemHasOpenTerminal(ev.itemKey)) return true;
+          const hay = [
+            ev.summary || '',
+            ev.organizer || '',
+            ev.location || '',
+            ev.description || '',
+            ...(Array.isArray(ev.attendees)
+              ? ev.attendees.map((a) => `${a.name || ''} ${a.email || ''}`)
+              : [])
+          ]
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(q);
+        });
+
+    return [...filtered].sort((a, b) => {
+      const openA = googleItemHasOpenTerminal(a.itemKey);
+      const openB = googleItemHasOpenTerminal(b.itemKey);
+      if (openA !== openB) return openA ? -1 : 1;
+      return parseEventStartMs(a) - parseEventStartMs(b);
+    });
+  }
+
+  function renderGoogleCalendarList() {
+    if (gcalSearchClearBtn) {
+      gcalSearchClearBtn.hidden = !(gcalSearchInput && gcalSearchInput.value.length > 0);
+    }
+    if (!gcalListEl) return;
+    const allEvents = googleState.calendar.events;
+    const filtered = getFilteredCalendarEvents();
+
+    if (gcalCountChipEl) {
+      gcalCountChipEl.textContent = String(allEvents.length);
+      gcalCountChipEl.hidden = !googleState.connected;
+    }
+    if (gcalEmptyEl) {
+      gcalEmptyEl.hidden = googleState.calendar.loading || filtered.length > 0;
+    }
+    if (googleState.calendar.selectedIdx >= filtered.length) {
+      googleState.calendar.selectedIdx = filtered.length - 1;
+    }
+
+    const OPEN_KEY = '__open_terms__';
+    const getGroupKey = (ev) =>
+      googleItemHasOpenTerminal(ev.itemKey) ? OPEN_KEY : formatCalendarDayGroupHeader(ev);
+    const counts = new Map();
+    for (const ev of filtered) {
+      const gk = getGroupKey(ev);
+      counts.set(gk, (counts.get(gk) || 0) + 1);
+    }
+
+    let lastGroup = null;
+    const focusedTaskId = getActiveTerminalTaskId();
+    const zoneIsTerm = focusZone === 'terminal';
+    const htmlParts = [];
+
+    filtered.forEach((ev, idx) => {
+      const gk = getGroupKey(ev);
+      if (gk !== lastGroup) {
+        lastGroup = gk;
+        if (gk === OPEN_KEY) {
+          htmlParts.push(`
+            <li class="mdv-cu-status-group is-open-terms-group" aria-hidden="true">
+              <span class="mdv-cu-term-group-glyph">&gt;_</span>
+              <span class="mdv-cu-status-group-name">Terminales abiertas</span>
+              <span class="mdv-cu-status-group-count">${counts.get(gk) || 0}</span>
+            </li>`);
+        } else {
+          htmlParts.push(`
+            <li class="mdv-cu-status-group" aria-hidden="true">
+              <span class="mdv-cu-status-dot" style="background:#3b82f6"></span>
+              <span class="mdv-cu-status-group-name">${escapeHtmlText(gk)}</span>
+              <span class="mdv-cu-status-group-count">${counts.get(gk) || 0}</span>
+            </li>`);
+        }
+      }
+
+      const timeSpec = formatCalendarEventTimePill(ev);
+      const paneId = taskTerminals.get(ev.itemKey);
+      const termPane = paneId ? termPanes.get(paneId) : null;
+      const hasTerm = Boolean(termPane);
+      const spec = getTaskTermVisualSpec(termPane);
+      const termCardCls = spec.cardCls ? ` ${spec.cardCls}` : '';
+      let termBadgeHtml = `<span class="mdv-cu-term-badge ${spec.badgeCls}" title="Haz clic para abrir terminal con Claude sobre este evento">${escapeHtmlText(spec.label)}</span>`;
+      if (hasTerm) {
+        termBadgeHtml = `
+          <span class="mdv-cu-term-badge ${spec.badgeCls}" title="${escapeHtmlText(spec.title)}">
+            <span class="mdv-cu-term-dot"></span>
+            <span>${escapeHtmlText(spec.label)}</span>
+          </span>
+          <button type="button" class="mdv-cu-term-kill" data-gcal-kill-term="${escapeHtmlText(ev.itemKey)}" title="Cerrar y terminar proceso del terminal">✕</button>`;
+      }
+
+      const isSel = idx === googleState.calendar.selectedIdx;
+      const isTermFocused = Boolean(focusedTaskId && ev.itemKey === focusedTaskId);
+      const focusCardCls = isTermFocused
+        ? ` is-term-focused${zoneIsTerm ? ' is-term-zone-live' : ''}`
+        : '';
+
+      const attCount = Array.isArray(ev.attendees) ? ev.attendees.length : 0;
+      const respLabel =
+        ev.selfResponseStatus === 'accepted'
+          ? '✓ Asistiré'
+          : ev.selfResponseStatus === 'tentative'
+            ? '~ Quizás'
+            : ev.selfResponseStatus === 'needsAction'
+              ? '? Pendiente'
+              : '';
+      const descSnippet = String(ev.description || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 180);
+
+      htmlParts.push(`
+        <li class="mdv-cu-task-item mdv-gcal-item${isSel ? ' is-selected' : ''}${termCardCls}${focusCardCls}" data-gcal-idx="${idx}" data-gcal-item-key="${escapeHtmlText(ev.itemKey)}" data-cu-has-term="${hasTerm ? '1' : '0'}" data-gcal-url="${escapeHtmlText(ev.htmlLink || '')}">
+          <div class="mdv-cu-task-top">
+            <span class="mdv-gcal-time-pill${timeSpec.isLiveNow ? ' is-live-now' : ''}">${escapeHtmlText(timeSpec.text)}</span>
+            <span class="mdv-cu-focus-pill" data-cu-focus-pill${isTermFocused ? '' : ' hidden'} title="El terminal de este evento está en foco">◉ En foco</span>
+            <div class="mdv-cu-term-wrap">
+              ${
+                ev.meetUrl
+                  ? `<button type="button" class="mdv-gcal-meet-btn" data-gcal-open-url="${escapeHtmlText(ev.meetUrl)}" title="Unirse a videollamada (${escapeHtmlText(ev.meetUrl)})">🎥 Meet</button>`
+                  : ''
+              }
+              ${termBadgeHtml}
+              <button type="button" class="mdv-pane-btn mdv-cu-open-btn" data-gcal-open-url="${escapeHtmlText(ev.htmlLink || 'https://calendar.google.com')}" title="Abrir evento en Google Calendar">↗</button>
+            </div>
+          </div>
+          <div class="mdv-cu-task-title">${escapeHtmlText(ev.summary)}</div>
+          ${descSnippet ? `<div class="mdv-gitem-snippet">${escapeHtmlText(descSnippet)}</div>` : ''}
+          <div class="mdv-cu-task-meta">
+            ${respLabel ? `<span>${escapeHtmlText(respLabel)}</span>` : ''}
+            ${ev.organizer ? `<span>Org: ${escapeHtmlText(ev.organizer)}</span>` : ''}
+            ${attCount > 0 ? `<span>👥 ${attCount} ${attCount === 1 ? 'asistente' : 'asistentes'}</span>` : ''}
+            ${ev.location ? `<span class="mdv-cu-list-crumb" title="${escapeHtmlText(ev.location)}">📍 ${escapeHtmlText(ev.location)}</span>` : ''}
+          </div>
+        </li>`);
+    });
+
+    gcalListEl.innerHTML = htmlParts.join('');
+  }
+
+  async function loadGoogleCalendarEvents({ silent = false } = {}) {
+    if (googleState.calendar.loading) return;
+    if (!googleState.connected) {
+      renderGoogleAuthCards();
+      return;
+    }
+    googleState.calendar.loading = true;
+    if (!silent && gcalErrorEl) gcalErrorEl.hidden = true;
+    if (!silent) {
+      if (gcalLoadingEl) gcalLoadingEl.hidden = false;
+      if (gcalEmptyEl) gcalEmptyEl.hidden = true;
+    }
+
+    try {
+      const range = googleState.calendar.range || 'upcoming';
+      const bounds = computeCalendarRangeIsoBounds(range);
+      const params = new URLSearchParams({
+        range,
+        timeMin: bounds.timeMin,
+        timeMax: bounds.timeMax
+      });
+      const res = await fetch(`/api/google/calendar/events?${params.toString()}`, {
+        cache: 'no-store'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        if (data.unauthorized || res.status === 401) {
+          googleState.connected = false;
+          googleState.showingSettings = false;
+          googleState.authError = data.error || 'Sesión de Google expirada.';
+          renderGoogleAuthCards();
+          return;
+        }
+        if (!silent && gcalErrorEl) {
+          gcalErrorEl.textContent = data.error || 'No se pudieron obtener los eventos.';
+          gcalErrorEl.hidden = false;
+        }
+        return;
+      }
+      if (data.email) googleState.email = data.email;
+      if (data.name) googleState.name = data.name;
+      googleState.calendar.events = Array.isArray(data.events) ? data.events : [];
+      for (const ev of googleState.calendar.events) {
+        if (ev?.itemKey && googleState.calendar.pinnedEvents.has(ev.itemKey)) {
+          googleState.calendar.pinnedEvents.set(ev.itemKey, ev);
+        }
+      }
+    } catch {
+      if (!silent && gcalErrorEl) {
+        gcalErrorEl.textContent = 'Error de conexión al consultar Google Calendar.';
+        gcalErrorEl.hidden = false;
+      }
+    } finally {
+      googleState.calendar.loading = false;
+      if (gcalLoadingEl) gcalLoadingEl.hidden = true;
+      renderGoogleAuthCards();
+      renderGoogleCalendarList();
+    }
+  }
+
+  async function ensureGoogleCalendarBootstrapped() {
+    renderGoogleAuthCards();
+    if (googleState.calendar.loadedOnce) return;
+    googleState.calendar.loadedOnce = true;
+    await refreshGoogleStatus();
+    requestPtyPrewarm(resolveTaskTerminalSpawnSpec());
+    if (googleState.connected) {
+      await loadGoogleCalendarEvents({ silent: false });
+    }
+  }
+
+  async function toggleGoogleCalendarTerminal(ev) {
+    if (!ev?.itemKey) return;
+    const existingPaneId = taskTerminals.get(ev.itemKey);
+    const existingPane = existingPaneId ? termPanes.get(existingPaneId) : null;
+
+    if (!existingPane) {
+      if (existingPaneId) taskTerminals.delete(ev.itemKey);
+      const timeSpec = formatCalendarEventTimePill(ev);
+      const spec = resolveTaskTerminalSpawnSpec();
+      const newPane = createTerminalPane({
+        cwd: spec.cwd,
+        wslDistro: spec.wslDistro,
+        taskMeta: {
+          id: ev.itemKey,
+          code: timeSpec.shortCode,
+          name: ev.summary || 'Evento Calendar',
+          url: ev.htmlLink || 'https://calendar.google.com',
+          status: timeSpec.text,
+          statusColor: '#3b82f6'
+        }
+      });
+      taskTerminals.set(ev.itemKey, newPane.id);
+      googleState.calendar.pinnedEvents.set(ev.itemKey, ev);
+      mountAndBootTaskPane(newPane, '');
+      syncTaskCardAfterTermChange(ev.itemKey);
+      scheduleSaveWorkspaceState();
+      showToast(`Claude · Evento: ${ev.summary}`);
+
+      try {
+        const prepRes = await fetch('/api/google/prepare-context', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            kind: 'calendar',
+            event: ev,
+            wslDistro: newPane.wslDistro || '',
+            isInstabox: Boolean(newPane.instabox)
+          })
+        });
+        const prepData = await prepRes.json().catch(() => ({}));
+        if (prepRes.ok && prepData?.shellCommand) {
+          newPane.runShellCommand(prepData.shellCommand);
+        } else {
+          newPane.runShellCommand('claude');
+        }
+      } catch {
+        newPane.runShellCommand('claude');
+      }
+      return;
+    }
+
+    if (existingPane.isHidden) {
+      showTerminalPane(existingPane.id);
+    } else if (zoomedTermPaneId && zoomedTermPaneId !== existingPane.id) {
+      clearZoomedTerminalPane({ fit: false });
+      existingPane.ensureHealthyConnection?.({ afterWake: false });
+      setFocusZone('terminal', existingPane.id, false);
+      requestAnimationFrame(() => {
+        fitAllTerminals(false, { repaint: true });
+        existingPane.refreshCanvas?.();
+      });
+    } else {
+      hideTerminalPane(existingPane.id);
+    }
+  }
+
+  function moveGoogleCalendarSelection(delta) {
+    if (!gcalListEl) return;
+    const items = Array.from(gcalListEl.querySelectorAll('.mdv-gcal-item'));
+    if (!items.length) return;
+    if (googleState.calendar.selectedIdx < 0) {
+      googleState.calendar.selectedIdx = 0;
+    } else {
+      googleState.calendar.selectedIdx = Math.min(
+        items.length - 1,
+        Math.max(0, googleState.calendar.selectedIdx + delta)
+      );
+    }
+    items.forEach((li, i) => li.classList.toggle('is-selected', i === googleState.calendar.selectedIdx));
+    items[googleState.calendar.selectedIdx]?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function toggleSelectedGoogleCalendarTerminal() {
+    let sel = gcalListEl?.querySelector('.mdv-gcal-item.is-selected');
+    if (!sel) {
+      moveGoogleCalendarSelection(0);
+      sel = gcalListEl?.querySelector('.mdv-gcal-item.is-selected');
+    }
+    const key = sel?.getAttribute('data-gcal-item-key');
+    const ev = findGoogleCalendarEventByKey(key);
+    if (ev) toggleGoogleCalendarTerminal(ev);
+  }
+
+  function openSelectedGoogleCalendarEvent() {
+    let sel = gcalListEl?.querySelector('.mdv-gcal-item.is-selected');
+    if (!sel) {
+      moveGoogleCalendarSelection(0);
+      sel = gcalListEl?.querySelector('.mdv-gcal-item.is-selected');
+    }
+    const url = sel?.getAttribute('data-gcal-url');
+    if (url) openExternalUrl(url);
+  }
+
+  // ---- Gmail Controller ----
+  function formatGmailShortDate(ms) {
+    const num = Number(ms || 0);
+    if (!num) return '';
+    const dt = new Date(num);
+    if (Number.isNaN(dt.getTime())) return '';
+    const now = new Date();
+    const sameDay =
+      dt.getFullYear() === now.getFullYear() &&
+      dt.getMonth() === now.getMonth() &&
+      dt.getDate() === now.getDate();
+    if (sameDay) {
+      return dt.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    }
+    const sameYear = dt.getFullYear() === now.getFullYear();
+    return dt.toLocaleDateString(
+      'es-ES',
+      sameYear ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: '2-digit' }
+    );
+  }
+
+  function getMergedGmailMessages() {
+    const byKey = new Map();
+    for (const m of googleState.gmail.messages) {
+      if (m?.itemKey) byKey.set(m.itemKey, m);
+    }
+    for (const [k, m] of googleState.gmail.pinnedMessages.entries()) {
+      if (!byKey.has(k) && googleItemHasOpenTerminal(k)) {
+        byKey.set(k, m);
+      }
+    }
+    return Array.from(byKey.values());
+  }
+
+  function findGmailMessageByKey(itemKey) {
+    if (!itemKey) return null;
+    return (
+      googleState.gmail.messages.find((m) => m.itemKey === itemKey) ||
+      googleState.gmail.pinnedMessages.get(itemKey) ||
+      null
+    );
+  }
+
+  function getFilteredGmailMessages() {
+    const q = (gmailSearchInput?.value || '').trim().toLowerCase();
+    const serverQ = (googleState.gmail.serverQuery || '').trim().toLowerCase();
+    const all = getMergedGmailMessages();
+    const filtered =
+      !q || q === serverQ
+        ? all
+        : all.filter((m) => {
+            if (googleItemHasOpenTerminal(m.itemKey)) return true;
+            const hay = [
+              m.subject || '',
+              m.from || '',
+              m.fromName || '',
+              m.fromEmail || '',
+              m.snippet || '',
+              ...(Array.isArray(m.attachments) ? m.attachments : [])
+            ]
+              .join(' ')
+              .toLowerCase();
+            return hay.includes(q);
+          });
+
+    return [...filtered].sort((a, b) => {
+      const openA = googleItemHasOpenTerminal(a.itemKey);
+      const openB = googleItemHasOpenTerminal(b.itemKey);
+      if (openA !== openB) return openA ? -1 : 1;
+      return Number(b.internalDateMs || 0) - Number(a.internalDateMs || 0);
+    });
+  }
+
+  function renderGmailMessagesList() {
+    if (gmailSearchClearBtn) {
+      gmailSearchClearBtn.hidden = !(gmailSearchInput && gmailSearchInput.value.length > 0);
+    }
+    if (!gmailListEl) return;
+    const allMsgs = googleState.gmail.messages;
+    const filtered = getFilteredGmailMessages();
+
+    if (gmailCountChipEl) {
+      const unreadCount = allMsgs.filter((m) => m.isUnread).length;
+      gmailCountChipEl.textContent = String(unreadCount > 0 ? unreadCount : allMsgs.length);
+      gmailCountChipEl.hidden = !googleState.connected;
+    }
+    if (gmailEmptyEl) {
+      gmailEmptyEl.hidden = googleState.gmail.loading || filtered.length > 0;
+    }
+    if (gmailMoreWrapEl) {
+      gmailMoreWrapEl.hidden = !googleState.gmail.nextPageToken;
+    }
+    if (googleState.gmail.selectedIdx >= filtered.length) {
+      googleState.gmail.selectedIdx = filtered.length - 1;
+    }
+
+    const OPEN_KEY = '__open_terms__';
+    const LIST_KEY = '__mails__';
+    const counts = new Map();
+    for (const m of filtered) {
+      const gk = googleItemHasOpenTerminal(m.itemKey) ? OPEN_KEY : LIST_KEY;
+      counts.set(gk, (counts.get(gk) || 0) + 1);
+    }
+
+    let lastGroup = null;
+    const focusedTaskId = getActiveTerminalTaskId();
+    const zoneIsTerm = focusZone === 'terminal';
+    const htmlParts = [];
+
+    const filterLabelMap = {
+      inbox: 'Recibidos',
+      unread: 'No leídos',
+      important: 'Importantes',
+      starred: 'Destacados',
+      all: 'Todos los correos'
+    };
+    const activeBoxLabel = googleState.gmail.serverQuery
+      ? `Búsqueda: ${googleState.gmail.serverQuery}`
+      : filterLabelMap[googleState.gmail.filter] || 'Correos';
+
+    filtered.forEach((m, idx) => {
+      const hasOpen = googleItemHasOpenTerminal(m.itemKey);
+      const gk = hasOpen ? OPEN_KEY : LIST_KEY;
+      if (gk !== lastGroup) {
+        lastGroup = gk;
+        if (gk === OPEN_KEY) {
+          htmlParts.push(`
+            <li class="mdv-cu-status-group is-open-terms-group" aria-hidden="true">
+              <span class="mdv-cu-term-group-glyph">&gt;_</span>
+              <span class="mdv-cu-status-group-name">Terminales abiertas</span>
+              <span class="mdv-cu-status-group-count">${counts.get(gk) || 0}</span>
+            </li>`);
+        } else {
+          htmlParts.push(`
+            <li class="mdv-cu-status-group" aria-hidden="true">
+              <span class="mdv-cu-status-dot" style="background:#ea4335"></span>
+              <span class="mdv-cu-status-group-name">${escapeHtmlText(activeBoxLabel)}</span>
+              <span class="mdv-cu-status-group-count">${counts.get(gk) || 0}</span>
+            </li>`);
+        }
+      }
+
+      const paneId = taskTerminals.get(m.itemKey);
+      const termPane = paneId ? termPanes.get(paneId) : null;
+      const hasTerm = Boolean(termPane);
+      const spec = getTaskTermVisualSpec(termPane);
+      const termCardCls = spec.cardCls ? ` ${spec.cardCls}` : '';
+      let termBadgeHtml = `<span class="mdv-cu-term-badge ${spec.badgeCls}" title="Haz clic para abrir terminal con Claude sobre este correo">${escapeHtmlText(spec.label)}</span>`;
+      if (hasTerm) {
+        termBadgeHtml = `
+          <span class="mdv-cu-term-badge ${spec.badgeCls}" title="${escapeHtmlText(spec.title)}">
+            <span class="mdv-cu-term-dot"></span>
+            <span>${escapeHtmlText(spec.label)}</span>
+          </span>
+          <button type="button" class="mdv-cu-term-kill" data-gmail-kill-term="${escapeHtmlText(m.itemKey)}" title="Cerrar y terminar proceso del terminal">✕</button>`;
+      }
+
+      const isSel = idx === googleState.gmail.selectedIdx;
+      const isTermFocused = Boolean(focusedTaskId && m.itemKey === focusedTaskId);
+      const focusCardCls = isTermFocused
+        ? ` is-term-focused${zoneIsTerm ? ' is-term-zone-live' : ''}`
+        : '';
+      const unreadCls = m.isUnread ? ' is-unread' : '';
+      const senderLabel = m.fromName || m.fromEmail || m.from || 'Remitente';
+      const dateStr = formatGmailShortDate(m.internalDateMs);
+      const attCount = Array.isArray(m.attachments) ? m.attachments.length : 0;
+
+      htmlParts.push(`
+        <li class="mdv-cu-task-item mdv-gmail-item${unreadCls}${isSel ? ' is-selected' : ''}${termCardCls}${focusCardCls}" data-gmail-idx="${idx}" data-gmail-item-key="${escapeHtmlText(m.itemKey)}" data-cu-has-term="${hasTerm ? '1' : '0'}" data-gmail-url="${escapeHtmlText(m.webUrl || '')}">
+          <div class="mdv-cu-task-top">
+            <span class="mdv-gmail-sender-pill" title="${escapeHtmlText(m.from || senderLabel)}">
+              ${m.isUnread ? '<span class="mdv-gmail-unread-dot" title="No leído"></span>' : ''}
+              ${m.isStarred ? '<span class="mdv-gmail-star" title="Destacado">★</span>' : ''}
+              <span>${escapeHtmlText(senderLabel)}</span>
+            </span>
+            <span class="mdv-cu-focus-pill" data-cu-focus-pill${isTermFocused ? '' : ' hidden'} title="El terminal de este correo está en foco">◉ En foco</span>
+            <div class="mdv-cu-term-wrap">
+              ${termBadgeHtml}
+              <button type="button" class="mdv-pane-btn mdv-cu-open-btn" data-gmail-open-url="${escapeHtmlText(m.webUrl || 'https://mail.google.com')}" title="Abrir hilo en Gmail">↗</button>
+            </div>
+          </div>
+          <div class="mdv-cu-task-title">${escapeHtmlText(m.subject)}</div>
+          ${m.snippet ? `<div class="mdv-gitem-snippet">${escapeHtmlText(m.snippet)}</div>` : ''}
+          <div class="mdv-cu-task-meta">
+            ${dateStr ? `<span>${escapeHtmlText(dateStr)}</span>` : ''}
+            ${m.fromEmail && m.fromEmail !== senderLabel ? `<span class="mdv-cu-list-crumb">${escapeHtmlText(m.fromEmail)}</span>` : ''}
+            ${attCount > 0 ? `<span class="mdv-gmail-att-chip" title="${escapeHtmlText(m.attachments.join(', '))}">📎 ${attCount}</span>` : ''}
+          </div>
+        </li>`);
+    });
+
+    gmailListEl.innerHTML = htmlParts.join('');
+  }
+
+  async function loadGmailMessages({
+    reset = true,
+    refresh = false,
+    silent = false,
+    explicitQuery = null
+  } = {}) {
+    if (googleState.gmail.loading) return;
+    if (!googleState.connected) {
+      renderGoogleAuthCards();
+      return;
+    }
+    googleState.gmail.loading = true;
+    if (!silent && gmailErrorEl) gmailErrorEl.hidden = true;
+    if (explicitQuery !== null) {
+      googleState.gmail.serverQuery = String(explicitQuery || '').trim();
+    }
+
+    if (reset && !silent) {
+      googleState.gmail.messages = [];
+      googleState.gmail.nextPageToken = '';
+      googleState.gmail.selectedIdx = -1;
+      if (gmailLoadingEl) gmailLoadingEl.hidden = false;
+      if (gmailEmptyEl) gmailEmptyEl.hidden = true;
+      renderGmailMessagesList();
+    }
+
+    try {
+      const params = new URLSearchParams({
+        filter: googleState.gmail.filter || 'inbox'
+      });
+      if (googleState.gmail.serverQuery) {
+        params.set('q', googleState.gmail.serverQuery);
+      }
+      if (!reset && googleState.gmail.nextPageToken) {
+        params.set('pageToken', googleState.gmail.nextPageToken);
+      }
+      if (refresh) {
+        params.set('refresh', 'true');
+      }
+
+      const res = await fetch(`/api/google/gmail/messages?${params.toString()}`, {
+        cache: 'no-store'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        if (data.unauthorized || res.status === 401) {
+          googleState.connected = false;
+          googleState.showingSettings = false;
+          googleState.authError = data.error || 'Sesión de Google expirada.';
+          renderGoogleAuthCards();
+          return;
+        }
+        if (!silent && gmailErrorEl) {
+          gmailErrorEl.textContent = data.error || 'No se pudieron obtener los correos de Gmail.';
+          gmailErrorEl.hidden = false;
+        }
+        return;
+      }
+
+      if (data.email) googleState.email = data.email;
+      if (data.name) googleState.name = data.name;
+      const incoming = Array.isArray(data.messages) ? data.messages : [];
+      if (reset) {
+        googleState.gmail.messages = incoming;
+      } else {
+        const existingKeys = new Set(googleState.gmail.messages.map((m) => m.itemKey));
+        for (const m of incoming) {
+          if (m?.itemKey && !existingKeys.has(m.itemKey)) {
+            googleState.gmail.messages.push(m);
+            existingKeys.add(m.itemKey);
+          }
+        }
+      }
+      googleState.gmail.nextPageToken = data.nextPageToken || '';
+      for (const m of incoming) {
+        if (m?.itemKey && googleState.gmail.pinnedMessages.has(m.itemKey)) {
+          googleState.gmail.pinnedMessages.set(m.itemKey, m);
+        }
+      }
+    } catch {
+      if (!silent && gmailErrorEl) {
+        gmailErrorEl.textContent = 'Error de conexión al consultar Gmail.';
+        gmailErrorEl.hidden = false;
+      }
+    } finally {
+      googleState.gmail.loading = false;
+      if (gmailLoadingEl) gmailLoadingEl.hidden = true;
+      renderGoogleAuthCards();
+      renderGmailMessagesList();
+    }
+  }
+
+  async function ensureGmailBootstrapped() {
+    renderGoogleAuthCards();
+    if (googleState.gmail.loadedOnce) return;
+    googleState.gmail.loadedOnce = true;
+    await refreshGoogleStatus();
+    requestPtyPrewarm(resolveTaskTerminalSpawnSpec());
+    if (googleState.connected) {
+      await loadGmailMessages({ reset: true });
+    }
+  }
+
+  async function toggleGmailMessageTerminal(msg) {
+    if (!msg?.itemKey) return;
+    const existingPaneId = taskTerminals.get(msg.itemKey);
+    const existingPane = existingPaneId ? termPanes.get(existingPaneId) : null;
+
+    if (!existingPane) {
+      if (existingPaneId) taskTerminals.delete(msg.itemKey);
+      const shortSender = (msg.fromName || msg.fromEmail || 'Correo').split(/\s+/)[0].slice(0, 14);
+      const spec = resolveTaskTerminalSpawnSpec();
+      const newPane = createTerminalPane({
+        cwd: spec.cwd,
+        wslDistro: spec.wslDistro,
+        taskMeta: {
+          id: msg.itemKey,
+          code: `✉ ${shortSender}`,
+          name: msg.subject || 'Correo Gmail',
+          url: msg.webUrl || 'https://mail.google.com',
+          status: msg.fromName || msg.fromEmail || 'Gmail',
+          statusColor: '#ea4335'
+        }
+      });
+      taskTerminals.set(msg.itemKey, newPane.id);
+      googleState.gmail.pinnedMessages.set(msg.itemKey, msg);
+      mountAndBootTaskPane(newPane, '');
+      syncTaskCardAfterTermChange(msg.itemKey);
+      scheduleSaveWorkspaceState();
+      showToast(`Claude · Correo: ${msg.subject}`);
+
+      try {
+        const prepRes = await fetch('/api/google/prepare-context', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            kind: 'gmail',
+            message: msg,
+            wslDistro: newPane.wslDistro || '',
+            isInstabox: Boolean(newPane.instabox)
+          })
+        });
+        const prepData = await prepRes.json().catch(() => ({}));
+        if (prepRes.ok && prepData?.shellCommand) {
+          newPane.runShellCommand(prepData.shellCommand);
+        } else {
+          newPane.runShellCommand('claude');
+        }
+      } catch {
+        newPane.runShellCommand('claude');
+      }
+      return;
+    }
+
+    if (existingPane.isHidden) {
+      showTerminalPane(existingPane.id);
+    } else if (zoomedTermPaneId && zoomedTermPaneId !== existingPane.id) {
+      clearZoomedTerminalPane({ fit: false });
+      existingPane.ensureHealthyConnection?.({ afterWake: false });
+      setFocusZone('terminal', existingPane.id, false);
+      requestAnimationFrame(() => {
+        fitAllTerminals(false, { repaint: true });
+        existingPane.refreshCanvas?.();
+      });
+    } else {
+      hideTerminalPane(existingPane.id);
+    }
+  }
+
+  function moveGmailSelection(delta) {
+    if (!gmailListEl) return;
+    const items = Array.from(gmailListEl.querySelectorAll('.mdv-gmail-item'));
+    if (!items.length) return;
+    if (googleState.gmail.selectedIdx < 0) {
+      googleState.gmail.selectedIdx = 0;
+    } else {
+      googleState.gmail.selectedIdx = Math.min(
+        items.length - 1,
+        Math.max(0, googleState.gmail.selectedIdx + delta)
+      );
+    }
+    items.forEach((li, i) => li.classList.toggle('is-selected', i === googleState.gmail.selectedIdx));
+    items[googleState.gmail.selectedIdx]?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function toggleSelectedGmailTerminal() {
+    let sel = gmailListEl?.querySelector('.mdv-gmail-item.is-selected');
+    if (!sel) {
+      moveGmailSelection(0);
+      sel = gmailListEl?.querySelector('.mdv-gmail-item.is-selected');
+    }
+    const key = sel?.getAttribute('data-gmail-item-key');
+    const msg = findGmailMessageByKey(key);
+    if (msg) toggleGmailMessageTerminal(msg);
+  }
+
+  function openSelectedGmailMessage() {
+    let sel = gmailListEl?.querySelector('.mdv-gmail-item.is-selected');
+    if (!sel) {
+      moveGmailSelection(0);
+      sel = gmailListEl?.querySelector('.mdv-gmail-item.is-selected');
+    }
+    const url = sel?.getAttribute('data-gmail-url');
+    if (url) openExternalUrl(url);
+  }
+
+  // Toolbar & Filter Listeners for Calendar & Gmail
+  gcalRefreshBtn?.addEventListener('click', () => {
+    if (!googleState.connected) {
+      refreshGoogleStatus();
+      return;
+    }
+    loadGoogleCalendarEvents({ silent: false });
+  });
+
+  gcalSettingsBtn?.addEventListener('click', () => {
+    googleState.showingSettings = !googleState.showingSettings;
+    googleState.authError = '';
+    renderGoogleAuthCards();
+  });
+
+  gcalRangeSelect?.addEventListener('change', (e) => {
+    googleState.calendar.range = e.target.value || 'upcoming';
+    localStorage.setItem('mdv-gcal-range', googleState.calendar.range);
+    googleState.calendar.selectedIdx = -1;
+    gcalRangeCombobox?.syncFromSelect();
+    loadGoogleCalendarEvents({ silent: false });
+  });
+
+  gcalSearchInput?.addEventListener('input', () => {
+    googleState.calendar.selectedIdx = -1;
+    renderGoogleCalendarList();
+  });
+
+  gcalSearchClearBtn?.addEventListener('mousedown', (e) => e.preventDefault());
+  gcalSearchClearBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (gcalSearchInput) {
+      gcalSearchInput.value = '';
+      googleState.calendar.selectedIdx = -1;
+      renderGoogleCalendarList();
+      gcalSearchInput.focus();
+    }
+  });
+
+  gcalListEl?.addEventListener('click', (e) => {
+    const killBtn = e.target.closest('[data-gcal-kill-term]');
+    if (killBtn) {
+      e.stopPropagation();
+      const key = killBtn.getAttribute('data-gcal-kill-term');
+      const pid = key ? taskTerminals.get(key) : null;
+      if (pid) closeTerminalPane(pid);
+      return;
+    }
+    const openEl = e.target.closest('[data-gcal-open-url]');
+    if (openEl) {
+      e.stopPropagation();
+      const url = openEl.getAttribute('data-gcal-open-url');
+      if (url) openExternalUrl(url);
+      return;
+    }
+    const cardEl = e.target.closest('.mdv-gcal-item[data-gcal-item-key]');
+    if (cardEl) {
+      const idx = Number(cardEl.getAttribute('data-gcal-idx') ?? -1);
+      if (idx >= 0) googleState.calendar.selectedIdx = idx;
+      const key = cardEl.getAttribute('data-gcal-item-key');
+      const ev = findGoogleCalendarEventByKey(key);
+      if (ev) toggleGoogleCalendarTerminal(ev);
+    }
+  });
+
+  gmailRefreshBtn?.addEventListener('click', () => {
+    if (!googleState.connected) {
+      refreshGoogleStatus();
+      return;
+    }
+    loadGmailMessages({ reset: true, refresh: true });
+  });
+
+  gmailSettingsBtn?.addEventListener('click', () => {
+    googleState.showingSettings = !googleState.showingSettings;
+    googleState.authError = '';
+    renderGoogleAuthCards();
+  });
+
+  gmailFilterSelect?.addEventListener('change', (e) => {
+    googleState.gmail.filter = e.target.value || 'inbox';
+    localStorage.setItem('mdv-gmail-filter', googleState.gmail.filter);
+    googleState.gmail.selectedIdx = -1;
+    gmailFilterCombobox?.syncFromSelect();
+    loadGmailMessages({ reset: true });
+  });
+
+  gmailSearchInput?.addEventListener('input', () => {
+    const val = (gmailSearchInput.value || '').trim();
+    if (!val && googleState.gmail.serverQuery) {
+      googleState.gmail.serverQuery = '';
+      loadGmailMessages({ reset: true });
+      return;
+    }
+    googleState.gmail.selectedIdx = -1;
+    renderGmailMessagesList();
+  });
+
+  gmailSearchInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const val = (gmailSearchInput.value || '').trim();
+      loadGmailMessages({ reset: true, explicitQuery: val });
+    }
+  });
+
+  gmailQueryBtn?.addEventListener('click', () => {
+    const val = (gmailSearchInput?.value || '').trim();
+    loadGmailMessages({ reset: true, explicitQuery: val });
+  });
+
+  gmailSearchClearBtn?.addEventListener('mousedown', (e) => e.preventDefault());
+  gmailSearchClearBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (!gmailSearchInput) return;
+    const hadServerQ = Boolean(googleState.gmail.serverQuery);
+    gmailSearchInput.value = '';
+    googleState.gmail.serverQuery = '';
+    googleState.gmail.selectedIdx = -1;
+    if (hadServerQ) {
+      loadGmailMessages({ reset: true, explicitQuery: '' });
+    } else {
+      renderGmailMessagesList();
+    }
+    gmailSearchInput.focus();
+  });
+
+  gmailLoadMoreBtn?.addEventListener('click', () => {
+    loadGmailMessages({ reset: false });
+  });
+
+  gmailListEl?.addEventListener('click', (e) => {
+    const killBtn = e.target.closest('[data-gmail-kill-term]');
+    if (killBtn) {
+      e.stopPropagation();
+      const key = killBtn.getAttribute('data-gmail-kill-term');
+      const pid = key ? taskTerminals.get(key) : null;
+      if (pid) closeTerminalPane(pid);
+      return;
+    }
+    const openEl = e.target.closest('[data-gmail-open-url]');
+    if (openEl) {
+      e.stopPropagation();
+      const url = openEl.getAttribute('data-gmail-open-url');
+      if (url) openExternalUrl(url);
+      return;
+    }
+    const cardEl = e.target.closest('.mdv-gmail-item[data-gmail-item-key]');
+    if (cardEl) {
+      const idx = Number(cardEl.getAttribute('data-gmail-idx') ?? -1);
+      if (idx >= 0) googleState.gmail.selectedIdx = idx;
+      const key = cardEl.getAttribute('data-gmail-item-key');
+      const msg = findGmailMessageByKey(key);
+      if (msg) toggleGmailMessageTerminal(msg);
+    }
+  });
+
+  const GOOGLE_LIVE_RELOAD_MS = 60000;
+  setInterval(() => {
+    if (!googleState.connected || document.visibilityState === 'hidden') return;
+    if (googleState.calendar.loadedOnce) {
+      loadGoogleCalendarEvents({ silent: true });
+    }
+    if (googleState.gmail.loadedOnce) {
+      loadGmailMessages({ reset: true, silent: true });
+    }
+  }, GOOGLE_LIVE_RELOAD_MS);
+
+  // =========================================================================
   // IN-APP AUTO-UPDATER (PERIODIC RELEASE CHECK + 1-CLICK INSTALL & HOT RESTART)
   // =========================================================================
   const UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000; // Check every 30 minutes
@@ -12637,6 +14275,28 @@
       let payload = {};
       try { payload = JSON.parse(ev.data || '{}'); } catch {}
 
+      if (payload.reason === 'google_auth') {
+        googleState.connecting = false;
+        googleState.connected = Boolean(payload.connected);
+        if (payload.email) googleState.email = payload.email;
+        if (payload.name) googleState.name = payload.name;
+        if (payload.connected) {
+          googleState.showingSettings = false;
+          googleState.authError = '';
+          renderGoogleAuthCards();
+          showToast(`✓ Google conectado${payload.email ? ': ' + payload.email : ''}`);
+          googleState.calendar.loadedOnce = true;
+          googleState.gmail.loadedOnce = true;
+          loadGoogleCalendarEvents({ silent: false });
+          loadGmailMessages({ reset: true });
+        } else {
+          if (payload.error) {
+            googleState.authError = payload.error;
+          }
+          renderGoogleAuthCards();
+        }
+        return;
+      }
       if (payload.reason === 'tree') {
         refreshFolderTreePreservingOpen();
         return;
@@ -12701,8 +14361,22 @@
 
     if (saved && Array.isArray(saved.pinnedTasks)) {
       for (const pt of saved.pinnedTasks) {
-        if (pt?.id) {
+        if (pt?.id && !isGoogleItemKey(pt.id)) {
           cuState.pinnedTasks.set(pt.id, pt);
+        }
+      }
+    }
+    if (saved && Array.isArray(saved.pinnedGoogleEvents)) {
+      for (const pev of saved.pinnedGoogleEvents) {
+        if (pev?.itemKey) {
+          googleState.calendar.pinnedEvents.set(pev.itemKey, pev);
+        }
+      }
+    }
+    if (saved && Array.isArray(saved.pinnedGmailMessages)) {
+      for (const pm of saved.pinnedGmailMessages) {
+        if (pm?.itemKey) {
+          googleState.gmail.pinnedMessages.set(pm.itemKey, pm);
         }
       }
     }
@@ -12753,7 +14427,47 @@
       });
       attachPaneToTermTree(orphanPane, 'vertical');
       if (liveTaskMeta?.id) {
-        if (!cuState.pinnedTasks.has(liveTaskMeta.id)) {
+        if (isGoogleCalendarItemKey(liveTaskMeta.id)) {
+          if (!googleState.calendar.pinnedEvents.has(liveTaskMeta.id)) {
+            googleState.calendar.pinnedEvents.set(liveTaskMeta.id, {
+              id: liveTaskMeta.id.replace(/^gcal:/, ''),
+              itemKey: liveTaskMeta.id,
+              summary: liveTaskMeta.name || 'Evento Calendar',
+              status: 'confirmed',
+              startIso: '',
+              endIso: '',
+              isAllDay: false,
+              htmlLink: liveTaskMeta.url || 'https://calendar.google.com',
+              attendees: [],
+              description: ''
+            });
+          }
+        } else if (isGmailItemKey(liveTaskMeta.id)) {
+          if (!googleState.gmail.pinnedMessages.has(liveTaskMeta.id)) {
+            const tid = liveTaskMeta.id.replace(/^gmail:/, '');
+            googleState.gmail.pinnedMessages.set(liveTaskMeta.id, {
+              id: tid,
+              threadId: tid,
+              itemKey: liveTaskMeta.id,
+              subject: liveTaskMeta.name || 'Correo Gmail',
+              from: liveTaskMeta.status || '',
+              fromName: liveTaskMeta.status || 'Gmail',
+              fromEmail: '',
+              to: '',
+              cc: '',
+              dateHeader: '',
+              internalDateMs: Date.now(),
+              snippet: '',
+              bodyText: '',
+              isUnread: false,
+              isStarred: false,
+              isImportant: false,
+              labelIds: [],
+              attachments: [],
+              webUrl: liveTaskMeta.url || 'https://mail.google.com'
+            });
+          }
+        } else if (!cuState.pinnedTasks.has(liveTaskMeta.id)) {
           cuState.pinnedTasks.set(liveTaskMeta.id, {
             id: liveTaskMeta.id,
             customId: String(liveTaskMeta.code || '').replace(/^#/, ''),
@@ -12837,21 +14551,29 @@
   refreshHeadings(rootMdPane);
   updateFileTreeMarkers();
 
-  const initialTab = explicitDocPassed
-    ? 'markdown'
-    : savedWs?.activeSideTab || localStorage.getItem('mdv-side-tab') || 'markdown';
-  if (initialTab === 'clickup') {
+  const initialTab = normalizeSideTabName(
+    explicitDocPassed
+      ? 'markdown'
+      : savedWs?.activeSideTab || localStorage.getItem('mdv-side-tab') || 'markdown'
+  );
+  if (initialTab !== 'markdown') {
     if (savedWs?.sideZoneHidden && !explicitDocPassed) {
-      activeSideTab = 'clickup';
-      sideZoneEl?.setAttribute('data-active-tab', 'clickup');
+      activeSideTab = initialTab;
+      sideZoneEl?.setAttribute('data-active-tab', initialTab);
       if (tabMarkdownPanelEl) tabMarkdownPanelEl.hidden = true;
-      if (tabClickupPanelEl) tabClickupPanelEl.hidden = false;
+      if (tabClickupPanelEl) tabClickupPanelEl.hidden = initialTab !== 'clickup';
+      if (tabCalendarPanelEl) tabCalendarPanelEl.hidden = initialTab !== 'calendar';
+      if (tabMailPanelEl) tabMailPanelEl.hidden = initialTab !== 'mail';
       if (mdToolbarEl) mdToolbarEl.hidden = true;
-      if (cuToolbarEl) cuToolbarEl.hidden = false;
+      if (cuToolbarEl) cuToolbarEl.hidden = initialTab !== 'clickup';
+      if (gcalToolbarEl) gcalToolbarEl.hidden = initialTab !== 'calendar';
+      if (gmailToolbarEl) gmailToolbarEl.hidden = initialTab !== 'mail';
       syncTabButtonsUi();
-      ensureClickUpBootstrapped();
+      if (initialTab === 'clickup') ensureClickUpBootstrapped();
+      else if (initialTab === 'calendar') ensureGoogleCalendarBootstrapped();
+      else if (initialTab === 'mail') ensureGmailBootstrapped();
     } else {
-      switchSideTab('clickup', { focusTab: false, announce: false });
+      switchSideTab(initialTab, { focusTab: false, announce: false });
     }
   } else {
     syncTabButtonsUi();
@@ -12862,6 +14584,17 @@
         }
       }, 800);
     }
+  }
+  renderGoogleAuthCards();
+  if (googleState.connected) {
+    setTimeout(() => {
+      if (googleState.connected && !googleState.calendar.loadedOnce) {
+        ensureGoogleCalendarBootstrapped();
+      }
+      if (googleState.connected && !googleState.gmail.loadedOnce) {
+        ensureGmailBootstrapped();
+      }
+    }, 1100);
   }
 
   workspaceRestoring = false;

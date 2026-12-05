@@ -1,6 +1,6 @@
 [package]
 name = "mdv"
-version = "2.7.5"
+version = "2.7.6"
 edition = "2021"
 authors = ["Daniel Molina <dmolinae@outlook.com>"]
 description = "Modern Markdown & Terminal workspace viewer for Windows, macOS, and WSL2/Linux"

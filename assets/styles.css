@@ -3058,23 +3058,34 @@ body.hide-side-zone .mdv-zone-resizer {
 .mdv-side-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   height: 100%;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.mdv-side-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .mdv-side-tab {
   height: 100%;
-  padding: 0 12px;
+  padding: 0 9px;
   border: none;
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--text-muted);
   font-family: inherit;
-  font-size: 0.81rem;
+  font-size: 0.79rem;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
@@ -5820,4 +5831,235 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
 .mdv-task-prompt-confirm:hover {
   filter: brightness(1.08);
 }
+
+/* ============================================================================
+   Google Calendar & Gmail Tabs (Shared OAuth + Interactive Claude Cards)
+   ============================================================================ */
+.mdv-google-account-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.mdv-google-account-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mdv-google-account-meta strong {
+  font-size: 0.84rem;
+  color: var(--text-heading);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mdv-google-account-meta span {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mdv-google-scopes-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mdv-google-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.mdv-google-adv-creds {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+
+.mdv-google-adv-creds > summary {
+  cursor: pointer;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.mdv-google-adv-creds > summary:hover {
+  color: var(--text-heading);
+}
+
+.mdv-google-adv-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mdv-google-adv-hint {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.mdv-google-adv-hint code {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.72rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--inline-code-bg);
+  color: var(--inline-code-fg);
+}
+
+.mdv-google-json-textarea {
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  color: var(--text-heading);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.mdv-google-json-textarea:focus {
+  border-color: var(--accent);
+}
+
+.mdv-gcal-time-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.71rem;
+  font-weight: 650;
+  background: color-mix(in srgb, #3b82f6 14%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, #3b82f6 34%, var(--border-subtle));
+  color: color-mix(in srgb, #60a5fa 88%, var(--text-heading));
+  white-space: nowrap;
+}
+
+[data-theme="light"] .mdv-gcal-time-pill {
+  color: #1d4ed8;
+}
+
+.mdv-gcal-time-pill.is-live-now {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.48);
+  color: #10b981;
+}
+
+[data-theme="light"] .mdv-gcal-time-pill.is-live-now {
+  color: #047857;
+}
+
+.mdv-gcal-meet-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(59, 130, 246, 0.42);
+  background: rgba(59, 130, 246, 0.12);
+  color: #60a5fa;
+  font-family: inherit;
+  font-size: 0.7rem;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+[data-theme="light"] .mdv-gcal-meet-btn {
+  color: #1d4ed8;
+}
+
+.mdv-gcal-meet-btn:hover {
+  background: rgba(59, 130, 246, 0.24);
+  border-color: #3b82f6;
+}
+
+.mdv-gitem-snippet {
+  font-size: 0.77rem;
+  line-height: 1.42;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.mdv-gmail-item.is-unread {
+  border-left: 3px solid var(--accent);
+}
+
+.mdv-gmail-item.is-unread .mdv-cu-task-title {
+  font-weight: 720;
+  color: var(--text-heading);
+}
+
+.mdv-gmail-sender-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 13.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  font-weight: 650;
+  color: var(--text-heading);
+}
+
+.mdv-gmail-unread-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.mdv-gmail-star {
+  color: #f59e0b;
+  font-size: 0.78rem;
+  line-height: 1;
+}
+
+.mdv-gmail-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 0.69rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
 

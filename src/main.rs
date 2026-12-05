@@ -5,6 +5,7 @@ mod browsers;
 mod claude_sessions;
 mod clickup;
 mod github;
+mod google;
 mod instabox;
 mod markdown;
 mod media;
@@ -162,6 +163,8 @@ pub(crate) struct UserConfig {
     #[serde(default)]
     pub clickup: clickup::ClickUpConfig,
     #[serde(default)]
+    pub google: google::GoogleConfig,
+    #[serde(default)]
     pub recent_homes: Vec<RecentHomeEntry>,
 }
 
@@ -198,6 +201,7 @@ impl Default for UserConfig {
             wsl_distro: String::new(),
             last_home: String::new(),
             clickup: clickup::ClickUpConfig::default(),
+            google: google::GoogleConfig::default(),
             recent_homes: Vec::new(),
         }
     }
@@ -277,13 +281,14 @@ fn save_user_config(patch: serde_json::Value) -> UserConfig {
     let mut current = serde_json::to_value(&existing).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(cur_map), Some(patch_map)) = (current.as_object_mut(), patch.as_object()) {
         for (k, v) in patch_map {
-            if k != "clickup" && k != "recent_homes" && k != "last_home" {
+            if k != "clickup" && k != "google" && k != "recent_homes" && k != "last_home" {
                 cur_map.insert(k.clone(), v.clone());
             }
         }
     }
     let mut next: UserConfig = serde_json::from_value(current).unwrap_or(existing.clone());
     next.clickup = existing.clickup;
+    next.google = existing.google;
     next.recent_homes = existing.recent_homes;
     next.last_home = existing.last_home;
     write_user_config_disk(&next);
@@ -657,6 +662,7 @@ pub(crate) struct AppState {
     active_clients: AtomicUsize,
     had_client: AtomicBool,
     pub(crate) clickup: clickup::ClickUpRuntime,
+    pub(crate) google: google::GoogleRuntime,
     pub(crate) claude_sessions: claude_sessions::ClaudeSessionsRuntime,
     pub(crate) github: github::GitHubRuntime,
     pub(crate) updater: updater::UpdaterRuntime,
@@ -947,6 +953,8 @@ fn build_html_shell(
     );
 
     let cu = &user_cfg.clickup;
+    let g_cfg = &user_cfg.google;
+    let g_creds = google::resolve_oauth_client_credentials(g_cfg);
     let init_json = serde_json::json!({
         "appVersion": env!("CARGO_PKG_VERSION"),
         "platform": std::env::consts::OS,
@@ -983,6 +991,13 @@ fn build_html_shell(
             "connected": cu.effective_token().is_some(),
             "hasSavedToken": cu.api_token.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
             "selectedTeamId": cu.selected_team_id,
+        },
+        "google": {
+            "connected": g_cfg.is_connected(),
+            "hasClientCredentials": g_creds.is_some(),
+            "credentialsSource": g_creds.map(|c| c.source),
+            "email": g_cfg.user_email,
+            "name": g_cfg.user_name,
         }
     });
 
@@ -1028,7 +1043,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.40.1" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.41.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1222,6 +1237,12 @@ fn build_html_shell(
         <button type="button" class="mdv-tool-btn" data-top-tab="clickup" title="Abrir tab Clickup (Alt+2)">
           <span>Clickup</span>
         </button>
+        <button type="button" class="mdv-tool-btn" data-top-tab="calendar" title="Abrir tab Google Calendar (Alt+3)">
+          <span>Calendar</span>
+        </button>
+        <button type="button" class="mdv-tool-btn" data-top-tab="mail" title="Abrir tab Gmail (Alt+4)">
+          <span>Mail</span>
+        </button>
         <button type="button" id="mdv-toggle-side-zone" class="mdv-tool-btn is-active" title="Mostrar/ocultar panel lateral (Alt+B)">
           <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25H9.5v-11H1.75a.25.25 0 0 0-.25.25Zm9.5 10.75h3.25a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25H11Z"/></svg>
         </button>
@@ -1267,6 +1288,16 @@ fn build_html_shell(
             <span>Clickup</span>
             <span id="mdv-cu-count-chip" class="mdv-count-chip" hidden>0</span>
           </button>
+          <button type="button" class="mdv-side-tab" role="tab" aria-selected="false" data-side-tab="calendar">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M4.75 0a.75.75 0 0 1 .75.75V2h5V.75a.75.75 0 0 1 1.5 0V2h1.25c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25V3.75C1 2.784 1.784 2 2.75 2H4V.75A.75.75 0 0 1 4.75 0ZM2.5 7.5v6.75c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V7.5Zm10.75-4H2.75a.25.25 0 0 0-.25.25V6h11V3.75a.25.25 0 0 0-.25-.25Z"/></svg>
+            <span>Calendar</span>
+            <span id="mdv-gcal-count-chip" class="mdv-count-chip" hidden>0</span>
+          </button>
+          <button type="button" class="mdv-side-tab" role="tab" aria-selected="false" data-side-tab="mail">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M1.75 2h12.5c.966 0 1.75.784 1.75 1.75v8.5A1.75 1.75 0 0 1 14.25 14H1.75A1.75 1.75 0 0 1 0 12.25v-8.5C0 2.784.784 2 1.75 2ZM1.5 5.19v7.06c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V5.19L8.39 9.39a.75.75 0 0 1-.78 0L1.5 5.19Zm13-1.44a.25.25 0 0 0-.25-.25H1.75a.25.25 0 0 0-.25.25v.16L8 7.82l6.5-3.91v-.16Z"/></svg>
+            <span>Mail</span>
+            <span id="mdv-gmail-count-chip" class="mdv-count-chip" hidden>0</span>
+          </button>
         </div>
 
         <div id="mdv-md-toolbar" class="mdv-side-toolbar" data-overlayscrollbars-initialize>
@@ -1288,6 +1319,20 @@ fn build_html_shell(
           <div class="mdv-side-toolbar-inner">
             <button type="button" id="mdv-cu-refresh" class="mdv-pane-btn" title="Actualizar listado de tareas">↻ Actualizar</button>
             <button type="button" id="mdv-cu-settings-btn" class="mdv-pane-btn" title="Configurar Personal API Token de ClickUp">⚙ Token</button>
+          </div>
+        </div>
+
+        <div id="mdv-gcal-toolbar" class="mdv-side-toolbar" data-overlayscrollbars-initialize hidden>
+          <div class="mdv-side-toolbar-inner">
+            <button type="button" id="mdv-gcal-refresh" class="mdv-pane-btn" title="Actualizar eventos de Google Calendar (r)">↻ Actualizar</button>
+            <button type="button" id="mdv-gcal-settings-btn" class="mdv-pane-btn" title="Cuenta y conexión de Google">⚙ Cuenta</button>
+          </div>
+        </div>
+
+        <div id="mdv-gmail-toolbar" class="mdv-side-toolbar" data-overlayscrollbars-initialize hidden>
+          <div class="mdv-side-toolbar-inner">
+            <button type="button" id="mdv-gmail-refresh" class="mdv-pane-btn" title="Actualizar correos de Gmail (r)">↻ Actualizar</button>
+            <button type="button" id="mdv-gmail-settings-btn" class="mdv-pane-btn" title="Cuenta y conexión de Google">⚙ Cuenta</button>
           </div>
         </div>
       </div>
@@ -1399,6 +1444,79 @@ fn build_html_shell(
           </div>
         </div>
       </div>
+
+      <div id="mdv-tab-calendar" class="mdv-side-tabpanel mdv-cu-panel mdv-google-panel" hidden>
+        <div id="mdv-gcal-auth-view" class="mdv-cu-auth-wrap" data-overlayscrollbars-initialize>
+          <div class="mdv-cu-card" data-google-auth-card="calendar"></div>
+        </div>
+
+        <div id="mdv-gcal-events-view" class="mdv-cu-tasks-wrap" hidden>
+          <div class="mdv-cu-filterbar">
+            <div class="mdv-cu-filterbar-top">
+              <select id="mdv-gcal-range-select" class="mdv-theme-select mdv-cu-area-select" aria-label="Rango de fechas" title="Rango de eventos de Google Calendar">
+                <option value="today">Hoy</option>
+                <option value="week">Próximos 7 días</option>
+                <option value="upcoming" selected>Próximos 14 días</option>
+                <option value="recent">Últimos 7 y próximos 7 días</option>
+              </select>
+              <span id="mdv-gcal-user-badge" class="mdv-cu-user-badge" title="Cuenta de Google conectada" hidden></span>
+            </div>
+            <div class="mdv-cu-search-row">
+              <div class="mdv-cu-search-field">
+                <input id="mdv-gcal-search" type="text" placeholder="Filtrar eventos por título, organizador o asistente..." autocomplete="off" spellcheck="false" />
+                <button type="button" id="mdv-gcal-search-clear" class="mdv-cu-search-clear" title="Borrar búsqueda" aria-label="Borrar búsqueda" hidden>✕</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="mdv-gcal-error" class="mdv-cu-error" hidden></div>
+
+          <div id="mdv-gcal-scroll" class="mdv-cu-scroll" data-overlayscrollbars-initialize>
+            <div id="mdv-gcal-loading" class="mdv-cu-empty" hidden>Cargando eventos de Google Calendar...</div>
+            <div id="mdv-gcal-empty" class="mdv-cu-empty" hidden>No hay eventos en este rango de fechas.</div>
+            <ul id="mdv-gcal-list" class="mdv-cu-task-list"></ul>
+          </div>
+        </div>
+      </div>
+
+      <div id="mdv-tab-mail" class="mdv-side-tabpanel mdv-cu-panel mdv-google-panel" hidden>
+        <div id="mdv-gmail-auth-view" class="mdv-cu-auth-wrap" data-overlayscrollbars-initialize>
+          <div class="mdv-cu-card" data-google-auth-card="mail"></div>
+        </div>
+
+        <div id="mdv-gmail-messages-view" class="mdv-cu-tasks-wrap" hidden>
+          <div class="mdv-cu-filterbar">
+            <div class="mdv-cu-filterbar-top">
+              <select id="mdv-gmail-filter-select" class="mdv-theme-select mdv-cu-area-select" aria-label="Bandeja de Gmail" title="Filtrar correos de Gmail">
+                <option value="inbox" selected>Recibidos (Inbox)</option>
+                <option value="unread">No leídos</option>
+                <option value="important">Importantes</option>
+                <option value="starred">Destacados</option>
+                <option value="all">Todos los correos</option>
+              </select>
+              <span id="mdv-gmail-user-badge" class="mdv-cu-user-badge" title="Cuenta de Google conectada" hidden></span>
+            </div>
+            <div class="mdv-cu-search-row">
+              <div class="mdv-cu-search-field">
+                <input id="mdv-gmail-search" type="text" placeholder="Filtrar o buscar en Gmail (Enter busca en Gmail, ej: from:ana)..." autocomplete="off" spellcheck="false" />
+                <button type="button" id="mdv-gmail-search-clear" class="mdv-cu-search-clear" title="Borrar búsqueda" aria-label="Borrar búsqueda" hidden>✕</button>
+              </div>
+              <button type="button" id="mdv-gmail-query-btn" class="mdv-pane-btn mdv-cu-lookup-btn" title="Ejecutar búsqueda directamente en Gmail">Buscar</button>
+            </div>
+          </div>
+
+          <div id="mdv-gmail-error" class="mdv-cu-error" hidden></div>
+
+          <div id="mdv-gmail-scroll" class="mdv-cu-scroll" data-overlayscrollbars-initialize>
+            <div id="mdv-gmail-loading" class="mdv-cu-empty" hidden>Cargando correos de Gmail...</div>
+            <div id="mdv-gmail-empty" class="mdv-cu-empty" hidden>No se encontraron correos con este filtro.</div>
+            <ul id="mdv-gmail-list" class="mdv-cu-task-list"></ul>
+            <div id="mdv-gmail-more-wrap" class="mdv-cu-more-wrap" hidden>
+              <button type="button" id="mdv-gmail-load-more" class="mdv-pane-btn">Cargar más correos</button>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
   </div>
 
@@ -1459,7 +1577,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.40.1"></script>
+  <script src="/assets/app.js?v=2.41.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -4051,6 +4169,7 @@ fn main() {
             active_clients: AtomicUsize::new(0),
             had_client: AtomicBool::new(false),
             clickup: clickup::ClickUpRuntime::default(),
+            google: google::GoogleRuntime::default(),
             claude_sessions: claude_sessions::ClaudeSessionsRuntime::default(),
             github: github::GitHubRuntime::default(),
             updater: updater::UpdaterRuntime::default(),
@@ -4204,6 +4323,35 @@ fn main() {
             .route(
                 "/api/clickup/resolve-claude-session",
                 post(claude_sessions::api_resolve_claude_session_handler),
+            )
+            .route("/api/google/status", get(google::api_google_status_handler))
+            .route(
+                "/api/google/save-client-json",
+                post(google::api_google_save_client_json_handler),
+            )
+            .route(
+                "/api/google/auth/start",
+                post(google::api_google_auth_start_handler),
+            )
+            .route(
+                "/api/google/oauth/callback",
+                get(google::api_google_oauth_callback_handler),
+            )
+            .route(
+                "/api/google/disconnect",
+                post(google::api_google_disconnect_handler),
+            )
+            .route(
+                "/api/google/calendar/events",
+                get(google::api_google_calendar_events_handler),
+            )
+            .route(
+                "/api/google/gmail/messages",
+                get(google::api_google_gmail_messages_handler),
+            )
+            .route(
+                "/api/google/prepare-context",
+                post(google::api_google_prepare_context_handler),
             )
             .route("/api/github/task-prs", post(github::api_github_task_prs_handler))
             .route("/api/update/check", get(updater::api_update_check_handler))
