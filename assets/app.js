@@ -13884,6 +13884,215 @@
     }
   });
 
+  // -------------------------------------------------------------------------
+  // GOOGLE NOTIFICATIONS: event reminders (15 min / 2 min) + new unread inbox mail
+  // Works regardless of the active side tab (dedicated lightweight polling).
+  // -------------------------------------------------------------------------
+  const GNOTIFY_POLL_MS = 30000;
+  const GNOTIFY_TICK_MS = 15000;
+  const gnotify = {
+    events: [],
+    firedReminders: new Set(),
+    seenMailIds: new Set(),
+    mailBaselineDone: false,
+    polling: false
+  };
+
+  try {
+    const rawFired = JSON.parse(localStorage.getItem('mdv-gnotify-fired') || '[]');
+    if (Array.isArray(rawFired)) rawFired.forEach((k) => gnotify.firedReminders.add(String(k)));
+    const rawSeen = JSON.parse(localStorage.getItem('mdv-gnotify-seen-mail') || '[]');
+    if (Array.isArray(rawSeen)) {
+      rawSeen.forEach((k) => gnotify.seenMailIds.add(String(k)));
+      gnotify.mailBaselineDone = rawSeen.length > 0;
+    }
+  } catch {}
+
+  function persistGnotifyState() {
+    try {
+      localStorage.setItem(
+        'mdv-gnotify-fired',
+        JSON.stringify(Array.from(gnotify.firedReminders).slice(-300))
+      );
+      localStorage.setItem(
+        'mdv-gnotify-seen-mail',
+        JSON.stringify(Array.from(gnotify.seenMailIds).slice(-500))
+      );
+    } catch {}
+  }
+
+  function getGnotifyStackEl() {
+    let el = document.getElementById('mdv-notify-stack');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'mdv-notify-stack';
+      el.className = 'mdv-notify-stack';
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  function showGoogleNotification({ kind, title, body, actions = [], ttlMs = 25000 }) {
+    const stack = getGnotifyStackEl();
+    const card = document.createElement('div');
+    card.className = `mdv-notify-card is-${kind}`;
+    const actionsHtml = actions
+      .map(
+        (a, i) =>
+          `<button type="button" class="mdv-pane-btn${a.primary ? ' mdv-notify-primary' : ''}" data-notify-action="${i}">${escapeHtmlText(a.label)}</button>`
+      )
+      .join('');
+    card.innerHTML = `
+      <div class="mdv-notify-head">
+        <span class="mdv-notify-kind">${kind === 'mail' ? '✉ Correo nuevo' : '📅 Evento'}</span>
+        <button type="button" class="mdv-notify-close" data-notify-close title="Cerrar">✕</button>
+      </div>
+      <div class="mdv-notify-title">${escapeHtmlText(title)}</div>
+      ${body ? `<div class="mdv-notify-body">${escapeHtmlText(body)}</div>` : ''}
+      ${actionsHtml ? `<div class="mdv-notify-actions">${actionsHtml}</div>` : ''}`;
+    const dismiss = () => {
+      clearTimeout(timer);
+      card.remove();
+    };
+    const timer = setTimeout(dismiss, ttlMs);
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('[data-notify-close]')) {
+        dismiss();
+        return;
+      }
+      const btn = e.target.closest('[data-notify-action]');
+      if (btn) {
+        const act = actions[Number(btn.getAttribute('data-notify-action'))];
+        dismiss();
+        try {
+          act?.run?.();
+        } catch {}
+      }
+    });
+    stack.appendChild(card);
+    while (stack.children.length > 4) stack.firstElementChild?.remove();
+  }
+
+  function checkGoogleEventReminders() {
+    if (!googleState.connected) return;
+    const nowMs = Date.now();
+    for (const ev of gnotify.events) {
+      if (!ev || ev.isAllDay || ev.selfResponseStatus === 'declined') continue;
+      const startMs = parseEventStartMs(ev);
+      if (!startMs) continue;
+      const leftMs = startMs - nowMs;
+      if (leftMs <= 0 || leftMs > 15 * 60000) continue;
+      const stage = leftMs <= 2 * 60000 ? '2' : '15';
+      const key15 = `${ev.itemKey}:15:${startMs}`;
+      const key2 = `${ev.itemKey}:2:${startMs}`;
+      const fireKey = stage === '2' ? key2 : key15;
+      if (gnotify.firedReminders.has(fireKey)) continue;
+      gnotify.firedReminders.add(key15);
+      if (stage === '2') gnotify.firedReminders.add(key2);
+      persistGnotifyState();
+
+      const mins = Math.max(1, Math.round(leftMs / 60000));
+      const timeSpec = formatCalendarEventTimePill(ev);
+      const actions = [];
+      if (ev.meetUrl) {
+        actions.push({
+          label: '🎥 Unirse a Meet',
+          primary: stage === '2',
+          run: () => openExternalUrl(ev.meetUrl)
+        });
+      }
+      actions.push({
+        label: '✦ Abrir con Claude',
+        run: () => toggleGoogleCalendarTerminal(ev)
+      });
+      showGoogleNotification({
+        kind: 'calendar',
+        title: `${ev.summary} — ${stage === '2' ? 'empieza en ~2 min' : `en ${mins} min`}`,
+        body: `${timeSpec.text}${ev.meetUrl ? '\n' + ev.meetUrl : ''}${ev.location ? ' · ' + ev.location : ''}`,
+        actions,
+        ttlMs: stage === '2' ? 60000 : 30000
+      });
+    }
+  }
+
+  async function pollGoogleNotifications() {
+    if (gnotify.polling || !googleState.connected || document.visibilityState === 'hidden') return;
+    gnotify.polling = true;
+    try {
+      // 1) Calendar: upcoming window (next 14 days) just for reminders
+      try {
+        const bounds = computeCalendarRangeIsoBounds('upcoming');
+        const params = new URLSearchParams({
+          range: 'upcoming',
+          timeMin: new Date().toISOString(),
+          timeMax: bounds.timeMax
+        });
+        const res = await fetch(`/api/google/calendar/events?${params.toString()}`, {
+          cache: 'no-store'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && Array.isArray(data.events)) {
+          gnotify.events = data.events;
+        } else if (data.unauthorized || res.status === 401) {
+          return;
+        }
+      } catch {}
+      checkGoogleEventReminders();
+
+      // 2) Gmail: new unread messages in Inbox since the last poll
+      try {
+        const res = await fetch('/api/google/gmail/messages?filter=unread', { cache: 'no-store' });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && Array.isArray(data.messages)) {
+          const fresh = data.messages.filter((m) => m?.id && !gnotify.seenMailIds.has(m.id));
+          const wasBaseline = !gnotify.mailBaselineDone;
+          for (const m of data.messages) {
+            if (m?.id) gnotify.seenMailIds.add(m.id);
+          }
+          gnotify.mailBaselineDone = true;
+          persistGnotifyState();
+          if (!wasBaseline && fresh.length > 0) {
+            if (fresh.length <= 3) {
+              for (const m of fresh) {
+                showGoogleNotification({
+                  kind: 'mail',
+                  title: m.subject || '(Sin asunto)',
+                  body: `De: ${m.fromName || m.fromEmail || m.from || '—'}${m.snippet ? '\n' + String(m.snippet).slice(0, 140) : ''}`,
+                  actions: [
+                    { label: '✦ Abrir con Claude', primary: true, run: () => toggleGmailMessageTerminal(m) },
+                    { label: 'Ver en Gmail ↗', run: () => openExternalUrl(m.webUrl || 'https://mail.google.com') }
+                  ]
+                });
+              }
+            } else {
+              showGoogleNotification({
+                kind: 'mail',
+                title: `${fresh.length} correos nuevos sin leer`,
+                body: fresh
+                  .slice(0, 3)
+                  .map((m) => `• ${m.fromName || m.fromEmail || '—'}: ${m.subject || ''}`)
+                  .join('\n'),
+                actions: [{ label: 'Ir a Mail', primary: true, run: () => switchSideTab('mail', { focusTab: false }) }]
+              });
+            }
+            if (googleState.gmail.loadedOnce && activeSideTab === 'mail') {
+              loadGmailMessages({ reset: true, silent: true });
+            }
+          }
+        }
+      } catch {}
+    } finally {
+      gnotify.polling = false;
+    }
+  }
+
+  setInterval(pollGoogleNotifications, GNOTIFY_POLL_MS);
+  setInterval(checkGoogleEventReminders, GNOTIFY_TICK_MS);
+  setTimeout(pollGoogleNotifications, 4000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') pollGoogleNotifications();
+  });
+
   const GOOGLE_LIVE_RELOAD_MS = 60000;
   setInterval(() => {
     if (!googleState.connected || document.visibilityState === 'hidden') return;

@@ -6050,6 +6050,89 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   line-height: 1;
 }
 
+.mdv-notify-stack {
+  position: fixed;
+  top: calc(var(--topbar-h, 44px) + 10px);
+  right: 14px;
+  z-index: 9800;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(340px, calc(100vw - 28px));
+  pointer-events: none;
+}
+
+.mdv-notify-card {
+  pointer-events: auto;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid #3b82f6;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  animation: mdvPulseIn 0.18s ease-out;
+}
+
+.mdv-notify-card.is-mail {
+  border-left-color: #ea4335;
+}
+
+.mdv-notify-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.mdv-notify-close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 0.78rem;
+}
+
+.mdv-notify-close:hover {
+  color: var(--text-heading);
+}
+
+.mdv-notify-title {
+  font-size: 0.84rem;
+  font-weight: 680;
+  color: var(--text-heading);
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.mdv-notify-body {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  line-height: 1.38;
+  white-space: pre-line;
+  word-break: break-word;
+}
+
+.mdv-notify-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.mdv-notify-primary {
+  background: var(--accent) !important;
+  border-color: var(--accent) !important;
+  color: #0f172a !important;
+  font-weight: 650;
+}
+
 .mdv-gmail-att-chip {
   display: inline-flex;
   align-items: center;
