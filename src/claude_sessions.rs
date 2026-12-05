@@ -1177,7 +1177,7 @@ fn resolve_spawn_cwd_for_session(
     }
 }
 
-fn discover_claude_roots(
+pub(crate) fn discover_claude_roots(
     state: &AppState,
     hint_wsl_distro: Option<&str>,
 ) -> Vec<(Option<String>, PathBuf)> {
@@ -1810,6 +1810,20 @@ fn is_markdown_like_path(p: &str) -> bool {
     low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdx")
 }
 
+/// Ruta absoluta de Linux (dentro de WSL) -> ruta que mdv puede abrir en este host
+/// (UNC `\\wsl.localhost\<distro>\...` en Windows; sin cambios en el resto).
+pub(crate) fn linux_path_to_host(abs: &str, wsl_distro: Option<&str>) -> String {
+    if cfg!(windows) {
+        if let Some(distro) = wsl_distro.filter(|d| !d.is_empty()) {
+            if abs.starts_with('/') {
+                let rel = abs.trim_start_matches('/').replace('/', "\\");
+                return format!(r"\\wsl.localhost\{}\{}", distro, rel);
+            }
+        }
+    }
+    abs.to_string()
+}
+
 /// Ruta tal como la reporta Claude -> ruta que mdv puede abrir en este host.
 fn md_activity_host_path(raw: &str, session_cwd: &str, wsl_distro: Option<&str>) -> String {
     let raw = raw.trim();
@@ -1819,15 +1833,149 @@ fn md_activity_host_path(raw: &str, session_cwd: &str, wsl_distro: Option<&str>)
     } else {
         format!("{}/{}", session_cwd.trim_end_matches('/'), raw.trim_start_matches("./"))
     };
-    if cfg!(windows) {
-        if let Some(distro) = wsl_distro.filter(|d| !d.is_empty()) {
-            if abs.starts_with('/') {
-                let rel = abs.trim_start_matches('/').replace('/', "\\");
-                return format!(r"\\wsl.localhost\{}\{}", distro, rel);
-            }
+    linux_path_to_host(&abs, wsl_distro)
+}
+
+// ----------------------------------------------------------------------------
+// RESOLVE MD: ruta impresa en la terminal (`~/x.md`, `docs/A.md`, `/abs/y.md`) -> ruta abrible
+// ----------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveMdRequest {
+    pub path: Option<String>,
+    pub cwd: Option<String>,
+    pub wsl_distro: Option<String>,
+}
+
+#[derive(Serialize, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveMdResponse {
+    pub ok: bool,
+    pub exists: bool,
+    pub path: String,
+}
+
+/// cwd del pane (UNC WSL o ruta Linux) -> ruta Linux normalizada con `/`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cwd_as_linux_path(cwd: &str) -> String {
+    let s = cwd.trim().replace('\\', "/");
+    let low = s.to_ascii_lowercase();
+    for pref in ["//wsl.localhost/", "//wsl$/"] {
+        if let Some(rest) = low.strip_prefix(pref) {
+            let skip = pref.len() + rest.split('/').next().map(str::len).unwrap_or(0);
+            let tail = s[skip.min(s.len())..].trim_end_matches('/');
+            return if tail.is_empty() { "/".to_string() } else { tail.to_string() };
         }
     }
-    abs
+    s
+}
+
+/// `/home/<user>[/...]` o `/root[/...]` -> home de ese usuario.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wsl_home_from_linux_cwd(linux_cwd: &str) -> Option<String> {
+    if linux_cwd == "/root" || linux_cwd.starts_with("/root/") {
+        return Some("/root".to_string());
+    }
+    let rest = linux_cwd.strip_prefix("/home/")?;
+    let user = rest.split('/').next().filter(|u| !u.is_empty())?;
+    Some(format!("/home/{}", user))
+}
+
+/// Home Linux dentro de la distro: primero el del cwd del pane; si no, el único usuario de `/home`.
+#[cfg(windows)]
+fn wsl_home_for_distro(distro: &str, cwd: &str) -> Option<String> {
+    if let Some(h) = wsl_home_from_linux_cwd(&cwd_as_linux_path(cwd)) {
+        return Some(h);
+    }
+    let base = PathBuf::from(format!(r"\\wsl.localhost\{}\home", distro));
+    let users: Vec<String> = fs::read_dir(base)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    if users.len() == 1 {
+        Some(format!("/home/{}", users[0]))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn wsl_home_for_distro(_distro: &str, _cwd: &str) -> Option<String> {
+    None
+}
+
+/// `home_override`: solo para tests; en producción se usa el home del host o el de la distro WSL.
+fn resolve_md_path(
+    raw: &str,
+    cwd: &str,
+    wsl_distro: Option<&str>,
+    home_override: Option<&str>,
+) -> ResolveMdResponse {
+    let raw = raw.trim();
+    let distro = wsl_distro.filter(|d| !d.is_empty() && cfg!(windows));
+    let mut resp = ResolveMdResponse {
+        ok: true,
+        ..Default::default()
+    };
+    if raw.is_empty() || !is_markdown_like_path(raw) {
+        return resp;
+    }
+
+    // 1) `~` / `~/x`
+    let expanded: String = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+        let home = match (home_override, distro) {
+            (Some(h), _) => Some(h.to_string()),
+            (None, Some(d)) => wsl_home_for_distro(d, cwd),
+            (None, None) => dirs::home_dir().map(|h| h.to_string_lossy().to_string()),
+        };
+        let Some(home) = home else {
+            return resp;
+        };
+        let rest = raw[1..].trim_start_matches(['/', '\\']);
+        let sep = if home.contains('\\') && !home.contains('/') { '\\' } else { '/' };
+        format!("{}{}{}", home.trim_end_matches(['/', '\\']), sep, rest)
+    } else if raw.starts_with('~') {
+        return resp; // `~otro/…` no se soporta
+    } else {
+        raw.to_string()
+    };
+
+    // 2) relativa -> cwd del pane
+    let is_abs =
+        expanded.starts_with('/') || expanded.starts_with('\\') || expanded.as_bytes().get(1) == Some(&b':');
+    let abs = if is_abs {
+        expanded
+    } else {
+        let base = cwd.trim().trim_end_matches(['/', '\\']);
+        if base.is_empty() {
+            return resp;
+        }
+        let sep = if base.contains('\\') && !base.contains('/') { '\\' } else { '/' };
+        format!("{}{}{}", base, sep, expanded.trim_start_matches("./"))
+    };
+
+    // 3) Linux de WSL -> UNC en Windows
+    let host = linux_path_to_host(&abs, distro);
+    resp.exists = Path::new(&host).is_file();
+    resp.path = host;
+    resp
+}
+
+pub async fn api_resolve_md_handler(Json(req): Json<ResolveMdRequest>) -> impl IntoResponse {
+    let resp = tokio::task::spawn_blocking(move || {
+        resolve_md_path(
+            req.path.as_deref().unwrap_or(""),
+            req.cwd.as_deref().unwrap_or(""),
+            req.wsl_distro.as_deref(),
+            None,
+        )
+    })
+    .await
+    .unwrap_or_default();
+    Json(resp)
 }
 
 /// Extrae los `tool_use` sobre archivos .md de un trozo de `.jsonl` (líneas completas).
@@ -2536,5 +2684,59 @@ mod tests {
             "/home/dev/app/docs/A.md"
         );
         assert_eq!(md_activity_host_path("/x/y.md", "/home/dev/app", None), "/x/y.md");
+    }
+
+    #[test]
+    fn resolves_tilde_relative_and_missing_markdown_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdv-resolve-md-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let plans = tmp.join(".claude").join("plans");
+        let proj = tmp.join("proj").join("docs");
+        fs::create_dir_all(&plans).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(plans.join("agregar-campo.md"), "# x").unwrap();
+        fs::write(proj.join("PLAN.md"), "# y").unwrap();
+        fs::write(tmp.join("proj").join("main.rs"), "fn main(){}").unwrap();
+        let home = tmp.to_string_lossy().to_string();
+        let cwd = tmp.join("proj").to_string_lossy().to_string();
+
+        let r = resolve_md_path("~/.claude/plans/agregar-campo.md", &cwd, None, Some(&home));
+        assert!(r.exists, "{:?}", r);
+        assert!(r.path.ends_with(".claude/plans/agregar-campo.md"));
+
+        let r = resolve_md_path("docs/PLAN.md", &cwd, None, Some(&home));
+        assert!(r.exists, "{:?}", r);
+        let r = resolve_md_path("./docs/PLAN.md", &cwd, None, Some(&home));
+        assert!(r.exists, "{:?}", r);
+
+        let abs = plans.join("agregar-campo.md").to_string_lossy().to_string();
+        assert!(resolve_md_path(&abs, "", None, Some(&home)).exists);
+
+        assert!(!resolve_md_path("~/no-existe.md", &cwd, None, Some(&home)).exists);
+        assert!(!resolve_md_path("docs/NOPE.md", &cwd, None, Some(&home)).exists);
+        // Solo Markdown: un .rs nunca se resuelve
+        assert!(!resolve_md_path("main.rs", &cwd, None, Some(&home)).exists);
+        // ~usuario/ no soportado; relativa sin cwd tampoco
+        assert!(!resolve_md_path("~otro/x.md", &cwd, None, Some(&home)).exists);
+        assert!(!resolve_md_path("docs/PLAN.md", "", None, Some(&home)).exists);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn derives_wsl_home_from_pane_cwd() {
+        assert_eq!(wsl_home_from_linux_cwd("/home/dani/proj/app").as_deref(), Some("/home/dani"));
+        assert_eq!(wsl_home_from_linux_cwd("/root/x").as_deref(), Some("/root"));
+        assert_eq!(wsl_home_from_linux_cwd("/mnt/c/Users/x"), None);
+        assert_eq!(
+            cwd_as_linux_path(r"\\wsl.localhost\Ubuntu\home\dani\proj"),
+            "/home/dani/proj"
+        );
     }
 }

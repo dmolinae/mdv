@@ -2688,21 +2688,29 @@
   // Rutas `.md` impresas en la terminal (p. ej. `docs/PLAN.md`) -> abren el panel Markdown.
   const TERMINAL_MD_PATH_RE = /(?<![\w./:@~-])(?:~\/|\.{1,2}\/|\/)?(?:[\w.@+-]+\/)*[\w.@+-]+\.(?:md|markdown|mdx)(?![\w/])/g;
 
-  function resolveTerminalMdPath(rawPath, pane) {
-    let p = String(rawPath || '').trim();
-    if (!p || p.startsWith('~')) return '';
-    if (pane?.instabox) return '';
-    const isAbs = p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p);
-    if (!isAbs) {
-      const base = String(pane?.liveCwd || pane?.cwd || pane?.localCwd || '').replace(/[\\/]+$/, '');
-      if (!base) return '';
-      const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
-      p = `${base}${sep}${p.replace(/^\.\//, '')}`;
+  // La resolución (`~`, rutas relativas al cwd, WSL) y la comprobación de existencia las hace el servidor.
+  async function openTerminalMdPath(rawPath, pane, forceNew) {
+    let data = null;
+    try {
+      const res = await fetch('/api/resolve-md', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: rawPath,
+          cwd: pane?.liveCwd || pane?.cwd || pane?.localCwd || '',
+          wslDistro: pane?.wslDistro || undefined
+        })
+      });
+      data = await res.json();
+    } catch {
+      showToast('No se pudo resolver la ruta del Markdown');
+      return;
     }
-    if (initCfg.platform === 'windows' && pane?.wslDistro && p.startsWith('/')) {
-      p = `\\\\wsl.localhost\\${pane.wslDistro}${p.replace(/\//g, '\\')}`;
+    if (!data?.exists) {
+      showToast(`No existe ${rawPath}`);
+      return;
     }
-    return p;
+    await openMarkdownBeside(pane?.id, data.path, { forceNew: Boolean(forceNew) });
   }
 
   function registerTerminalMdPathProvider(term, getPane) {
@@ -2730,13 +2738,7 @@
               activate(ev) {
                 if (term.hasSelection()) return;
                 if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
-                const pane = getPane?.();
-                const abs = resolveTerminalMdPath(raw, pane);
-                if (!abs) {
-                  showToast('No se pudo resolver la ruta del Markdown');
-                  return;
-                }
-                openMarkdownBeside(pane?.id, abs, { forceNew: Boolean(ev?.shiftKey) });
+                openTerminalMdPath(raw, getPane?.(), Boolean(ev?.shiftKey));
               }
             });
           }
@@ -3212,6 +3214,7 @@
           <div class="mdv-pane-bar-right">
             ${setHomeBtn}
             ${wtSlot}
+            <button type="button" class="mdv-pane-btn mdv-pane-move-btn" data-pane-move-menu="${id}" title="Mover este panel" aria-label="Mover panel" aria-haspopup="true">⋯</button>
             ${hideBtn}
             ${zoomBtn}
             <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="terminal" title="Cerrar esta terminal (${sc('Ctrl+Shift+W / Ctrl+Alt+W', '⌘W')})">✕</button>
@@ -3229,6 +3232,7 @@
           <button type="button" class="mdv-pane-btn" data-md-toc="${id}" title="Índice del documento">Índice ▾</button>
           <button type="button" class="mdv-pane-btn" data-md-reload="${id}" title="Recargar documento">↻</button>
           <button type="button" class="mdv-pane-btn" data-md-open="${id}" title="Abrir otro .md (${sc('Alt+M', '⌘O')})">Abrir…</button>
+          <button type="button" class="mdv-pane-btn mdv-pane-move-btn" data-pane-move-menu="${id}" title="Mover este panel" aria-label="Mover panel" aria-haspopup="true">⋯</button>
           <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="markdown" title="Cerrar este panel Markdown (${sc('q', '⌘W o q')})">✕</button>
         </div>
       </div>`;
@@ -7709,6 +7713,120 @@
     return newPane;
   }
 
+  // ---- Mover paneles (menú ⋯): intercambia el panel con su vecino en esa dirección ----
+  const MOVE_DIRS = [
+    ['left', 'Izquierda', '←'],
+    ['up', 'Arriba', '↑'],
+    ['down', 'Abajo', '↓'],
+    ['right', 'Derecha', '→']
+  ];
+
+  function treePaneById(id) {
+    return termPanes.get(id) || mdPanes.get(id) || null;
+  }
+
+  // Mover = intercambiar con el panel vecino en esa dirección. En un layout teselado, si no hay
+  // vecino es porque el panel ya está en ese borde, y la opción queda deshabilitada.
+  function paneMoveMode(pane, dir) {
+    return findNeighborInMap(pane, treePaneMap(), dir) ? 'swap' : null;
+  }
+
+  function swapTreeLeaves(a, b) {
+    const pa = document.createElement('span');
+    const pb = document.createElement('span');
+    a.el.replaceWith(pa);
+    b.el.replaceWith(pb);
+    pa.replaceWith(b.el);
+    pb.replaceWith(a.el);
+    const parA = findParentBranch(termRootTree, a);
+    const parB = findParentBranch(termRootTree, b);
+    if (parA && parA === parB) {
+      const t = parA.first;
+      parA.first = parA.second;
+      parA.second = t;
+    } else {
+      if (parA) {
+        if (parA.first === a) parA.first = b;
+        else parA.second = b;
+      }
+      if (parB) {
+        if (parB.first === b) parB.first = a;
+        else parB.second = a;
+      }
+    }
+    // El tamaño pertenece a la posición (ratio de la rama), no al panel.
+    if (parA) applyBranchSizes(parA);
+    if (parB && parB !== parA) applyBranchSizes(parB);
+  }
+
+  function movePaneInTree(paneId, dir) {
+    const pane = treePaneById(paneId);
+    if (!pane || pane.isHidden) return;
+    if (zoomedTermPaneId) {
+      showToast('Restaura la vista (Ctrl+Shift+X) para mover paneles');
+      return;
+    }
+    const neighbor = findNeighborInMap(pane, treePaneMap(), dir);
+    if (!neighbor) return;
+    const scrollTop = pane.kind === 'markdown' ? pane.scroller.scrollTop : 0;
+    swapTreeLeaves(pane, neighbor);
+    requestAnimationFrame(() => {
+      fitAllTerminals(false, { repaint: true });
+      pane.refreshCanvas?.();
+      if (pane.kind === 'markdown') pane.scroller.scrollTop = scrollTop;
+    });
+    setTimeout(() => fitAllTerminals(false, { repaint: true }), 90);
+    setFocusZone(pane.kind === 'markdown' ? 'markdown' : 'terminal', pane.id, false);
+    scheduleSaveWorkspaceState();
+    showToast('Panel intercambiado');
+  }
+
+  function closeMovePopover() {
+    document.querySelectorAll('.mdv-move-pop').forEach((el) => el.remove());
+  }
+
+  function openMoveMenu(btn, paneId) {
+    const wasOpen = btn.getAttribute('aria-expanded') === 'true';
+    closeMovePopover();
+    document.querySelectorAll('[data-pane-move-menu][aria-expanded="true"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+    if (wasOpen) return;
+    const pane = treePaneById(paneId);
+    if (!pane) return;
+    if (zoomedTermPaneId) {
+      showToast('Restaura la vista (Ctrl+Shift+X) para mover paneles');
+      return;
+    }
+    const pop = document.createElement('div');
+    pop.className = 'mdv-move-pop';
+    pop.setAttribute('role', 'menu');
+    for (const [dir, label, arrow] of MOVE_DIRS) {
+      const mode = paneMoveMode(pane, dir);
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'mdv-move-item';
+      b.setAttribute('role', 'menuitem');
+      b.setAttribute('data-move-dir', dir);
+      b.setAttribute('data-move-pane', paneId);
+      b.disabled = !mode;
+      b.title = !mode ? 'Ya está en ese borde' : 'Intercambiar con el panel vecino';
+      b.innerHTML = `<span class="mdv-move-arrow">${arrow}</span><span>${label}</span>`;
+      pop.appendChild(b);
+    }
+    document.body.appendChild(pop);
+    const r = btn.getBoundingClientRect();
+    const pw = pop.offsetWidth || 150;
+    pop.style.top = `${Math.round(r.bottom + 4)}px`;
+    pop.style.left = `${Math.max(8, Math.round(Math.min(r.right - pw, window.innerWidth - pw - 8)))}px`;
+    btn.setAttribute('aria-expanded', 'true');
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && document.querySelector('.mdv-move-pop')) {
+      closeMovePopover();
+      document.querySelectorAll('[data-pane-move-menu][aria-expanded="true"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+    }
+  }, true);
+
   function closeMarkdownTocPopovers() {
     document.querySelectorAll('.mdv-md-toc-pop').forEach((el) => el.remove());
   }
@@ -8099,7 +8217,7 @@
         p.section.classList.toggle('is-focused', id === mp.id);
       }
       mp.section.classList.add('is-zone-focused');
-      if (fileNameEl) fileNameEl.textContent = mp.relPath || mp.filePath.split('/').pop() || 'Sin .md';
+      if (fileNameEl) fileNameEl.textContent = mdDisplayName(mp.relPath || mp.filePath.split('/').pop() || 'Sin .md');
       renderToc(mp.toc);
       refreshHeadings(mp);
       onMarkdownPaneScroll(mp);
@@ -9533,6 +9651,27 @@
       return;
     }
 
+    const moveItem = e.target.closest('[data-move-dir]');
+    if (moveItem) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!moveItem.disabled) {
+        closeMovePopover();
+        movePaneInTree(moveItem.getAttribute('data-move-pane'), moveItem.getAttribute('data-move-dir'));
+      }
+      return;
+    }
+    const moveMenuBtn = e.target.closest('[data-pane-move-menu]');
+    if (moveMenuBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openMoveMenu(moveMenuBtn, moveMenuBtn.getAttribute('data-pane-move-menu'));
+      return;
+    }
+    if (document.querySelector('.mdv-move-pop')) {
+      closeMovePopover();
+      document.querySelectorAll('[data-pane-move-menu][aria-expanded="true"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+    }
     const mdChipBtn = e.target.closest('[data-pane-md-chip]');
     if (mdChipBtn) {
       e.preventDefault();
@@ -11007,7 +11146,10 @@
     pane.relPath = data.relPath || data.fileName || 'Sin .md';
     pane.toc = data.toc || [];
     pane.article.innerHTML = data.html;
-    if (pane.titleEl) pane.titleEl.textContent = pane.relPath;
+    if (pane.titleEl) {
+      pane.titleEl.textContent = mdDisplayName(pane.relPath);
+      pane.titleEl.title = pane.filePath || pane.relPath;
+    }
 
     if (openDetailsIndices) {
       pane.article.querySelectorAll('details').forEach((d, idx) => {
@@ -11029,7 +11171,7 @@
     refreshHeadings(pane);
 
     if (pane.id === focusedMdPaneId) {
-      if (fileNameEl) fileNameEl.textContent = pane.relPath;
+      if (fileNameEl) fileNameEl.textContent = mdDisplayName(pane.relPath);
       if (data.title || data.fileName) {
         document.title = `${data.title || data.fileName} — mdv`;
         postNativeWin(`title:${document.title}`);
@@ -11056,10 +11198,87 @@
   }
 
   // =========================================================================
+  // SUGERENCIA DE HOME: si existe ~/Fintree (o ~/fintree) y no hay Home guardado
+  // =========================================================================
+  let homeSuggestionEl = null;
+
+  function closeHomeSuggestionDialog() {
+    homeSuggestionEl?.remove();
+    homeSuggestionEl = null;
+    if (focusedTermPaneId) setFocusZone('terminal', focusedTermPaneId, false);
+  }
+
+  function showHomeSuggestionDialog(dirPath) {
+    if (homeSuggestionEl || !dirPath) return;
+    try {
+      if (sessionStorage.getItem('mdv-home-suggest-later') === dirPath) return;
+    } catch {}
+    const shown = initCfg.homeSuggestionLabel || formatHomeDisplayPath(dirPath);
+    const overlay = document.createElement('div');
+    overlay.className = 'mdv-dlg-overlay';
+    overlay.innerHTML = `
+      <div class="mdv-dlg" role="dialog" aria-modal="true" aria-labelledby="mdv-home-sug-title">
+        <h3 id="mdv-home-sug-title" class="mdv-dlg-title">¿Usar ${escapeHtmlText(shown)} como Home?</h3>
+        <p class="mdv-dlg-text">
+          Encontré la carpeta <code>${escapeHtmlText(shown)}</code> y todavía no tienes un Home guardado.
+          Si la configuras como Home, mdv abrirá ahí tus terminales y buscará tus <code>.md</code> en ella cada vez que lo inicies.
+        </p>
+        <p class="mdv-dlg-note">Puedes cambiarlo después desde el menú de Home (arriba a la izquierda).</p>
+        <div class="mdv-dlg-actions">
+          <button type="button" class="mdv-cu-primary-btn" data-hs-action="accept">Configurar como Home</button>
+          <button type="button" class="mdv-pane-btn" data-hs-action="later">Ahora no</button>
+          <button type="button" class="mdv-pane-btn" data-hs-action="never">No volver a preguntar</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    homeSuggestionEl = overlay;
+    const accept = overlay.querySelector('[data-hs-action="accept"]');
+
+    const later = () => {
+      try {
+        sessionStorage.setItem('mdv-home-suggest-later', dirPath);
+      } catch {}
+      closeHomeSuggestionDialog();
+    };
+    overlay.addEventListener('click', async (e) => {
+      const act = e.target.closest('[data-hs-action]')?.getAttribute('data-hs-action');
+      if (!act) {
+        if (e.target === overlay) later();
+        return;
+      }
+      if (act === 'accept') {
+        accept.disabled = true;
+        closeHomeSuggestionDialog();
+        await setWorkspaceHome(dirPath);
+      } else if (act === 'never') {
+        fetch('/api/home-suggestion/dismiss', { method: 'POST' }).catch(() => {});
+        closeHomeSuggestionDialog();
+        showToast('Listo, no volveré a preguntar');
+      } else {
+        later();
+      }
+    });
+    overlay.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        later();
+      }
+    });
+    accept.focus();
+  }
+
+  // =========================================================================
   // CLAUDE TOCÓ UN .md: chip en la cabecera de la terminal + buscador rápido (Alt+M)
   // =========================================================================
   const mdTouched = []; // {path, action, ts}  (más reciente primero, máx. 5)
   const MD_CHIP_TTL_MS = 10 * 60 * 1000;
+
+  // Archivos fuera del workspace llegan con ruta absoluta: se muestra solo el nombre.
+  function mdDisplayName(relPath) {
+    const r = String(relPath || '');
+    return /^([\\/]|[a-zA-Z]:)/.test(r) ? mdBaseName(r) : r;
+  }
 
   function mdBaseName(p) {
     return String(p || '').split(/[\\/]/).filter(Boolean).pop() || String(p || '');
@@ -11204,24 +11423,152 @@
     overlay.innerHTML = `
       <div class="mdv-qp" role="dialog" aria-label="Abrir Markdown">
         <input class="mdv-qp-input" type="text" placeholder="Buscar archivo .md del workspace…" autocomplete="off" spellcheck="false" />
+        <div class="mdv-qp-modes">
+          <button type="button" class="mdv-qp-mode is-active" data-qp-mode="search">Buscar</button>
+          <button type="button" class="mdv-qp-mode" data-qp-mode="explore">Explorar</button>
+          <span class="mdv-qp-modes-hint"><kbd class="mdv-kbd">Tab</kbd> cambia de modo</span>
+        </div>
+        <div class="mdv-qp-crumb" hidden></div>
         <div class="mdv-qp-list" role="listbox"></div>
-        <div class="mdv-qp-hint"><kbd class="mdv-kbd">↑↓</kbd> navegar · <kbd class="mdv-kbd">Enter</kbd> abrir · <kbd class="mdv-kbd">Shift+Enter</kbd> en panel nuevo · <kbd class="mdv-kbd">Esc</kbd> cerrar</div>
+        <div class="mdv-qp-hint"></div>
       </div>`;
     document.body.appendChild(overlay);
     mdQuickPickerEl = overlay;
     const input = overlay.querySelector('input');
     const listEl = overlay.querySelector('.mdv-qp-list');
+    const crumbEl = overlay.querySelector('.mdv-qp-crumb');
+    const hintEl = overlay.querySelector('.mdv-qp-hint');
+
+    let mode = 'search';
     let entries = [];
     let sel = 0;
     let ctrl = null;
     let debounce = 0;
+    let roots = null; // [{id,label,path}]
+    // Estado del explorador: ex.root === null -> lista de raíces
+    const ex = { root: null, dirPath: '', rootPath: '', items: [], rel: '' };
+
+    const KBD = (k) => `<kbd class="mdv-kbd">${k}</kbd>`;
+    const hintFor = () =>
+      mode === 'search'
+        ? `${KBD('↑↓')} navegar · ${KBD('Enter')} abrir · ${KBD('Shift+Enter')} en panel nuevo · ${KBD('Tab')} explorar · ${KBD('Esc')} cerrar`
+        : `${KBD('↑↓')} navegar · ${KBD('Enter')} entrar/abrir · ${KBD('←')} o ${KBD('⌫')} subir · ${KBD('Tab')} buscar · ${KBD('Esc')} cerrar`;
+
+    const mdBadgeFor = (action) => (action === 'read' ? 'leído' : action === 'write' ? 'creado' : 'editado');
+
+    const touchedEntries = () =>
+      mdTouched.map((t) => ({
+        section: 'Tocados por Claude',
+        kind: 'file',
+        path: t.path,
+        label: mdBaseName(t.path),
+        badge: mdBadgeFor(t.action)
+      }));
+
+    const parseListing = (html) => {
+      const doc = new DOMParser().parseFromString(`<ul>${html || ''}</ul>`, 'text/html');
+      const dirs = [];
+      const files = [];
+      doc.querySelectorAll('li').forEach((li) => {
+        if (li.classList.contains('mdv-tree-dir')) {
+          const full = li.getAttribute('data-dir-full') || '';
+          const name = li.querySelector('summary .mdv-folder-path')?.textContent || '';
+          dirs.push({
+            section: 'Carpetas',
+            kind: 'dir',
+            path: full,
+            label: (name.trim() || full.split(/[\\/]/).filter(Boolean).pop() || full)
+          });
+        } else if (li.classList.contains('mdv-file-item')) {
+          files.push({
+            section: 'Archivos .md',
+            kind: 'file',
+            path: li.getAttribute('data-file-path') || '',
+            label: (li.querySelector('a')?.getAttribute('title') || li.getAttribute('data-rel-path') || '').replace(/\s*\(Alt\+Clic.*$/, '')
+          });
+        }
+      });
+      const byName = (a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' });
+      return [...dirs.sort(byName), ...files.sort(byName)].filter((e) => e.path);
+    };
+
+    const fetchJson = async (url) => {
+      const res = await fetch(url, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Error');
+      return data;
+    };
+
+    const rootEntries = () =>
+      (roots || []).map((r) => ({ section: 'Explorar', kind: 'root', rootId: r.id, path: r.path, label: r.label }));
+
+    const loadRoots = async () => {
+      if (roots) return roots;
+      try {
+        roots = (await fetchJson('/api/md-browse')).roots || [];
+      } catch {
+        roots = [];
+      }
+      return roots;
+    };
+
+    const renderCrumb = () => {
+      crumbEl.innerHTML = '';
+      crumbEl.hidden = mode !== 'explore';
+      if (mode !== 'explore') return;
+      const add = (label, go) => {
+        if (crumbEl.childNodes.length) {
+          const sep = document.createElement('span');
+          sep.className = 'mdv-qp-crumb-sep';
+          sep.textContent = '/';
+          crumbEl.appendChild(sep);
+        }
+        const b = document.createElement(go ? 'button' : 'span');
+        b.className = go ? 'mdv-qp-crumb-seg' : 'mdv-qp-crumb-seg is-current';
+        b.textContent = label;
+        if (go) {
+          b.type = 'button';
+          b.addEventListener('click', go);
+        }
+        crumbEl.appendChild(b);
+      };
+      add('Inicio', ex.root ? () => showRoots() : null);
+      if (ex.root) {
+        const parts = ex.rel ? ex.rel.split('/').filter(Boolean) : [];
+        add(ex.rootLabel, parts.length ? () => loadDir(ex.root, ex.rootPath) : null);
+        const sepChar = ex.rootPath.includes('\\') && !ex.rootPath.includes('/') ? '\\' : '/';
+        parts.forEach((part, k) => {
+          const abs = ex.rootPath.replace(/[\\/]+$/, '') + sepChar + parts.slice(0, k + 1).join(sepChar);
+          add(part, k < parts.length - 1 ? () => loadDir(ex.root, abs) : null);
+        });
+      }
+    };
+
+    const filteredExplore = () => {
+      const q = input.value.trim().toLowerCase();
+      let base;
+      if (!ex.root) base = rootEntries();
+      else {
+        base = ex.items.slice();
+        base.unshift({ section: 'Navegación', kind: 'up', label: '.. (subir)' });
+      }
+      if (!q) return base;
+      return base.filter((e) => e.kind === 'up' || e.label.toLowerCase().includes(q));
+    };
 
     const render = () => {
+      hintEl.innerHTML = hintFor();
+      renderCrumb();
       listEl.innerHTML = '';
       if (!entries.length) {
         const empty = document.createElement('div');
         empty.className = 'mdv-qp-empty';
-        empty.textContent = input.value.trim() ? 'Sin resultados' : 'Escribe para buscar un .md';
+        empty.textContent =
+          mode === 'explore'
+            ? 'Esta carpeta no tiene .md ni subcarpetas con .md'
+            : input.value.trim()
+              ? 'Sin resultados'
+              : 'Escribe para buscar un .md';
         listEl.appendChild(empty);
         return;
       }
@@ -11235,11 +11582,11 @@
           listEl.appendChild(h);
         }
         const row = document.createElement('div');
-        row.className = `mdv-qp-item${i === sel ? ' is-selected' : ''}`;
+        row.className = `mdv-qp-item is-${en.kind}${i === sel ? ' is-selected' : ''}`;
         row.setAttribute('role', 'option');
         const name = document.createElement('span');
         name.className = 'mdv-qp-name';
-        name.textContent = en.label;
+        name.textContent = en.kind === 'dir' || en.kind === 'root' ? `▸ ${en.label}${en.kind === 'dir' ? '/' : ''}` : en.label;
         row.appendChild(name);
         if (en.badge) {
           const b = document.createElement('span');
@@ -11247,7 +11594,7 @@
           b.textContent = en.badge;
           row.appendChild(b);
         }
-        row.title = en.path;
+        row.title = en.path || '';
         row.addEventListener('mousemove', () => {
           if (sel !== i) {
             sel = i;
@@ -11260,25 +11607,80 @@
       listEl.querySelector('.is-selected')?.scrollIntoView({ block: 'nearest' });
     };
 
-    const touchedEntries = () =>
-      mdTouched.map((t) => ({
-        section: 'Tocados por Claude',
-        path: t.path,
-        label: mdBaseName(t.path),
-        badge: t.action === 'read' ? 'leído' : t.action === 'write' ? 'creado' : 'editado'
-      }));
+    const refreshExplore = () => {
+      entries = filteredExplore();
+      sel = Math.min(sel, Math.max(0, entries.length - 1));
+      render();
+    };
 
-    const choose = (i, forceNew) => {
+    async function showRoots() {
+      ex.root = null;
+      ex.items = [];
+      ex.rel = '';
+      await loadRoots();
+      sel = 0;
+      input.value = '';
+      refreshExplore();
+    }
+
+    async function loadDir(rootId, dir) {
+      try {
+        const data = await fetchJson(
+          `/api/md-browse?root=${encodeURIComponent(rootId)}&dir=${encodeURIComponent(dir || '')}&_t=${Date.now()}`
+        );
+        ex.root = data.rootId;
+        ex.rootLabel = data.rootLabel;
+        ex.rootPath = data.rootPath;
+        ex.dirPath = data.dirPath;
+        ex.rel = data.relDir || '';
+        ex.items = parseListing(data.html);
+        sel = ex.items.length ? 1 : 0; // 0 = ".."
+        input.value = '';
+        refreshExplore();
+      } catch (err) {
+        showToast(`No se pudo abrir la carpeta (${err?.message || 'error'})`);
+      }
+    }
+
+    async function goUp() {
+      if (!ex.root) return;
+      const parts = ex.rel ? ex.rel.split('/').filter(Boolean) : [];
+      if (!parts.length) {
+        await showRoots();
+        return;
+      }
+      const sepChar = ex.rootPath.includes('\\') && !ex.rootPath.includes('/') ? '\\' : '/';
+      const parentAbs =
+        parts.length === 1
+          ? ex.rootPath
+          : ex.rootPath.replace(/[\\/]+$/, '') + sepChar + parts.slice(0, -1).join(sepChar);
+      await loadDir(ex.root, parentAbs);
+    }
+
+    function choose(i, forceNew) {
       const en = entries[i];
       if (!en) return;
+      if (en.kind === 'up') {
+        goUp();
+        return;
+      }
+      if (en.kind === 'root') {
+        setMode('explore', { skipLoad: true }).then(() => loadDir(en.rootId, en.path));
+        return;
+      }
+      if (en.kind === 'dir') {
+        loadDir(ex.root, en.path);
+        return;
+      }
       closeMarkdownQuickPicker({ restoreFocus: false });
       openMarkdownBeside(focusedTermPaneId, en.path, { forceNew: Boolean(forceNew) });
-    };
+    }
 
     const search = async () => {
       const q = input.value.trim();
       if (!q) {
-        entries = touchedEntries();
+        await loadRoots();
+        entries = [...touchedEntries(), ...rootEntries()];
         sel = 0;
         render();
         return;
@@ -11294,6 +11696,7 @@
         const doc = new DOMParser().parseFromString(`<ul>${data.html || ''}</ul>`, 'text/html');
         const found = Array.from(doc.querySelectorAll('li.mdv-file-item')).map((li) => ({
           section: 'Workspace',
+          kind: 'file',
           path: li.getAttribute('data-file-path') || '',
           label: (li.querySelector('a')?.getAttribute('title') || li.getAttribute('data-rel-path') || '').replace(/\s*\(Alt\+Clic.*$/, '')
         }));
@@ -11310,15 +11713,44 @@
       }
     };
 
+    async function setMode(next, { skipLoad = false } = {}) {
+      mode = next;
+      overlay.querySelectorAll('[data-qp-mode]').forEach((b) =>
+        b.classList.toggle('is-active', b.getAttribute('data-qp-mode') === next)
+      );
+      input.placeholder =
+        next === 'explore' ? 'Filtrar esta carpeta…' : 'Buscar archivo .md del workspace…';
+      input.value = '';
+      sel = 0;
+      if (next === 'explore') {
+        if (!skipLoad) {
+          await loadRoots();
+          if (!ex.root) await showRoots();
+          else refreshExplore();
+        }
+      } else {
+        await search();
+      }
+      input.focus();
+    }
+
     input.addEventListener('input', () => {
       clearTimeout(debounce);
-      debounce = setTimeout(search, 120);
+      if (mode === 'explore') {
+        sel = 0;
+        refreshExplore();
+      } else {
+        debounce = setTimeout(search, 120);
+      }
     });
     input.addEventListener('keydown', (e) => {
       e.stopPropagation();
       if (e.key === 'Escape') {
         e.preventDefault();
         closeMarkdownQuickPicker();
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        setMode(mode === 'search' ? 'explore' : 'search');
       } else if (e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n')) {
         e.preventDefault();
         if (entries.length) sel = (sel + 1) % entries.length;
@@ -11330,14 +11762,21 @@
       } else if (e.key === 'Enter') {
         e.preventDefault();
         choose(sel, e.shiftKey);
+      } else if (mode === 'explore' && !input.value && (e.key === 'ArrowLeft' || e.key === 'Backspace')) {
+        e.preventDefault();
+        goUp();
       }
     });
     overlay.addEventListener('mousedown', (e) => {
       if (e.target === overlay) closeMarkdownQuickPicker();
     });
+    overlay.querySelectorAll('[data-qp-mode]').forEach((b) =>
+      b.addEventListener('click', () => setMode(b.getAttribute('data-qp-mode')))
+    );
 
     entries = touchedEntries();
     render();
+    search();
     input.focus();
   }
 
@@ -15006,6 +15445,14 @@
   // -------------------------------------------------------------------------
   const GNOTIFY_POLL_MS = 30000;
   const GNOTIFY_TICK_MS = 15000;
+  const GMAIL_NOTIFY_MAX_AGE_MS = 2 * 24 * 60 * 60 * 1000;
+
+  // Solo se notifican correos de los últimos 2 días (sin fecha válida se consideran antiguos).
+  function isMailRecentForNotify(m, nowMs = Date.now()) {
+    const t = Number(m?.internalDateMs);
+    return Number.isFinite(t) && t > 0 && nowMs - t <= GMAIL_NOTIFY_MAX_AGE_MS;
+  }
+
   const gnotify = {
     events: [],
     firedReminders: new Set(),
@@ -15160,7 +15607,10 @@
         const res = await fetch('/api/google/gmail/messages?filter=unread', { cache: 'no-store' });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.ok && Array.isArray(data.messages)) {
-          const fresh = data.messages.filter((m) => m?.id && !gnotify.seenMailIds.has(m.id));
+          const nowMs = Date.now();
+          const fresh = data.messages.filter(
+            (m) => m?.id && !gnotify.seenMailIds.has(m.id) && isMailRecentForNotify(m, nowMs)
+          );
           const wasBaseline = !gnotify.mailBaselineDone;
           for (const m of data.messages) {
             if (m?.id) gnotify.seenMailIds.add(m.id);
@@ -15929,6 +16379,9 @@
   refreshTaskTerminalWorktrees();
   connectEvents();
   startMdActivityPolling();
+  if (initCfg.homeSuggestion) {
+    setTimeout(() => showHomeSuggestionDialog(initCfg.homeSuggestion), 900);
+  }
   startPeriodicUpdateChecks();
 
   // `mdv archivo.md`: el documento se abre como panel a la derecha de la terminal principal.

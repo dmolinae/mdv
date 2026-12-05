@@ -6050,13 +6050,16 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   line-height: 1;
 }
 
+/* Abajo a la derecha, justo encima del grupo de controles de música y el indicador TERM
+   (.mdv-vim-hud: right 16px, bottom 14px, alto del widget = 31px * escala). Las nuevas crecen hacia arriba. */
 .mdv-notify-stack {
   position: fixed;
-  top: calc(var(--topbar-h, 44px) + 10px);
-  right: 14px;
+  bottom: calc(14px + 31px * var(--ui-scale, 1) + 12px);
+  right: 16px;
   z-index: 9800;
   display: flex;
   flex-direction: column;
+  justify-content: flex-end;
   gap: 8px;
   width: min(340px, calc(100vw - 28px));
   pointer-events: none;
@@ -6579,4 +6582,162 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   border-top: 1px solid var(--border-strong);
   font-size: 0.7rem;
   color: var(--text-muted);
+}
+
+
+/* ===== Menú ⋯ para mover paneles ===== */
+.mdv-pane-move-btn {
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  padding-left: 7px;
+  padding-right: 7px;
+}
+.mdv-move-pop {
+  position: fixed;
+  z-index: 2100;
+  min-width: 150px;
+  display: flex;
+  flex-direction: column;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+.mdv-move-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.82rem;
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.mdv-move-item:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.mdv-move-item:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+.mdv-move-arrow {
+  width: 1.1em;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+
+/* ===== Buscador Alt+M: modos Buscar / Explorar ===== */
+.mdv-qp-modes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px 0;
+}
+.mdv-qp-mode {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.78rem;
+  padding: 3px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.mdv-qp-mode.is-active {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.mdv-qp-modes-hint {
+  margin-left: auto;
+  font-size: 0.68rem;
+  color: var(--text-muted);
+}
+.mdv-qp-crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 14px 2px;
+  font-size: 0.78rem;
+}
+.mdv-qp-crumb[hidden] { display: none; }
+.mdv-qp-crumb-seg {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  padding: 1px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.mdv-qp-crumb-seg:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.mdv-qp-crumb-seg.is-current {
+  color: var(--text);
+  cursor: default;
+}
+.mdv-qp-crumb-seg.is-current:hover { background: transparent; }
+.mdv-qp-crumb-sep { color: var(--text-muted); }
+.mdv-qp-item.is-dir .mdv-qp-name,
+.mdv-qp-item.is-root .mdv-qp-name,
+.mdv-qp-item.is-up .mdv-qp-name {
+  color: var(--accent);
+}
+
+
+/* ===== Diálogo genérico (sugerencia de Home) ===== */
+.mdv-dlg-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.45);
+}
+.mdv-dlg {
+  width: min(480px, 100%);
+  padding: 22px 24px 20px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  color: var(--text);
+}
+.mdv-dlg-title {
+  margin: 0 0 10px;
+  font-size: 1.05rem;
+}
+.mdv-dlg-text {
+  margin: 0 0 8px;
+  font-size: 0.88rem;
+  line-height: 1.5;
+}
+.mdv-dlg-text code,
+.mdv-dlg-title code {
+  font-size: 0.85em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.mdv-dlg-note {
+  margin: 0 0 16px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+.mdv-dlg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
 }

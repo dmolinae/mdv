@@ -35,7 +35,7 @@ use clap::Parser as ClapParser;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     fs,
     io::Read,
@@ -160,6 +160,9 @@ pub(crate) struct UserConfig {
     pub wsl_distro: String,
     #[serde(default)]
     pub last_home: String,
+    /// El usuario eligió "No volver a preguntar" en el diálogo que sugiere ~/Fintree como Home.
+    #[serde(default)]
+    pub home_suggestion_dismissed: bool,
     #[serde(default)]
     pub clickup: clickup::ClickUpConfig,
     #[serde(default)]
@@ -200,6 +203,7 @@ impl Default for UserConfig {
             music_widget: false,
             wsl_distro: String::new(),
             last_home: String::new(),
+            home_suggestion_dismissed: false,
             clickup: clickup::ClickUpConfig::default(),
             google: google::GoogleConfig::default(),
             recent_homes: Vec::new(),
@@ -650,6 +654,8 @@ pub(crate) struct AppState {
     split_file: Option<instabox::FsLocation>,
     split_direction: String,
     local_launch_dir: PathBuf,
+    /// true si se abrió con una carpeta/archivo/--workspace/stdin explícitos (no se sugiere Home).
+    explicit_launch: bool,
     workspace_loc: RwLock<instabox::FsLocation>,
     pub(crate) bound_port: AtomicU16,
     pub(crate) is_foreground_win: bool,
@@ -955,6 +961,7 @@ fn build_html_shell(
     let cu = &user_cfg.clickup;
     let g_cfg = &user_cfg.google;
     let g_creds = google::resolve_oauth_client_credentials(g_cfg);
+    let home_suggestion = suggest_default_home(&user_cfg, &ws_loc, state.explicit_launch);
     let init_json = serde_json::json!({
         "appVersion": env!("CARGO_PKG_VERSION"),
         "platform": std::env::consts::OS,
@@ -970,6 +977,11 @@ fn build_html_shell(
         "localHostname": pty::detect_local_hostname(),
         "localLaunchDir": state.local_launch_dir.to_string_lossy(),
         "recentHomes": user_cfg.recent_homes,
+        "homeSuggestion": home_suggestion.as_ref().map(|p| p.to_string_lossy().to_string()),
+        "homeSuggestionLabel": home_suggestion
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| format!("~/{}", n.to_string_lossy())),
         "dirMode": effective_dir_mode,
         "defaultTheme": state.default_theme,
         "defaultZoom": user_cfg.zoom,
@@ -1941,6 +1953,150 @@ async fn api_tree_search_handler(
     }
 }
 
+// ============================================================================
+// MD BROWSE: explorador del buscador Alt+M (Home de mdv + carpetas internas de Claude/Gemini)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+struct MdBrowseQuery {
+    root: Option<String>,
+    dir: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct MdBrowseRoot {
+    id: String,
+    label: String,
+    path: String,
+}
+
+/// Raíces navegables que existen: Home de mdv (si es local), `.claude` y `.gemini`
+/// (del host y, en Windows, de cada distro WSL).
+fn md_browse_roots(state: &AppState) -> Vec<MdBrowseRoot> {
+    let mut roots: Vec<MdBrowseRoot> = Vec::new();
+    if let instabox::FsLocation::Local(ref ws_dir) = state.workspace_loc() {
+        let name = ws_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| ws_dir.to_string_lossy().to_string());
+        roots.push(MdBrowseRoot {
+            id: "home".to_string(),
+            label: format!("Home de mdv · {}", name),
+            path: ws_dir.to_string_lossy().to_string(),
+        });
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_dir = |roots: &mut Vec<MdBrowseRoot>, id: String, label: String, p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let key = p.to_string_lossy().to_lowercase();
+        if seen.insert(key) {
+            roots.push(MdBrowseRoot {
+                id,
+                label,
+                path: p.to_string_lossy().to_string(),
+            });
+        }
+    };
+    for (distro, claude_dir) in claude_sessions::discover_claude_roots(state, None) {
+        let suffix = distro
+            .as_deref()
+            .map(|d| format!(" ({})", d))
+            .unwrap_or_default();
+        let tag = distro.as_deref().map(|d| format!(":{}", d)).unwrap_or_default();
+        push_dir(&mut roots, format!("claude{}", tag), format!(".claude{}", suffix), claude_dir.clone());
+        if let Some(parent) = claude_dir.parent() {
+            push_dir(&mut roots, format!("gemini{}", tag), format!(".gemini{}", suffix), parent.join(".gemini"));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        push_dir(&mut roots, "claude".to_string(), ".claude".to_string(), home.join(".claude"));
+        push_dir(&mut roots, "gemini".to_string(), ".gemini".to_string(), home.join(".gemini"));
+    }
+    roots
+}
+
+/// `dir` pedido por el cliente -> carpeta a listar, siempre dentro de `root`.
+fn resolve_md_browse_target(root: &Path, dir: Option<&str>) -> Result<PathBuf, &'static str> {
+    let root_c = workspace::clean_canonical_path(root);
+    let raw = dir.map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return Ok(root_c);
+    }
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Ruta inválida");
+    }
+    let target = workspace::clean_canonical_path(Path::new(raw));
+    if !target.is_dir() || !workspace::is_within_workspace(&root_c, &target) {
+        return Err("Directorio fuera de la raíz permitida");
+    }
+    Ok(target)
+}
+
+async fn api_md_browse_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<MdBrowseQuery>,
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = md_browse_roots(&state);
+        let root_id = q.root.as_deref().map(str::trim).unwrap_or("");
+        if root_id.is_empty() {
+            return Json(serde_json::json!({ "ok": true, "roots": roots })).into_response();
+        }
+        let Some(root) = roots.iter().find(|r| r.id == root_id) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "Raíz desconocida" })),
+            )
+                .into_response();
+        };
+        let root_path = PathBuf::from(&root.path);
+        let target = match resolve_md_browse_target(&root_path, q.dir.as_deref()) {
+            Ok(t) => t,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                )
+                    .into_response();
+            }
+        };
+        let root_c = workspace::clean_canonical_path(&root_path);
+        let is_root = target == root_c;
+        let listing = workspace::list_directory_html(&root_c, &target, None, false);
+        let rel_dir = if is_root {
+            String::new()
+        } else {
+            workspace::normalize_rel_path(&root_c, &target)
+        };
+        Json(serde_json::json!({
+            "ok": true,
+            "rootId": root.id,
+            "rootLabel": root.label,
+            "rootPath": root_c.to_string_lossy(),
+            "dirPath": target.to_string_lossy(),
+            "relDir": rel_dir,
+            "html": listing.html,
+        }))
+        .into_response()
+    })
+    .await;
+    match res {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "Error al explorar carpetas" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_doc_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<DocQuery>,
@@ -2175,6 +2331,65 @@ async fn api_doc_handler(
         )
             .into_response(),
     }
+}
+
+/// Carpeta `~/Fintree` o `~/fintree` que existe (la primera que sea directorio).
+fn default_home_candidate(home: &Path) -> Option<PathBuf> {
+    ["Fintree", "fintree"]
+        .iter()
+        .map(|n| home.join(n))
+        .find(|p| p.is_dir())
+}
+
+/// Sugerir `~/Fintree` como Home si: abrió sin carpeta explícita, no hay un Home guardado
+/// (válido), no pidió "no volver a preguntar", la carpeta existe y no es ya el Home actual.
+fn suggest_default_home_in(
+    home: &Path,
+    last_home: &str,
+    dismissed: bool,
+    explicit_launch: bool,
+    current_ws: Option<&Path>,
+) -> Option<PathBuf> {
+    if explicit_launch || dismissed {
+        return None;
+    }
+    let last = last_home.trim();
+    if !last.is_empty() {
+        match instabox::FsLocation::parse(last) {
+            Some(instabox::FsLocation::Instabox { .. }) => return None,
+            Some(instabox::FsLocation::Local(p)) if p.is_dir() => return None,
+            _ => {} // guardado pero ya no existe: se vuelve a sugerir
+        }
+    }
+    let candidate = default_home_candidate(home)?;
+    if let Some(cur) = current_ws {
+        let a = normalize_workspace_key_str(&workspace::clean_canonical_path(cur).to_string_lossy());
+        let b = normalize_workspace_key_str(&workspace::clean_canonical_path(&candidate).to_string_lossy());
+        if a == b {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
+fn suggest_default_home(
+    cfg: &UserConfig,
+    ws_loc: &instabox::FsLocation,
+    explicit_launch: bool,
+) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    suggest_default_home_in(
+        &home,
+        &cfg.last_home,
+        cfg.home_suggestion_dismissed,
+        explicit_launch,
+        ws_loc.as_local_path(),
+    )
+}
+
+async fn api_home_suggestion_dismiss_handler() -> impl IntoResponse {
+    let _ = update_user_config(|c| c.home_suggestion_dismissed = true);
+    Json(serde_json::json!({ "ok": true }))
 }
 
 async fn api_set_workspace_home_handler(
@@ -4146,6 +4361,10 @@ fn main() {
             && cli.foreground
             && !cli.browser
             && !cli.no_open;
+        let explicit_launch = explicit_cli_target
+            || cli.workspace.is_some()
+            || cli.dir_mode
+            || cli.stdin_file.is_some();
         let state = Arc::new(AppState {
             initial_file: RwLock::new(initial_file.clone()),
             split_file: resolved_split,
@@ -4155,6 +4374,7 @@ fn main() {
                 "vertical".to_string()
             },
             local_launch_dir: local_launch_dir.clone(),
+            explicit_launch,
             workspace_loc: RwLock::new(workspace_loc.clone()),
             bound_port: AtomicU16::new(0),
             is_foreground_win: is_fg_win,
@@ -4280,6 +4500,10 @@ fn main() {
             .route("/api/health", get(api_health_handler))
             .route("/api/daemon-stop", post(api_daemon_stop_handler))
             .route("/api/workspace-home", post(api_set_workspace_home_handler))
+            .route(
+                "/api/home-suggestion/dismiss",
+                post(api_home_suggestion_dismiss_handler),
+            )
             .route("/api/homes", get(api_homes_handler))
             .route("/api/wsl/distros", get(api_wsl_distros_handler))
             .route("/api/instabox/boxes", get(api_instabox_boxes_handler))
@@ -4301,6 +4525,7 @@ fn main() {
             )
             .route("/api/tree", get(api_tree_handler))
             .route("/api/tree-search", get(api_tree_search_handler))
+            .route("/api/md-browse", get(api_md_browse_handler))
             .route("/api/doc", get(api_doc_handler))
             .route("/api/prefs", post(api_prefs_handler))
             .route("/api/app-quit", post(api_app_quit_handler))
@@ -4325,6 +4550,10 @@ fn main() {
             .route(
                 "/api/claude/md-activity",
                 post(claude_sessions::api_claude_md_activity_handler),
+            )
+            .route(
+                "/api/resolve-md",
+                post(claude_sessions::api_resolve_md_handler),
             )
             .route("/api/google/status", get(google::api_google_status_handler))
             .route(
@@ -4543,4 +4772,93 @@ fn main() {
         }
         axum::serve(listener, app).tcp_nodelay(true).await.unwrap();
     });
+}
+
+#[cfg(test)]
+mod md_browse_tests {
+    use super::*;
+
+    #[test]
+    fn md_browse_target_stays_inside_root() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdv-md-browse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let root = tmp.join("root");
+        let sub = root.join("plans").join("old");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(sub.join("a.md"), "# a").unwrap();
+
+        let root_c = workspace::clean_canonical_path(&root);
+        assert_eq!(resolve_md_browse_target(&root, None).unwrap(), root_c);
+        assert_eq!(resolve_md_browse_target(&root, Some("")).unwrap(), root_c);
+        let ok = resolve_md_browse_target(&root, Some(&sub.to_string_lossy())).unwrap();
+        assert_eq!(ok, workspace::clean_canonical_path(&sub));
+
+        // Fuera de la raíz, con `..` y archivos: rechazados
+        assert!(resolve_md_browse_target(&root, Some(&outside.to_string_lossy())).is_err());
+        let dotdot = format!("{}/plans/../../outside", root.to_string_lossy());
+        assert!(resolve_md_browse_target(&root, Some(&dotdot)).is_err());
+        assert!(resolve_md_browse_target(&root, Some(&sub.join("a.md").to_string_lossy())).is_err());
+
+        // Un symlink dentro de la raíz que apunta fuera no debe permitir escapar
+        #[cfg(unix)]
+        {
+            let link = root.join("escape");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(resolve_md_browse_target(&root, Some(&link.to_string_lossy())).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn suggests_fintree_home_only_when_unsaved_and_folder_exists() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdv-home-suggest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let other = tmp.join("otro");
+        std::fs::create_dir_all(&other).unwrap();
+
+        // Sin carpeta Fintree: nada que sugerir
+        assert_eq!(suggest_default_home_in(&tmp, "", false, false, Some(&tmp)), None);
+
+        let fin = tmp.join("Fintree");
+        std::fs::create_dir_all(&fin).unwrap();
+        // Existe y no hay Home guardado: se sugiere
+        assert_eq!(suggest_default_home_in(&tmp, "", false, false, Some(&tmp)), Some(fin.clone()));
+        // Home guardado válido: no se sugiere
+        assert_eq!(
+            suggest_default_home_in(&tmp, &other.to_string_lossy(), false, false, Some(&other)),
+            None
+        );
+        // Home guardado que ya no existe: se vuelve a sugerir
+        assert_eq!(
+            suggest_default_home_in(&tmp, &tmp.join("borrada").to_string_lossy(), false, false, Some(&tmp)),
+            Some(fin.clone())
+        );
+        // "No volver a preguntar" y apertura explícita: nunca
+        assert_eq!(suggest_default_home_in(&tmp, "", true, false, Some(&tmp)), None);
+        assert_eq!(suggest_default_home_in(&tmp, "", false, true, Some(&tmp)), None);
+        // Ya es el Home actual: no tiene sentido sugerirlo
+        assert_eq!(suggest_default_home_in(&tmp, "", false, false, Some(&fin)), None);
+
+        // `~/fintree` en minúscula también cuenta (solo distinguible en FS sensibles a mayúsculas)
+        let tmp2 = tmp.join("h2");
+        std::fs::create_dir_all(tmp2.join("fintree")).unwrap();
+        assert!(suggest_default_home_in(&tmp2, "", false, false, Some(&tmp2)).is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
