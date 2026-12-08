@@ -335,7 +335,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                             b = if is_max { "true" } else { "false" },
                             s = if is_max { "true" } else { "false" },
                             restore_call = if restored_from_min {
-                                " if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore();"
+                                " if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(true);"
                             } else {
                                 ""
                             }
@@ -351,13 +351,13 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                 let is_min = window.is_minimized();
                 if was_minimized && !is_min {
                     was_minimized = false;
-                }
-                if !is_min {
                     if let Some(ref wv) = webview_opt {
                         let _ = wv.evaluate_script(
-                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore();",
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(true);",
                         );
                     }
+                } else {
+                    was_minimized = is_min;
                 }
             }
             Event::WindowEvent {

@@ -3006,9 +3006,6 @@
     for (const tp of termPanes.values()) {
       if (zoomedTermPaneId && tp.id !== zoomedTermPaneId) continue;
       tp.fitTerminal?.(forceSend, { repaint });
-      if (repaint) {
-        tp.refreshCanvas?.();
-      }
     }
   }
 
@@ -3039,22 +3036,25 @@
     );
   }
 
-  function recoverAllTerminals({ afterWake = false } = {}) {
+  function recoverAllTerminals({ afterWake = false, repaint = afterWake } = {}) {
     const now = Date.now();
-    const shouldCheckConn = afterWake || now - lastTermWakeRecoveryAt >= 600;
+    const minInterval = afterWake ? 0 : 2000;
+    const shouldCheckConn = afterWake || now - lastTermWakeRecoveryAt >= minInterval;
     if (shouldCheckConn) {
       lastTermWakeRecoveryAt = now;
       for (const tp of termPanes.values()) {
-        tp.ensureHealthyConnection?.({ afterWake });
+        tp.ensureHealthyConnection?.({ afterWake, repaint });
       }
-    } else {
+    } else if (repaint) {
       for (const tp of termPanes.values()) {
         if (!tp.isHidden) {
           tp.refreshCanvas?.();
         }
       }
     }
-    scheduleVisibleTerminalsRepaint(afterWake);
+    if (repaint) {
+      scheduleVisibleTerminalsRepaint(afterWake);
+    }
   }
 
   setInterval(() => {
@@ -3065,12 +3065,12 @@
 
     // Detect OS sleep / hibernate / VM suspend (5s interval jumped > 13s)
     if (wallElapsed > 13000) {
-      recoverAllTerminals({ afterWake: true });
+      recoverAllTerminals({ afterWake: true, repaint: true });
       return;
     }
     if (document.visibilityState !== 'hidden' && termWatchdogTick % 4 === 0) {
       for (const tp of termPanes.values()) {
-        tp.ensureHealthyConnection?.({ afterWake: false });
+        tp.ensureHealthyConnection?.({ afterWake: false, repaint: false });
       }
     }
   }, 5000);
@@ -3079,22 +3079,22 @@
     if (document.visibilityState === 'visible') {
       const slept = Date.now() - lastTermWatchdogWall > 10000;
       lastTermWatchdogWall = Date.now();
-      recoverAllTerminals({ afterWake: slept });
+      recoverAllTerminals({ afterWake: slept, repaint: true });
     }
   });
   window.addEventListener('focus', () => {
     if (document.visibilityState !== 'hidden') {
-      recoverAllTerminals({ afterWake: false });
+      recoverAllTerminals({ afterWake: false, repaint: false });
     }
   });
   window.addEventListener('pageshow', () => {
-    recoverAllTerminals({ afterWake: true });
+    recoverAllTerminals({ afterWake: true, repaint: true });
   });
   window.addEventListener('online', () => {
-    recoverAllTerminals({ afterWake: true });
+    recoverAllTerminals({ afterWake: true, repaint: true });
   });
-  window.__mdvOnNativeWindowRestore = () => {
-    recoverAllTerminals({ afterWake: false });
+  window.__mdvOnNativeWindowRestore = (fromMinimize = false) => {
+    recoverAllTerminals({ afterWake: Boolean(fromMinimize), repaint: Boolean(fromMinimize) });
   };
 
   // Draggable Main Resizer between [Principal Terminal Zone] (Left) and [Side Tab Panel] (Right)
@@ -6011,12 +6011,12 @@
           fastRenderer?.forceRepaint?.();
         } catch {}
       },
-      ensureHealthyConnection({ afterWake = false, forceSync = false } = {}) {
+      ensureHealthyConnection({ afterWake = false, forceSync = false, repaint = afterWake } = {}) {
         if (disposed || !connectShellFn) return;
         if (!pane.isHidden && writeQueue.length > 0) {
           flushWriteQueue();
         }
-        if (!pane.isHidden) {
+        if (repaint && !pane.isHidden) {
           pane.refreshCanvas();
           pane.fitTerminal(afterWake);
         }
@@ -8191,9 +8191,12 @@
       tp.section.classList.remove('is-zone-focused');
       const isTargetTerm = zone === 'terminal' && tp.id === (targetPaneId || focusedTermPaneId);
       if (tp.term) {
-        tp.term.options.cursorBlink = isTargetTerm && !tp.isHidden;
+        const nextBlink = isTargetTerm && !tp.isHidden;
+        if (tp.term.options.cursorBlink !== nextBlink) {
+          tp.term.options.cursorBlink = nextBlink;
+        }
       }
-      if (!isTargetTerm) {
+      if (!isTargetTerm && document.activeElement && tp.mountEl?.contains(document.activeElement)) {
         tp.term?.blur?.();
       }
     }
@@ -8224,7 +8227,11 @@
         scheduleSaveWorkspaceState();
       }
       if (vimPosEl) vimPosEl.textContent = 'TERM';
-      requestAnimationFrame(() => tp.term?.focus());
+      if (!tp.isHidden) {
+        tp.term?.focus?.();
+      } else {
+        requestAnimationFrame(() => tp.term?.focus());
+      }
       if (announce) showToast('Foco: Terminal principal');
       return;
     }

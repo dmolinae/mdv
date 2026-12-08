@@ -1056,7 +1056,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.41.1" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.41.2" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1588,7 +1588,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.41.1"></script>
+  <script src="/assets/app.js?v=2.41.2"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -3555,9 +3555,16 @@ async fn pty_ws_handler(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            let cfg = load_user_config();
-            let s = cfg.wsl_distro.trim();
-            (!s.is_empty()).then(|| s.to_string())
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                let cfg = load_user_config();
+                let s = cfg.wsl_distro.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                None
+            }
         });
     let task_env = pty::TaskPtyEnv {
         id: q.task_id,
@@ -4445,6 +4452,7 @@ fn main() {
             std::thread::spawn(move || workspace::prewarm_markdown_index(&ws_dir));
         }
 
+        pty::prewarm_macos_login_env();
         {
             let init_ws_dir = state.workspace_dir();
             let init_wsl = Some(load_user_config().wsl_distro).filter(|s| !s.is_empty());

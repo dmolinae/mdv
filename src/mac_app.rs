@@ -234,7 +234,7 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                 if was_minimized && !is_min {
                     if let Some(ref wv) = webview_opt {
                         let _ = wv.evaluate_script(
-                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore();",
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(true);",
                         );
                     }
                 }
@@ -245,13 +245,15 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                 ..
             } => {
                 let is_min = window.is_minimized();
-                if !is_min {
+                if was_minimized && !is_min {
                     was_minimized = false;
                     if let Some(ref wv) = webview_opt {
                         let _ = wv.evaluate_script(
-                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore();",
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(true);",
                         );
                     }
+                } else {
+                    was_minimized = is_min;
                 }
             }
             Event::WindowEvent {

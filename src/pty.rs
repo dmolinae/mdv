@@ -2664,6 +2664,15 @@ fn normalize_standby_cwd_key(raw: &str) -> String {
     if s.len() > 1 && !(s.len() == 3 && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'/') {
         s = s.trim_end_matches('/').to_string();
     }
+    #[cfg(target_os = "macos")]
+    {
+        for prefix in ["/private/var", "/private/tmp", "/private/etc"] {
+            if s == prefix || s.starts_with(&format!("{}/", prefix)) {
+                s = s["/private".len()..].to_string();
+                break;
+            }
+        }
+    }
     if cfg!(windows)
         || s.starts_with("/mnt/")
         || s.starts_with("//wsl")
@@ -2741,7 +2750,7 @@ fn predict_standby_distro_key(cwd: &Path, requested_wsl: Option<&str>) -> String
         }
         String::new()
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let _ = cwd;
         let host_distro = current_host_wsl_distro();
@@ -2758,6 +2767,11 @@ fn predict_standby_distro_key(cwd: &Path, requested_wsl: Option<&str>) -> String
             }
         }
         host_distro.unwrap_or_default().to_ascii_lowercase()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = (cwd, requested_wsl);
+        String::new()
     }
 }
 
@@ -2940,6 +2954,9 @@ impl PtyManager {
                 let mut i = 0;
                 while i < pool.len() {
                     if pool[i].is_healthy(now_wall) {
+                        if !pool[i].session.is_shell_ready() {
+                            pool[i].session.evaluate_shell_ready(None);
+                        }
                         i += 1;
                     } else {
                         evicted.push(pool.remove(i).session);
@@ -2971,11 +2988,13 @@ impl PtyManager {
             .spawn(move || {
                 let mut tick: u32 = 0;
                 let mut last_wall = SystemTime::now();
+                let mut any_booting = true;
                 #[cfg(target_os = "linux")]
                 let mut pid_cache: HashMap<u32, (String, bool, Option<String>, bool)> =
                     HashMap::with_capacity(256);
                 loop {
-                    std::thread::sleep(Duration::from_millis(450));
+                    let sleep_ms = if any_booting { 100 } else { 450 };
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
                     let Some(mgr) = mgr_weak.upgrade() else {
                         break;
                     };
@@ -2992,6 +3011,28 @@ impl PtyManager {
                         mgr.purge_stale_standby(true);
                     } else if tick % 10 == 0 {
                         mgr.purge_stale_standby(false);
+                    }
+
+                    // Promote any warm standby shells whose quiet window elapsed so `get_or_create`
+                    // sees `is_shell_ready() == true` immediately instead of deferring Tier-2 retarget!
+                    let mut standby_booting = false;
+                    let standby_sessions: Vec<Arc<PtySession>> = mgr
+                        .standby_pool
+                        .lock()
+                        .map(|p| {
+                            p.iter()
+                                .filter(|e| {
+                                    !e.session.exited.load(Ordering::Relaxed)
+                                        && !e.session.is_shell_ready()
+                                })
+                                .map(|e| Arc::clone(&e.session))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for ss in standby_sessions {
+                        if !ss.evaluate_shell_ready(None) {
+                            standby_booting = true;
+                        }
                     }
 
                     // Keep primary workspace standby shell warm even after OS suspend/resume or >30m idle!
@@ -3021,6 +3062,7 @@ impl PtyManager {
                         .map(|m| m.values().cloned().collect())
                         .unwrap_or_default();
                     if active_sessions.is_empty() {
+                        any_booting = standby_booting;
                         tick = tick.wrapping_add(1);
                         continue;
                     }
@@ -3046,6 +3088,7 @@ impl PtyManager {
                         }
                     }
 
+                    let mut active_booting = false;
                     #[cfg(target_os = "linux")]
                     {
                         let proc_map = if tick % 3 == 0 {
@@ -3057,6 +3100,9 @@ impl PtyManager {
                             if !sess.exited.load(Ordering::Relaxed) {
                                 sess.refresh_with_proc_map(proc_map.as_ref(), &ibx_mgr_mon);
                                 sess.refresh_cwd_from_proc();
+                                if !sess.is_shell_ready() {
+                                    active_booting = true;
+                                }
                             }
                         }
                         tick = tick.wrapping_add(1);
@@ -3068,9 +3114,13 @@ impl PtyManager {
                         for sess in &active_sessions {
                             if !sess.exited.load(Ordering::Relaxed) {
                                 sess.refresh_non_linux();
+                                if !sess.is_shell_ready() {
+                                    active_booting = true;
+                                }
                             }
                         }
                     }
+                    any_booting = standby_booting || active_booting;
                 }
             });
     }
@@ -3603,6 +3653,9 @@ impl PtyManager {
                 let mut i = 0;
                 while i < pool.len() {
                     if pool[i].is_healthy(now_wall) {
+                        if !pool[i].session.is_shell_ready() {
+                            pool[i].session.evaluate_shell_ready(None);
+                        }
                         i += 1;
                     } else {
                         evicted.push(pool.remove(i).session);
@@ -4496,6 +4549,7 @@ pub fn discover_wsl_distros(force_refresh: bool) -> Vec<WslDistroInfo> {
 /// Fast-path lookup for terminal creation (`build_shell_command`): once the distro list has been
 /// discovered at startup, reuse it from memory with zero TTL expiry so opening a split or new
 /// terminal NEVER blocks on `reg.exe`, `wsl.exe -l -v`, or Registry enumeration.
+#[cfg(any(windows, target_os = "linux"))]
 fn cached_wsl_distros_for_spawn() -> Vec<WslDistroInfo> {
     if let Ok(guard) = wsl_distro_cache_cell().lock() {
         if let Some((_, ref cached)) = *guard {
@@ -4619,10 +4673,164 @@ pub(crate) fn parse_wsl_unc_path(path: &Path) -> Option<(String, String)> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_login_env_cell() -> &'static RwLock<Option<Vec<(String, String)>>> {
+    static MAC_LOGIN_ENV: OnceLock<RwLock<Option<Vec<(String, String)>>>> = OnceLock::new();
+    MAC_LOGIN_ENV.get_or_init(|| RwLock::new(None))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_merged_fallback_path(base_path: &str) -> String {
+    let mut extra_dirs = vec![
+        "/opt/homebrew/bin".to_string(),
+        "/opt/homebrew/sbin".to_string(),
+        "/usr/local/bin".to_string(),
+    ];
+    if let Some(h) = dirs::home_dir() {
+        extra_dirs.push(h.join(".local/bin").to_string_lossy().to_string());
+        extra_dirs.push(h.join(".cargo/bin").to_string_lossy().to_string());
+    }
+    let mut merged: Vec<String> = Vec::new();
+    for p in base_path
+        .split(':')
+        .map(str::to_string)
+        .chain(extra_dirs.into_iter())
+    {
+        if !p.is_empty() && !merged.contains(&p) {
+            merged.push(p);
+        }
+    }
+    merged.join(":")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_cached_fallback_path() -> &'static str {
+    static FALLBACK_PATH: OnceLock<String> = OnceLock::new();
+    FALLBACK_PATH.get_or_init(|| {
+        let cur_path =
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".to_string());
+        let mut extra_dirs = vec![
+            "/opt/homebrew/bin".to_string(),
+            "/opt/homebrew/sbin".to_string(),
+            "/usr/local/bin".to_string(),
+        ];
+        if let Some(h) = dirs::home_dir() {
+            extra_dirs.push(h.join(".local/bin").to_string_lossy().to_string());
+            extra_dirs.push(h.join(".cargo/bin").to_string_lossy().to_string());
+        }
+        let mut merged: Vec<String> = Vec::new();
+        for p in extra_dirs
+            .into_iter()
+            .chain(cur_path.split(':').map(str::to_string))
+        {
+            if !p.is_empty() && !merged.contains(&p) {
+                merged.push(p);
+            }
+        }
+        merged.join(":")
+    })
+}
+
+/// Captures the user's macOS login-shell environment (`/etc/zprofile`, `~/.zprofile`, `brew shellenv`,
+/// `path_helper`, etc.) ONCE in the background at startup so subsequent terminal spawns can launch
+/// fast non-login `zsh -i` instead of re-running login profiles on every single split!
+pub fn prewarm_macos_login_env() {
+    #[cfg(target_os = "macos")]
+    {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("mdv-mac-env".into())
+            .spawn(|| {
+                use std::process::{Command, Stdio};
+                let shell = std::env::var("SHELL")
+                    .ok()
+                    .filter(|s| Path::new(s).exists())
+                    .unwrap_or_else(|| "/bin/zsh".to_string());
+                let Ok(mut child) = Command::new(&shell)
+                    .args(["-lc", "env -0"])
+                    .env("SHELL_SESSIONS_DISABLE", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    return;
+                };
+                let deadline = Instant::now() + Duration::from_millis(2500);
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            exited = st.success();
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        Err(_) => break,
+                    }
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                let Ok(out) = child.wait_with_output() else {
+                    return;
+                };
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                let mut saw_path = false;
+                for entry in out.stdout.split(|&b| b == 0) {
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    let Some(eq) = entry.iter().position(|&b| b == b'=') else {
+                        continue;
+                    };
+                    let key = String::from_utf8_lossy(&entry[..eq]).into_owned();
+                    let val = String::from_utf8_lossy(&entry[eq + 1..]).into_owned();
+                    if key.is_empty()
+                        || matches!(
+                            key.as_str(),
+                            "PWD"
+                                | "OLDPWD"
+                                | "SHLVL"
+                                | "_"
+                                | "TERM"
+                                | "COLORTERM"
+                                | "LINES"
+                                | "COLUMNS"
+                                | "TTY"
+                                | "TERM_SESSION_ID"
+                        )
+                    {
+                        continue;
+                    }
+                    if key == "PATH" {
+                        saw_path = true;
+                        pairs.push((key, macos_merged_fallback_path(&val)));
+                    } else {
+                        pairs.push((key, val));
+                    }
+                }
+                if !saw_path {
+                    pairs.push(("PATH".to_string(), macos_cached_fallback_path().to_string()));
+                }
+                if !pairs.is_empty() {
+                    if let Ok(mut guard) = macos_login_env_cell().write() {
+                        *guard = Some(pairs);
+                    }
+                }
+            });
+    }
+}
+
 fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Option<String>) {
     #[cfg(unix)]
     {
         let host_distro = current_host_wsl_distro();
+        #[cfg(target_os = "linux")]
         if let Some(req) = task_env
             .wsl_distro
             .as_deref()
@@ -4698,25 +4906,24 @@ fn build_shell_command(cwd: &Path, task_env: &TaskPtyEnv) -> (CommandBuilder, Op
         let mut cmd = CommandBuilder::new(shell_bin);
         #[cfg(target_os = "macos")]
         {
-            // Login + interactive shell on macOS loads ~/.zprofile (Homebrew /opt/homebrew/bin) even when launched from Finder/Dock!
-            cmd.arg("-il");
-            let cur_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".to_string());
-            let mut extra_dirs = vec![
-                "/opt/homebrew/bin".to_string(),
-                "/opt/homebrew/sbin".to_string(),
-                "/usr/local/bin".to_string(),
-            ];
-            if let Some(h) = dirs::home_dir() {
-                extra_dirs.push(h.join(".local/bin").to_string_lossy().to_string());
-                extra_dirs.push(h.join(".cargo/bin").to_string_lossy().to_string());
-            }
-            let mut merged: Vec<String> = Vec::new();
-            for p in extra_dirs.into_iter().chain(cur_path.split(':').map(str::to_string)) {
-                if !p.is_empty() && !merged.contains(&p) {
-                    merged.push(p);
+            // Disable Apple Terminal's slow `/etc/zshrc` session save/restore file I/O on every zsh open/exit.
+            cmd.env("SHELL_SESSIONS_DISABLE", "1");
+            // Once the background login-env snapshot has captured `/etc/zprofile` + `~/.zprofile` (`brew shellenv`,
+            // `path_helper`, pyenv/nvm/rbenv), spawn fast non-login `-i` instead of re-running login profiles every time!
+            let cached_env = macos_login_env_cell()
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(env_pairs) = cached_env {
+                cmd.arg("-i");
+                for (k, v) in env_pairs {
+                    cmd.env(k, v);
                 }
+            } else {
+                prewarm_macos_login_env();
+                cmd.arg("-il");
+                cmd.env("PATH", macos_cached_fallback_path());
             }
-            cmd.env("PATH", merged.join(":"));
         }
         #[cfg(not(target_os = "macos"))]
         {
