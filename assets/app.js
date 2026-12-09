@@ -767,7 +767,12 @@
       instabox: node.dedicatedInstabox ? node.instabox || null : null,
       remoteCwd: node.dedicatedInstabox ? node.remoteCwd || '' : '',
       taskMeta: node.taskMeta || null,
-      worktreeMeta: node.worktreeMeta || null
+      worktreeMeta: node.worktreeMeta || null,
+      claudeActive: Boolean(node.claudeState && node.claudeState !== 'none'),
+      claudeSessionId:
+        node.claudeState && node.claudeState !== 'none' && node.resumedClaudeSessionId
+          ? String(node.resumedClaudeSessionId).trim()
+          : ''
     };
   }
 
@@ -3250,7 +3255,7 @@
           <div class="mdv-pane-bar-right">
             ${setHomeBtn}
             ${wtSlot}
-            <button type="button" class="mdv-pane-btn mdv-pane-move-btn" data-pane-move-menu="${id}" title="Mover este panel" aria-label="Mover panel" aria-haspopup="true">⋯</button>
+            <button type="button" class="mdv-pane-btn mdv-pane-move-btn" data-pane-move-menu="${id}" title="Mover este panel" aria-label="Mover panel" aria-haspopup="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.5h11m-3-3 3 3-3 3"/><path d="M13.5 10.5h-11m3-3-3 3 3 3"/></svg></button>
             ${hideBtn}
             ${zoomBtn}
             <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="terminal" title="Cerrar esta terminal (${sc('Ctrl+Shift+W / Ctrl+Alt+W', '⌘W')})">✕</button>
@@ -3268,7 +3273,7 @@
           <button type="button" class="mdv-pane-btn" data-md-toc="${id}" title="Índice del documento">Índice ▾</button>
           <button type="button" class="mdv-pane-btn" data-md-reload="${id}" title="Recargar documento">↻</button>
           <button type="button" class="mdv-pane-btn" data-md-open="${id}" title="Abrir otro .md (${sc('Alt+M', '⌘O')})">Abrir…</button>
-          <button type="button" class="mdv-pane-btn mdv-pane-move-btn" data-pane-move-menu="${id}" title="Mover este panel" aria-label="Mover panel" aria-haspopup="true">⋯</button>
+          <button type="button" class="mdv-pane-btn mdv-pane-move-btn" data-pane-move-menu="${id}" title="Mover este panel" aria-label="Mover panel" aria-haspopup="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.5h11m-3-3 3 3-3 3"/><path d="M13.5 10.5h-11m3-3-3 3 3 3"/></svg></button>
           <button type="button" class="mdv-pane-btn" data-pane-close="${id}" data-close-kind="markdown" title="Cerrar este panel Markdown (${sc('q', '⌘W o q')})">✕</button>
         </div>
       </div>`;
@@ -3884,7 +3889,12 @@
       });
       if (!res.ok) return false;
       const data = await res.json().catch(() => null);
-      if (!data?.ok || pane.taskMeta || pane.worktreeMeta) return false;
+      if (!data?.ok) return false;
+      if (data.sessionId && !pane.resumedClaudeSessionId) {
+        pane.resumedClaudeSessionId = String(data.sessionId).trim();
+        scheduleSaveWorkspaceState();
+      }
+      if (pane.taskMeta || pane.worktreeMeta) return false;
 
       const resolvedById = new Map();
       const pushTask = (t) => {
@@ -5252,6 +5262,57 @@
     );
   }
 
+  async function resolveClaudeSessionIdForPane(pane) {
+    if (!pane || pane.dedicatedInstabox || pane.claudeState === 'none') return '';
+    if (pane.resumedClaudeSessionId) return pane.resumedClaudeSessionId;
+    if (pane._claudeSidResolveInFlight) return '';
+    pane._claudeSidResolveInFlight = true;
+    try {
+      const paneCwd =
+        (!pane.instabox && !parseInstaboxUri(pane.liveCwd) && pane.liveCwd) ||
+        (!pane.instabox && pane.cwd) ||
+        '';
+      const paneWsl =
+        (!pane.instabox && pane.wslDistro) || resolveCurrentWslDistro() || undefined;
+      const res = await fetch('/api/clickup/resolve-claude-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cwd: paneCwd || undefined,
+          wslDistro: paneWsl,
+          ptySessionId: pane.id,
+          activeSinceMs: pane.claudeWatchSince || undefined,
+          oscTitle: pane.lastOscTitle || undefined,
+          knownTasks: []
+        })
+      });
+      if (!res.ok) return '';
+      const data = await res.json().catch(() => null);
+      if (data?.ok && data.sessionId && pane.claudeState !== 'none') {
+        pane.resumedClaudeSessionId = String(data.sessionId).trim();
+        scheduleSaveWorkspaceState();
+        return pane.resumedClaudeSessionId;
+      }
+      return '';
+    } catch {
+      return '';
+    } finally {
+      pane._claudeSidResolveInFlight = false;
+    }
+  }
+
+  function schedulePaneClaudeSessionIdTrack(pane, delaysMs = [900, 3200]) {
+    if (!pane || pane.dedicatedInstabox) return;
+    for (const ms of delaysMs) {
+      const t = setTimeout(() => {
+        pane.claudeWatchTimers?.delete(t);
+        if (pane.claudeState === 'none' || pane.resumedClaudeSessionId) return;
+        resolveClaudeSessionIdForPane(pane);
+      }, ms);
+      pane.claudeWatchTimers?.add(t);
+    }
+  }
+
   function createTerminalPane({
     id: requestedId = '',
     cwd = '',
@@ -5261,7 +5322,8 @@
     instabox = null,
     remoteCwd = '',
     taskMeta = null,
-    worktreeMeta = null
+    worktreeMeta = null,
+    pendingAutoResumeClaude = null
   } = {}) {
     let id = requestedId ? String(requestedId).trim() : '';
     if (id) {
@@ -5959,6 +6021,7 @@
       worktreeMeta: worktreeMeta || null,
       worktrees: [],
       resumedClaudeSessionId: '',
+      pendingAutoResumeClaude: pendingAutoResumeClaude || null,
       claudeWatchSince: 0,
       claudeLaunchMode: '',
       claudeResolveInFlight: false,
@@ -6631,6 +6694,23 @@
                       remotePath: msg.remotePath
                     });
                   }
+                  if (pane.pendingAutoResumeClaude) {
+                    const autoRes = pane.pendingAutoResumeClaude;
+                    pane.pendingAutoResumeClaude = null;
+                    if (!msg.reattached && !isReconnect && !pane.dedicatedInstabox) {
+                      const rawSid = String(autoRes.sessionId || '').trim();
+                      if (rawSid && /^[A-Za-z0-9._-]+$/.test(rawSid)) {
+                        pane.resumedClaudeSessionId = rawSid;
+                        pane.runShellCommand(`claude --resume "${rawSid}"`);
+                      } else {
+                        pane.runShellCommand('claude --continue');
+                      }
+                      if (!window.__mdvAutoResumeToasted) {
+                        window.__mdvAutoResumeToasted = true;
+                        showToast('Retomando chats de Claude…');
+                      }
+                    }
+                  }
                   if (msg.reattached || msg.shellReady) {
                     clearTimeout(readyTimer);
                     readyTimer = null;
@@ -6673,6 +6753,23 @@
                       instabox: msg.instabox,
                       remotePath: msg.remotePath
                     });
+                  }
+                  if (pane.pendingAutoResumeClaude) {
+                    const autoRes = pane.pendingAutoResumeClaude;
+                    pane.pendingAutoResumeClaude = null;
+                    if (!msg.reattached && !isReconnect && !pane.dedicatedInstabox) {
+                      const rawSid = String(autoRes.sessionId || '').trim();
+                      if (rawSid && /^[A-Za-z0-9._-]+$/.test(rawSid)) {
+                        pane.resumedClaudeSessionId = rawSid;
+                        pane.runShellCommand(`claude --resume "${rawSid}"`);
+                      } else {
+                        pane.runShellCommand('claude --continue');
+                      }
+                      if (!window.__mdvAutoResumeToasted) {
+                        window.__mdvAutoResumeToasted = true;
+                        showToast('Retomando chats de Claude…');
+                      }
+                    }
                   }
                 } else if (msg.type === 'exit') {
                   // Guard against instant startup failure (e.g. deleted worktree CWD passed to `wsl.exe --cd`):
@@ -12799,15 +12896,25 @@
 
     pane.claudeState = next;
     if (next === 'none') {
+      const hadClaude = prev !== 'none' || Boolean(pane.resumedClaudeSessionId);
       pane.claudeWatchSince = 0;
       pane.claudeLaunchMode = '';
       pane.resumedClaudeSessionId = '';
       clearPaneClaudeSessionWatch(pane);
-    } else if (prev === 'none' && !pane.taskMeta && !pane.worktreeMeta) {
+      if (hadClaude) {
+        scheduleSaveWorkspaceState();
+      }
+    } else if (prev === 'none') {
       if (!pane.claudeWatchSince) {
         pane.claudeWatchSince = Date.now();
       }
-      schedulePaneClaudeSessionProbe(pane, [480, 2100]);
+      scheduleSaveWorkspaceState();
+      if (!pane.taskMeta && !pane.worktreeMeta) {
+        schedulePaneClaudeSessionProbe(pane, [480, 2100]);
+      }
+      if (!pane.resumedClaudeSessionId) {
+        schedulePaneClaudeSessionIdTrack(pane, [900, 3200]);
+      }
     }
     syncPaneActivityBadge(pane);
     syncBackgroundActivityUi();
@@ -16666,6 +16773,22 @@
     } catch {}
 
     try {
+      // Capture any still-unresolved Claude session IDs right before persisting & restarting
+      const pendingSidLookups = [];
+      for (const p of termPanes.values()) {
+        if (p.claudeState !== 'none' && !p.resumedClaudeSessionId && !p.dedicatedInstabox) {
+          pendingSidLookups.push(resolveClaudeSessionIdForPane(p));
+        }
+      }
+      if (pendingSidLookups.length > 0) {
+        await Promise.race([
+          Promise.allSettled(pendingSidLookups),
+          new Promise((r) => setTimeout(r, 900))
+        ]);
+      }
+    } catch {}
+
+    try {
       // Persist current terminal split layout right before restarting server
       clearTimeout(saveWsTimer);
       await fetch('/api/workspace-state', {
@@ -16906,7 +17029,10 @@
         instabox: savedNode.instabox || null,
         remoteCwd: savedNode.remoteCwd || '',
         taskMeta: savedNode.taskMeta || null,
-        worktreeMeta: savedNode.worktreeMeta || null
+        worktreeMeta: savedNode.worktreeMeta || null,
+        pendingAutoResumeClaude: savedNode.claudeActive
+          ? { sessionId: String(savedNode.claudeSessionId || '').trim() }
+          : null
       });
       if (pane.taskMeta?.id && !pane.worktreeMeta) {
         taskTerminals.set(pane.taskMeta.id, pane.id);
@@ -16977,7 +17103,10 @@
           instabox: ht.instabox || null,
           remoteCwd: ht.remoteCwd || '',
           taskMeta: ht.taskMeta || null,
-          worktreeMeta: ht.worktreeMeta || null
+          worktreeMeta: ht.worktreeMeta || null,
+          pendingAutoResumeClaude: ht.claudeActive
+            ? { sessionId: String(ht.claudeSessionId || '').trim() }
+            : null
         });
         hp.isHidden = true;
         termParkEl?.appendChild(hp.el);

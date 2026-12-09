@@ -6620,12 +6620,16 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
 }
 
 
-/* ===== Menú ⋯ para mover paneles ===== */
+/* ===== Menú ⇄ para mover paneles ===== */
 .mdv-pane-move-btn {
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  padding-left: 7px;
-  padding-right: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-left: 6px;
+  padding-right: 6px;
+}
+.mdv-pane-move-btn svg {
+  display: block;
 }
 .mdv-move-pop {
   position: fixed;
