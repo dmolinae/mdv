@@ -1056,7 +1056,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.41.2" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.41.3" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1588,7 +1588,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.41.2"></script>
+  <script src="/assets/app.js?v=2.41.3"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -4596,6 +4596,10 @@ fn main() {
             .route("/api/clickup/disconnect", post(clickup::api_clickup_disconnect_handler))
             .route("/api/clickup/tasks", get(clickup::api_clickup_tasks_handler))
             .route("/api/clickup/task-lookup", get(clickup::api_clickup_task_lookup_handler))
+            .route(
+                "/api/clickup/prepare-context",
+                post(clickup::api_clickup_prepare_context_handler),
+            )
             .route(
                 "/api/clickup/task-claude-sessions",
                 post(claude_sessions::api_task_claude_sessions_handler),

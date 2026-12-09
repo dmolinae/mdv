@@ -349,15 +349,17 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                 ..
             } => {
                 let is_min = window.is_minimized();
-                if was_minimized && !is_min {
-                    was_minimized = false;
+                let from_min = was_minimized && !is_min;
+                was_minimized = is_min;
+                if !is_min {
                     if let Some(ref wv) = webview_opt {
-                        let _ = wv.evaluate_script(
-                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(true);",
-                        );
+                        let js = if from_min {
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(true);"
+                        } else {
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(false);"
+                        };
+                        let _ = wv.evaluate_script(js);
                     }
-                } else {
-                    was_minimized = is_min;
                 }
             }
             Event::WindowEvent {

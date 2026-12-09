@@ -3013,6 +3013,23 @@
   let lastTermWatchdogWall = Date.now();
   let termWatchdogTick = 0;
   let termRepaintTimers = [];
+  let winFocusRepaintRaf = 0;
+  let lastWinFocusRepaintAt = 0;
+
+  function scheduleLightweightVisibleRepaint() {
+    const now = Date.now();
+    if (winFocusRepaintRaf || now - lastWinFocusRepaintAt < 220) return;
+    lastWinFocusRepaintAt = now;
+    winFocusRepaintRaf = requestAnimationFrame(() => {
+      winFocusRepaintRaf = 0;
+      if (document.visibilityState === 'hidden') return;
+      for (const tp of termPanes.values()) {
+        if (tp.isHidden) continue;
+        if (zoomedTermPaneId && tp.id !== zoomedTermPaneId) continue;
+        tp.fitTerminal?.(false, { repaint: true });
+      }
+    });
+  }
 
   function scheduleVisibleTerminalsRepaint(forceSendFirst = false) {
     for (const t of termRepaintTimers) clearTimeout(t);
@@ -3036,10 +3053,19 @@
     );
   }
 
-  function recoverAllTerminals({ afterWake = false, repaint = afterWake } = {}) {
+  function recoverAllTerminals({ afterWake = false, repaint = afterWake, clearAtlas = afterWake } = {}) {
     const now = Date.now();
     const minInterval = afterWake ? 0 : 2000;
     const shouldCheckConn = afterWake || now - lastTermWakeRecoveryAt >= minInterval;
+    if (clearAtlas) {
+      for (const tp of termPanes.values()) {
+        if (!tp.isHidden) {
+          try {
+            tp.term?.clearTextureAtlas?.();
+          } catch {}
+        }
+      }
+    }
     if (shouldCheckConn) {
       lastTermWakeRecoveryAt = now;
       for (const tp of termPanes.values()) {
@@ -3065,7 +3091,7 @@
 
     // Detect OS sleep / hibernate / VM suspend (5s interval jumped > 13s)
     if (wallElapsed > 13000) {
-      recoverAllTerminals({ afterWake: true, repaint: true });
+      recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: true });
       return;
     }
     if (document.visibilityState !== 'hidden' && termWatchdogTick % 4 === 0) {
@@ -3079,22 +3105,32 @@
     if (document.visibilityState === 'visible') {
       const slept = Date.now() - lastTermWatchdogWall > 10000;
       lastTermWatchdogWall = Date.now();
-      recoverAllTerminals({ afterWake: slept, repaint: true });
+      recoverAllTerminals({ afterWake: slept, repaint: true, clearAtlas: true });
     }
   });
   window.addEventListener('focus', () => {
     if (document.visibilityState !== 'hidden') {
-      recoverAllTerminals({ afterWake: false, repaint: false });
+      if (isMacPlatform) {
+        recoverAllTerminals({ afterWake: false, repaint: false, clearAtlas: false });
+      } else {
+        recoverAllTerminals({ afterWake: false, repaint: false, clearAtlas: false });
+        scheduleLightweightVisibleRepaint();
+      }
     }
   });
   window.addEventListener('pageshow', () => {
-    recoverAllTerminals({ afterWake: true, repaint: true });
+    recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: true });
   });
   window.addEventListener('online', () => {
-    recoverAllTerminals({ afterWake: true, repaint: true });
+    recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: false });
   });
   window.__mdvOnNativeWindowRestore = (fromMinimize = false) => {
-    recoverAllTerminals({ afterWake: Boolean(fromMinimize), repaint: Boolean(fromMinimize) });
+    if (fromMinimize) {
+      recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: true });
+    } else if (!isMacPlatform) {
+      recoverAllTerminals({ afterWake: false, repaint: false, clearAtlas: false });
+      scheduleLightweightVisibleRepaint();
+    }
   };
 
   // Draggable Main Resizer between [Principal Terminal Zone] (Left) and [Side Tab Panel] (Right)
@@ -6086,6 +6122,9 @@
         if (mountEl.clientWidth < 20 || mountEl.clientHeight < 20) return;
         try {
           ensureTermRenderAwake();
+          if (repaint) {
+            term._core?._charSizeService?.measure?.();
+          }
           const prevCols = term.cols;
           const prevRows = term.rows;
           fitAddon.fit();
@@ -7592,7 +7631,7 @@
     showToast(`Claude: /close-task ${closeCode}`);
   }
 
-  function toggleTaskTerminal(task) {
+  async function toggleTaskTerminal(task) {
     if (!task?.id) return;
     const existingPaneId = taskTerminals.get(task.id);
     const existingPane = existingPaneId ? termPanes.get(existingPaneId) : null;
@@ -7615,11 +7654,31 @@
       });
       taskTerminals.set(task.id, newPane.id);
       cuState.pinnedTasks.set(task.id, task);
-      mountAndBootTaskPane(newPane, 'claude');
+      mountAndBootTaskPane(newPane, '');
       syncTaskCardAfterTermChange(task.id);
       scheduleSaveWorkspaceState();
       scheduleRefreshTaskWorktrees(25, { force: true });
-      showToast(`Claude iniciado: ${code}`);
+      showToast(`Claude · Tarea ${code}`);
+
+      try {
+        const prepRes = await fetch('/api/clickup/prepare-context', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            task,
+            wslDistro: newPane.wslDistro || '',
+            isInstabox: Boolean(newPane.instabox)
+          })
+        });
+        const prepData = await prepRes.json().catch(() => ({}));
+        if (prepRes.ok && prepData?.shellCommand) {
+          newPane.runShellCommand(prepData.shellCommand);
+        } else {
+          newPane.runShellCommand('claude');
+        }
+      } catch {
+        newPane.runShellCommand('claude');
+      }
       return;
     }
 
@@ -16014,6 +16073,157 @@
     while (stack.children.length > 4) stack.firstElementChild?.remove();
   }
 
+  let activeEventAlertCleanup = null;
+
+  function playEventAlertChime() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      const notes = [
+        { freq: 659.25, start: 0, dur: 0.16 },
+        { freq: 880.0, start: 0.18, dur: 0.28 }
+      ];
+      for (const n of notes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(n.freq, now + n.start);
+        gain.gain.setValueAtTime(0.0001, now + n.start);
+        gain.gain.exponentialRampToValueAtTime(0.11, now + n.start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + n.start);
+        osc.stop(now + n.start + n.dur + 0.02);
+      }
+      setTimeout(() => {
+        try {
+          ctx.close();
+        } catch {}
+      }, 900);
+    } catch {}
+  }
+
+  function formatImminentCountdown(msLeft) {
+    if (msLeft <= 0) return '¡Comienza ahora!';
+    const totalSec = Math.ceil(msLeft / 1000);
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `Comienza en ${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  function openEventImminentAlertDialog(ev, startMs) {
+    if (!ev) return;
+    if (activeEventAlertCleanup) {
+      activeEventAlertCleanup();
+      activeEventAlertCleanup = null;
+    }
+
+    const timeSpec = formatCalendarEventTimePill(ev);
+    const attendees = Array.isArray(ev.attendees) ? ev.attendees : [];
+    const attNames = attendees
+      .map((a) => a?.displayName || a?.email || '')
+      .filter(Boolean);
+    const attSummary =
+      attNames.length > 0
+        ? `${attNames.slice(0, 4).join(', ')}${attNames.length > 4 ? ` y ${attNames.length - 4} más` : ''}`
+        : '';
+    const descPreview = String(ev.description || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 260);
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'mdv-event-alert-backdrop';
+    backdrop.setAttribute('role', 'alertdialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.innerHTML = `
+      <div class="mdv-event-alert-dialog">
+        <div class="mdv-event-alert-top">
+          <span class="mdv-event-alert-badge">
+            <span class="mdv-event-alert-dot" aria-hidden="true"></span>
+            <span data-alert-countdown>${escapeHtmlText(formatImminentCountdown(startMs - Date.now()))}</span>
+          </span>
+          <button type="button" class="mdv-notify-close" data-alert-close title="Cerrar (Esc)">✕</button>
+        </div>
+        <h2 class="mdv-event-alert-title">${escapeHtmlText(ev.summary || 'Evento próximo')}</h2>
+        <div class="mdv-event-alert-meta">
+          <div class="mdv-event-alert-row">
+            <span class="mdv-event-alert-icon">🕒</span>
+            <span>${escapeHtmlText(timeSpec.text || '')}</span>
+          </div>
+          ${ev.location ? `<div class="mdv-event-alert-row"><span class="mdv-event-alert-icon">📍</span><span>${escapeHtmlText(ev.location)}</span></div>` : ''}
+          ${ev.meetUrl ? `<div class="mdv-event-alert-row"><span class="mdv-event-alert-icon">🎥</span><span class="mdv-event-alert-link">${escapeHtmlText(ev.meetUrl)}</span></div>` : ''}
+          ${attSummary ? `<div class="mdv-event-alert-row"><span class="mdv-event-alert-icon">👥</span><span>${escapeHtmlText(attSummary)}</span></div>` : ''}
+        </div>
+        ${descPreview ? `<div class="mdv-event-alert-desc">${escapeHtmlText(descPreview)}${String(ev.description || '').length > 260 ? '…' : ''}</div>` : ''}
+        <div class="mdv-event-alert-actions">
+          ${ev.meetUrl ? `<button type="button" class="mdv-event-alert-btn is-primary" data-alert-meet>🎥 Unirse a la reunión</button>` : ''}
+          <button type="button" class="mdv-event-alert-btn${ev.meetUrl ? '' : ' is-primary'}" data-alert-claude>✦ Abrir con Claude</button>
+          <button type="button" class="mdv-event-alert-btn" data-alert-details>Ver detalles</button>
+          <button type="button" class="mdv-event-alert-btn is-ghost" data-alert-close>Entendido</button>
+        </div>
+      </div>`;
+
+    const countdownEl = backdrop.querySelector('[data-alert-countdown]');
+    const tickTimer = setInterval(() => {
+      if (!backdrop.isConnected) return;
+      const left = startMs - Date.now();
+      if (countdownEl) {
+        countdownEl.textContent = formatImminentCountdown(left);
+      }
+      backdrop.classList.toggle('is-started', left <= 0);
+    }, 1000);
+
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeDialog();
+      }
+    };
+
+    const closeDialog = () => {
+      clearInterval(tickTimer);
+      document.removeEventListener('keydown', onKeyDown, true);
+      backdrop.remove();
+      if (activeEventAlertCleanup === closeDialog) {
+        activeEventAlertCleanup = null;
+      }
+    };
+
+    activeEventAlertCleanup = closeDialog;
+    document.addEventListener('keydown', onKeyDown, true);
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop || e.target.closest('[data-alert-close]')) {
+        closeDialog();
+        return;
+      }
+      if (e.target.closest('[data-alert-meet]') && ev.meetUrl) {
+        openExternalUrl(ev.meetUrl);
+        closeDialog();
+        return;
+      }
+      if (e.target.closest('[data-alert-claude]')) {
+        closeDialog();
+        toggleGoogleCalendarTerminal(ev);
+        return;
+      }
+      if (e.target.closest('[data-alert-details]')) {
+        closeDialog();
+        if (typeof openCalendarEventDialog === 'function') {
+          openCalendarEventDialog(ev);
+        }
+      }
+    });
+
+    document.body.appendChild(backdrop);
+    playEventAlertChime();
+  }
+
   function checkGoogleEventReminders() {
     if (!googleState.connected) return;
     const nowMs = Date.now();
@@ -16032,13 +16242,18 @@
       if (stage === '2') gnotify.firedReminders.add(key2);
       persistGnotifyState();
 
+      if (stage === '2') {
+        openEventImminentAlertDialog(ev, startMs);
+        continue;
+      }
+
       const mins = Math.max(1, Math.round(leftMs / 60000));
       const timeSpec = formatCalendarEventTimePill(ev);
       const actions = [];
       if (ev.meetUrl) {
         actions.push({
           label: '🎥 Unirse a Meet',
-          primary: stage === '2',
+          primary: false,
           run: () => openExternalUrl(ev.meetUrl)
         });
       }
@@ -16048,10 +16263,10 @@
       });
       showGoogleNotification({
         kind: 'calendar',
-        title: `${ev.summary} — ${stage === '2' ? 'empieza en ~2 min' : `en ${mins} min`}`,
+        title: `${ev.summary} — en ${mins} min`,
         body: `${timeSpec.text}${ev.meetUrl ? '\n' + ev.meetUrl : ''}${ev.location ? ' · ' + ev.location : ''}`,
         actions,
-        ttlMs: stage === '2' ? 60000 : 30000
+        ttlMs: 30000
       });
     }
   }

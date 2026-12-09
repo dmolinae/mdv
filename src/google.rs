@@ -978,7 +978,7 @@ fn parse_email_display_and_addr(raw: &str) -> (String, String) {
     (clean.clone(), clean)
 }
 
-fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
@@ -1334,7 +1334,7 @@ pub fn convert_windows_drive_path_to_wsl(win_path: &str) -> Option<String> {
     None
 }
 
-fn sanitize_context_filename(raw: &str) -> String {
+pub(crate) fn sanitize_context_filename(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(64));
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
@@ -1361,7 +1361,7 @@ fn google_context_dir() -> PathBuf {
         .join("google-context")
 }
 
-fn shell_escape_double_quoted(s: &str) -> String {
+pub(crate) fn shell_escape_double_quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 12);
     for ch in s.chars() {
         match ch {
@@ -2071,83 +2071,93 @@ pub async fn api_google_gmail_messages_handler(
         format!("{} {}", base_filter, user_q)
     };
 
-    let mut list_url = format!(
-        "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=22&q={}",
-        urlencoding::encode(&full_query)
-    );
-    if let Some(pt) = q
+    let mut next_page_token = q
         .page_token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        list_url.push_str(&format!("&pageToken={}", urlencoding::encode(pt)));
-    }
-
-    let (status, list_json) =
-        match google_http_request("GET", &list_url, Some(&access_token), None).await {
-            Ok(res) => res,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "ok": false, "error": err })),
-                )
-                    .into_response();
-            }
-        };
-
-    if status == 401 {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "ok": false,
-                "unauthorized": true,
-                "error": "Sesión de Google expirada. Vuelve a conectar tu cuenta.",
-            })),
-        )
-            .into_response();
-    }
-    if !(200..300).contains(&status) {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": extract_google_error(status, &list_json),
-            })),
-        )
-            .into_response();
-    }
-
-    let next_page_token = list_json
-        .get("nextPageToken")
-        .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let raw_stubs: Vec<(String, String)> = list_json
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let id = item.get("id")?.as_str()?.trim().to_string();
-                    let tid = item
-                        .get("threadId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&id)
-                        .trim()
-                        .to_string();
-                    Some((id, tid))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Deduplicate by threadId so each email thread appears as a single clean card (latest matching message)
+    // Fetch enough message stubs so that even after deduplicating by threadId,
+    // the initial view shows at least 20 unique email threads without clicking "Cargar más".
     let mut seen_threads = std::collections::HashSet::new();
-    let mut msg_ids = Vec::new();
-    for (mid, tid) in raw_stubs {
-        if seen_threads.insert(tid) {
-            msg_ids.push(mid);
+    let mut msg_ids: Vec<String> = Vec::new();
+    for page_attempt in 0..2 {
+        let mut list_url = format!(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=35&q={}",
+            urlencoding::encode(&full_query)
+        );
+        if let Some(ref pt) = next_page_token {
+            list_url.push_str(&format!("&pageToken={}", urlencoding::encode(pt)));
+        }
+
+        let (status, list_json) =
+            match google_http_request("GET", &list_url, Some(&access_token), None).await {
+                Ok(res) => res,
+                Err(err) => {
+                    if page_attempt > 0 && !msg_ids.is_empty() {
+                        break;
+                    }
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({ "ok": false, "error": err })),
+                    )
+                        .into_response();
+                }
+            };
+
+        if status == 401 {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "unauthorized": true,
+                    "error": "Sesión de Google expirada. Vuelve a conectar tu cuenta.",
+                })),
+            )
+                .into_response();
+        }
+        if !(200..300).contains(&status) {
+            if page_attempt > 0 && !msg_ids.is_empty() {
+                break;
+            }
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": extract_google_error(status, &list_json),
+                })),
+            )
+                .into_response();
+        }
+
+        next_page_token = list_json
+            .get("nextPageToken")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        if let Some(arr) = list_json.get("messages").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim) else {
+                    continue;
+                };
+                if id.is_empty() {
+                    continue;
+                }
+                let tid = item
+                    .get("threadId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id)
+                    .trim()
+                    .to_string();
+                if seen_threads.insert(tid) {
+                    msg_ids.push(id.to_string());
+                }
+            }
+        }
+
+        if msg_ids.len() >= 20 || next_page_token.is_none() {
+            break;
         }
     }
 
@@ -2188,7 +2198,7 @@ pub async fn api_google_gmail_messages_handler(
                     (idx, parsed)
                 }
             })
-            .buffer_unordered(8)
+            .buffer_unordered(12)
             .collect()
             .await;
 

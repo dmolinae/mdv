@@ -1411,9 +1411,575 @@ pub async fn api_clickup_tasks_handler(
     .into_response()
 }
 
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareClickUpAssignee {
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareClickUpTaskInput {
+    pub id: String,
+    #[serde(default)]
+    pub custom_id: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub list_name: Option<String>,
+    #[serde(default)]
+    pub folder_name: Option<String>,
+    #[serde(default)]
+    pub areas: Vec<String>,
+    #[serde(default)]
+    pub creator: Option<PrepareClickUpAssignee>,
+    #[serde(default)]
+    pub assignees: Vec<PrepareClickUpAssignee>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub date_updated: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareClickUpContextPayload {
+    pub task: PrepareClickUpTaskInput,
+    #[serde(default)]
+    pub wsl_distro: Option<String>,
+    #[serde(default)]
+    pub is_instabox: bool,
+}
+
+fn clickup_context_dir() -> std::path::PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("mdv")
+        .join("clickup-context")
+}
+
+fn format_clickup_epoch_ms(raw: Option<&str>) -> Option<String> {
+    let ms: i64 = raw?.trim().parse().ok()?;
+    if ms <= 0 {
+        return None;
+    }
+    let secs = ms / 1000;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    // Civil date from Unix days (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    Some(format!("{:04}-{:02}-{:02} {:02}:{:02} UTC", year, m, d, hour, minute))
+}
+
+fn build_clickup_task_markdown_context(
+    task: &PrepareClickUpTaskInput,
+    detail_json: Option<&serde_json::Value>,
+    comments_json: Option<&serde_json::Value>,
+) -> (String, String) {
+    let custom_id = detail_json
+        .and_then(|d| d.get("custom_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| task.custom_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+
+    let code = custom_id
+        .clone()
+        .unwrap_or_else(|| format!("#{}", task.id.trim()));
+
+    let name = detail_json
+        .and_then(|d| d.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| task.name.trim().to_string());
+
+    let status = detail_json
+        .and_then(|d| d.get("status"))
+        .and_then(|s| s.get("status"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| task.status.trim().to_string());
+
+    let priority = detail_json
+        .and_then(|d| d.get("priority"))
+        .and_then(|p| p.get("priority"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| task.priority.clone());
+
+    let url = detail_json
+        .and_then(|d| d.get("url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| task.url.trim().to_string());
+
+    let list_name = detail_json
+        .and_then(|d| d.get("list"))
+        .and_then(|l| l.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| task.list_name.clone());
+
+    let folder_name = detail_json
+        .and_then(|d| d.get("folder"))
+        .and_then(|f| f.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("hidden"))
+        .map(str::to_string)
+        .or_else(|| task.folder_name.clone());
+
+    let assignees: Vec<String> = detail_json
+        .and_then(|d| d.get("assignees"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    a.get("username")
+                        .or_else(|| a.get("email"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| {
+            task.assignees
+                .iter()
+                .map(|a| a.name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+
+    let creator_name = detail_json
+        .and_then(|d| d.get("creator"))
+        .and_then(|c| c.get("username").or_else(|| c.get("email")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            task.creator
+                .as_ref()
+                .map(|c| c.name.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let tags: Vec<String> = detail_json
+        .and_then(|d| d.get("tags"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    t.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let description = detail_json
+        .and_then(|d| {
+            d.get("markdown_description")
+                .or_else(|| d.get("text_content"))
+                .or_else(|| d.get("description"))
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+
+    let due_str = format_clickup_epoch_ms(
+        detail_json
+            .and_then(|d| d.get("due_date"))
+            .and_then(|v| v.as_str())
+            .or(task.due_date.as_deref()),
+    );
+    let updated_str = format_clickup_epoch_ms(
+        detail_json
+            .and_then(|d| d.get("date_updated"))
+            .and_then(|v| v.as_str())
+            .or(task.date_updated.as_deref()),
+    );
+
+    let mut md = String::with_capacity(2048);
+    md.push_str(&format!("# {} — {}\n\n", code, name));
+    md.push_str(&format!("- **ID:** `{}`\n", task.id.trim()));
+    if !status.is_empty() {
+        md.push_str(&format!("- **Estado en ClickUp:** {}\n", status));
+    }
+    if let Some(ref p) = priority {
+        md.push_str(&format!("- **Prioridad:** {}\n", p));
+    }
+    if let Some(ref f) = folder_name {
+        if let Some(ref l) = list_name {
+            md.push_str(&format!("- **Ubicación:** {} / {}\n", f, l));
+        } else {
+            md.push_str(&format!("- **Carpeta:** {}\n", f));
+        }
+    } else if let Some(ref l) = list_name {
+        md.push_str(&format!("- **Lista:** {}\n", l));
+    }
+    if !task.areas.is_empty() {
+        md.push_str(&format!("- **Áreas:** {}\n", task.areas.join(", ")));
+    }
+    if !tags.is_empty() {
+        md.push_str(&format!("- **Tags:** {}\n", tags.join(", ")));
+    }
+    if let Some(ref c) = creator_name {
+        md.push_str(&format!("- **Creador:** {}\n", c));
+    }
+    if !assignees.is_empty() {
+        md.push_str(&format!("- **Asignados:** {}\n", assignees.join(", ")));
+    }
+    if let Some(ref d) = due_str {
+        md.push_str(&format!("- **Vencimiento:** {}\n", d));
+    }
+    if let Some(ref u) = updated_str {
+        md.push_str(&format!("- **Última actualización:** {}\n", u));
+    }
+    if !url.is_empty() {
+        md.push_str(&format!("- **URL:** {}\n", url));
+    }
+
+    md.push_str("\n## Descripción\n\n");
+    if description.is_empty() {
+        md.push_str("_(Sin descripción en ClickUp)_\n");
+    } else {
+        md.push_str(&crate::google::truncate_utf8_chars(&description, 12_000));
+        md.push('\n');
+    }
+
+    // Subtasks
+    if let Some(subs) = detail_json
+        .and_then(|d| d.get("subtasks"))
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        md.push_str("\n## Subtareas\n\n");
+        for sub in subs.iter().take(30) {
+            let s_name = sub
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(sin nombre)")
+                .trim();
+            let s_status = sub
+                .get("status")
+                .and_then(|s| s.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let s_code = sub
+                .get("custom_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(sc) = s_code {
+                md.push_str(&format!("- **{}** {} `[{}]`\n", sc, s_name, s_status));
+            } else {
+                md.push_str(&format!("- {} `[{}]`\n", s_name, s_status));
+            }
+        }
+    }
+
+    // Checklists
+    if let Some(checklists) = detail_json
+        .and_then(|d| d.get("checklists"))
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        md.push_str("\n## Checklists\n\n");
+        for cl in checklists.iter().take(10) {
+            let cl_name = cl
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Checklist")
+                .trim();
+            md.push_str(&format!("### {}\n\n", cl_name));
+            if let Some(items) = cl.get("items").and_then(|v| v.as_array()) {
+                for it in items.iter().take(40) {
+                    let it_name = it
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if it_name.is_empty() {
+                        continue;
+                    }
+                    let done = it
+                        .get("resolved")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    md.push_str(&format!("- [{}] {}\n", if done { "x" } else { " " }, it_name));
+                }
+                md.push('\n');
+            }
+        }
+    }
+
+    // Recent comments (ClickUp returns newest first; show last 15 in chronological order)
+    let mut latest_comment_snippet = String::new();
+    if let Some(comments) = comments_json
+        .and_then(|c| c.get("comments"))
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        let mut recent: Vec<&serde_json::Value> = comments.iter().take(15).collect();
+        recent.reverse();
+        md.push_str("\n## Comentarios recientes\n\n");
+        for cm in recent {
+            let author = cm
+                .get("user")
+                .and_then(|u| u.get("username").or_else(|| u.get("email")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Usuario")
+                .trim();
+            let date_str = format_clickup_epoch_ms(cm.get("date").and_then(|v| v.as_str()))
+                .unwrap_or_default();
+            let text = cm
+                .get("comment_text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                continue;
+            }
+            if date_str.is_empty() {
+                md.push_str(&format!("### {}\n\n", author));
+            } else {
+                md.push_str(&format!("### {} ({})\n\n", author, date_str));
+            }
+            let body = crate::google::truncate_utf8_chars(text, 2000);
+            md.push_str(&body);
+            md.push_str("\n\n");
+            latest_comment_snippet = format!("{}: {}", author, crate::google::truncate_utf8_chars(text, 220));
+        }
+    }
+
+    let mut inline = format!(
+        "Contexto de tarea ClickUp {} — \"{}\" (Estado en ClickUp: {}).",
+        code,
+        name,
+        if status.is_empty() { "sin estado" } else { status.as_str() }
+    );
+    if !url.is_empty() {
+        inline.push_str(&format!(" URL: {}.", url));
+    }
+    if !description.is_empty() {
+        inline.push_str(&format!(
+            " Descripción: {}.",
+            crate::google::truncate_utf8_chars(&description.replace(['\r', '\n'], " "), 360)
+        ));
+    }
+    if !latest_comment_snippet.is_empty() {
+        inline.push_str(&format!(
+            " Último comentario: {}.",
+            latest_comment_snippet.replace(['\r', '\n'], " ")
+        ));
+    }
+    inline.push_str(" Revisa el contexto y el estado del repositorio/rama actual si corresponde, y dime en qué estado está actualmente esta tarea, qué ya está hecho y qué queda pendiente.");
+
+    (md, inline)
+}
+
+pub async fn api_clickup_prepare_context_handler(
+    State(_state): State<Arc<AppState>>,
+    Json(payload): Json<PrepareClickUpContextPayload>,
+) -> Response {
+    let task_id = payload.task.id.trim().to_string();
+    if task_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Falta el ID de la tarea." })),
+        )
+            .into_response();
+    }
+
+    let mut detail_json: Option<serde_json::Value> = None;
+    let mut comments_json: Option<serde_json::Value> = None;
+
+    if let Some(token) = load_user_config().clickup.effective_token() {
+        let encoded_id = urlencoding::encode(&task_id);
+        let detail_url = format!(
+            "https://api.clickup.com/api/v2/task/{}?include_subtasks=true&include_markdown_description=true",
+            encoded_id
+        );
+        let comments_url = format!(
+            "https://api.clickup.com/api/v2/task/{}/comment",
+            encoded_id
+        );
+        let (det_res, com_res) = tokio::join!(
+            clickup_api_request("GET", &detail_url, &token),
+            clickup_api_request("GET", &comments_url, &token)
+        );
+        if let Ok((st, val)) = det_res {
+            if (200..300).contains(&st) {
+                detail_json = Some(val);
+            }
+        }
+        if let Ok((st, val)) = com_res {
+            if (200..300).contains(&st) {
+                comments_json = Some(val);
+            }
+        }
+    }
+
+    let (markdown_content, inline_fallback) = build_clickup_task_markdown_context(
+        &payload.task,
+        detail_json.as_ref(),
+        comments_json.as_ref(),
+    );
+
+    if payload.is_instabox {
+        let escaped = crate::google::shell_escape_double_quoted(&inline_fallback);
+        return Json(serde_json::json!({
+            "ok": true,
+            "shellCommand": format!("claude \"{}\"", escaped),
+        }))
+        .into_response();
+    }
+
+    let dir = clickup_context_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("No se pudo crear directorio de contexto: {}", e) })),
+        )
+            .into_response();
+    }
+
+    let stem = format!("cu-{}", crate::google::sanitize_context_filename(&task_id));
+    let file_path = dir.join(format!("{}.md", stem));
+    if let Err(e) = std::fs::write(&file_path, &markdown_content) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("No se pudo escribir archivo de contexto: {}", e) })),
+        )
+            .into_response();
+    }
+
+    let shell_path =
+        crate::google::host_path_for_terminal_shell(&file_path, payload.wsl_distro.as_deref());
+    let code = payload
+        .task
+        .custom_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("#{}", task_id));
+    let task_label = if payload.task.name.trim().is_empty() {
+        code
+    } else {
+        format!("{} ({})", code, payload.task.name.trim())
+    };
+    let prompt = format!(
+        "Lee el archivo '{}' que contiene el contexto completo de la tarea de ClickUp {} (descripción, subtareas, checklists y comentarios recientes). Revisa además el estado del repositorio/rama actual si corresponde, y dime en qué estado se encuentra actualmente esta tarea, qué ya está hecho y qué queda pendiente.",
+        shell_path.replace('\'', "'\\''"),
+        task_label
+    );
+    let shell_cmd = format!(
+        "claude \"{}\"",
+        crate::google::shell_escape_double_quoted(&prompt)
+    );
+
+    Json(serde_json::json!({
+        "ok": true,
+        "contextPath": shell_path,
+        "shellCommand": shell_cmd,
+    }))
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_clickup_task_markdown_context_with_details_subtasks_and_comments() {
+        let task = PrepareClickUpTaskInput {
+            id: "86a123".to_string(),
+            custom_id: Some("FIN-42".to_string()),
+            name: "Migrar flujo de pagos".to_string(),
+            status: "3. in progress".to_string(),
+            url: "https://app.clickup.com/t/86a123".to_string(),
+            ..Default::default()
+        };
+        let detail = serde_json::json!({
+            "id": "86a123",
+            "custom_id": "FIN-42",
+            "name": "Migrar flujo de pagos",
+            "status": { "status": "3. in progress" },
+            "markdown_description": "Implementar webhook y validar reintentos.",
+            "subtasks": [
+                { "custom_id": "FIN-43", "name": "Agregar tests", "status": { "status": "to do" } }
+            ],
+            "checklists": [
+                {
+                    "name": "QA",
+                    "items": [
+                        { "name": "Probar sandbox", "resolved": true },
+                        { "name": "Probar prod", "resolved": false }
+                    ]
+                }
+            ]
+        });
+        let comments = serde_json::json!({
+            "comments": [
+                {
+                    "comment_text": "Falta validar el caso de timeout.",
+                    "date": "1733700000000",
+                    "user": { "username": "Daniel" }
+                }
+            ]
+        });
+
+        let (md, inline) =
+            build_clickup_task_markdown_context(&task, Some(&detail), Some(&comments));
+        assert!(md.contains("# FIN-42 — Migrar flujo de pagos"));
+        assert!(md.contains("Implementar webhook y validar reintentos."));
+        assert!(md.contains("FIN-43"));
+        assert!(md.contains("- [x] Probar sandbox"));
+        assert!(md.contains("- [ ] Probar prod"));
+        assert!(md.contains("Falta validar el caso de timeout."));
+        assert!(inline.contains("FIN-42"));
+        assert!(inline.contains("en qué estado está actualmente"));
+    }
 
     #[test]
     fn parses_task_creator_and_defaults_initials() {
