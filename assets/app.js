@@ -5169,6 +5169,19 @@
   }
 
   async function readTextFromClipboard() {
+    // On macOS WKWebView, `navigator.clipboard.readText()` pops up Safari's floating "Paste" button.
+    // Reading natively via `/api/clipboard` (`pbpaste`) pastes directly with zero confirmation popup!
+    if (isMacPlatform || window.__MDV_NATIVE_MAC__) {
+      try {
+        const res = await fetch('/api/clipboard', { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.ok && typeof data.text === 'string') {
+            return data.text;
+          }
+        }
+      } catch {}
+    }
     if (window.__MDV_CLIPBOARD_READY__ && navigator.clipboard?.readText) {
       try {
         return await navigator.clipboard.readText();
@@ -6328,6 +6341,8 @@
                 }
                 if (!ev.shiftKey && (ev.code === 'KeyV' || kLow === 'v')) {
                   if (ev.type === 'keydown') {
+                    ev.preventDefault();
+                    ev.stopPropagation();
                     readTextFromClipboard().then((txt) => {
                       if (txt && !disposed) deliverPasteText(txt);
                     });
@@ -15572,6 +15587,7 @@
 
   async function openGmailDetailDialog(msg) {
     if (!msg || !modalEl || !modalBodyEl) return;
+    dismissMailNotificationsByIds(msg.id, msg.threadId);
     const dlg = {
       msg,
       messages: [msg],
@@ -16027,15 +16043,89 @@
       el = document.createElement('div');
       el.id = 'mdv-notify-stack';
       el.className = 'mdv-notify-stack';
+      el.innerHTML = `
+        <div class="mdv-notify-list" data-notify-list></div>
+        <div class="mdv-notify-stack-bar" data-notify-bar hidden>
+          <span class="mdv-notify-stack-count" data-notify-count></span>
+          <button type="button" class="mdv-pane-btn mdv-notify-skip-all" data-notify-dismiss-all>Saltar todas</button>
+        </div>`;
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('[data-notify-dismiss-all]')) {
+          dismissAllGoogleNotifications();
+        }
+      });
       document.body.appendChild(el);
     }
     return el;
   }
 
-  function showGoogleNotification({ kind, title, body, actions = [], ttlMs = 25000 }) {
+  function syncGnotifyStackBar() {
+    const stack = document.getElementById('mdv-notify-stack');
+    if (!stack) return;
+    const list = stack.querySelector('[data-notify-list]');
+    const bar = stack.querySelector('[data-notify-bar]');
+    const countEl = stack.querySelector('[data-notify-count]');
+    if (!list || !bar) return;
+    const cards = list.querySelectorAll('.mdv-notify-card');
+    const total = cards.length;
+    const hasPersistent = list.querySelector('.mdv-notify-card.is-persistent') !== null;
+    const showBar = total >= 2 || (hasPersistent && total >= 1);
+    bar.hidden = !showBar;
+    if (countEl && showBar) {
+      countEl.textContent = total === 1 ? '1 notificación' : `${total} notificaciones`;
+    }
+  }
+
+  function dismissAllGoogleNotifications() {
+    const stack = document.getElementById('mdv-notify-stack');
+    if (!stack) return;
+    const list = stack.querySelector('[data-notify-list]');
+    if (!list) return;
+    for (const card of Array.from(list.querySelectorAll('.mdv-notify-card'))) {
+      if (typeof card._mdvDismiss === 'function') {
+        card._mdvDismiss();
+      } else {
+        card.remove();
+      }
+    }
+    syncGnotifyStackBar();
+  }
+
+  function dismissMailNotificationsByIds(mailId, threadId) {
+    const stack = document.getElementById('mdv-notify-stack');
+    if (!stack) return;
+    const list = stack.querySelector('[data-notify-list]');
+    if (!list) return;
+    for (const card of Array.from(list.querySelectorAll('.mdv-notify-card.is-mail'))) {
+      const cid = card.dataset.notifyMailId || '';
+      const ctid = card.dataset.notifyThreadId || '';
+      if ((mailId && cid === mailId) || (threadId && ctid === threadId)) {
+        if (typeof card._mdvDismiss === 'function') card._mdvDismiss();
+        else card.remove();
+      }
+    }
+    syncGnotifyStackBar();
+  }
+
+  function showGoogleNotification({
+    kind,
+    title,
+    body,
+    actions = [],
+    ttlMs = 25000,
+    persist = false,
+    mailId = '',
+    threadId = ''
+  }) {
     const stack = getGnotifyStackEl();
+    const list = stack.querySelector('[data-notify-list]') || stack;
+    if (mailId && list.querySelector(`.mdv-notify-card[data-notify-mail-id="${CSS.escape(mailId)}"]`)) {
+      return;
+    }
     const card = document.createElement('div');
-    card.className = `mdv-notify-card is-${kind}`;
+    card.className = `mdv-notify-card is-${kind}${persist ? ' is-persistent' : ''}`;
+    if (mailId) card.dataset.notifyMailId = mailId;
+    if (threadId) card.dataset.notifyThreadId = threadId;
     const actionsHtml = actions
       .map(
         (a, i) =>
@@ -16050,11 +16140,19 @@
       <div class="mdv-notify-title">${escapeHtmlText(title)}</div>
       ${body ? `<div class="mdv-notify-body">${escapeHtmlText(body)}</div>` : ''}
       ${actionsHtml ? `<div class="mdv-notify-actions">${actionsHtml}</div>` : ''}`;
+    let timer = 0;
     const dismiss = () => {
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = 0;
+      }
       card.remove();
+      syncGnotifyStackBar();
     };
-    const timer = setTimeout(dismiss, ttlMs);
+    card._mdvDismiss = dismiss;
+    if (!persist && ttlMs > 0) {
+      timer = setTimeout(dismiss, ttlMs);
+    }
     card.addEventListener('click', (e) => {
       if (e.target.closest('[data-notify-close]')) {
         dismiss();
@@ -16069,8 +16167,16 @@
         } catch {}
       }
     });
-    stack.appendChild(card);
-    while (stack.children.length > 4) stack.firstElementChild?.remove();
+    list.appendChild(card);
+    // Only cap transient (non-persistent) notifications; persistent mail notifications stay stacked until viewed/skipped
+    const transient = Array.from(list.querySelectorAll('.mdv-notify-card:not(.is-persistent)'));
+    while (transient.length > 4) {
+      const old = transient.shift();
+      if (typeof old?._mdvDismiss === 'function') old._mdvDismiss();
+      else old?.remove();
+    }
+    syncGnotifyStackBar();
+    list.scrollTop = list.scrollHeight;
   }
 
   let activeEventAlertCleanup = null;
@@ -16311,28 +16417,20 @@
           gnotify.mailBaselineDone = true;
           persistGnotifyState();
           if (!wasBaseline && fresh.length > 0) {
-            if (fresh.length <= 3) {
-              for (const m of fresh) {
-                showGoogleNotification({
-                  kind: 'mail',
-                  title: m.subject || '(Sin asunto)',
-                  body: `De: ${m.fromName || m.fromEmail || m.from || '—'}${m.snippet ? '\n' + String(m.snippet).slice(0, 140) : ''}`,
-                  actions: [
-                    { label: '📖 Ver correo', primary: true, run: () => openGmailDetailDialog(m) },
-                    { label: '✦ Abrir con Claude', run: () => toggleGmailMessageTerminal(m) },
-                    { label: 'Ver en Gmail ↗', run: () => openExternalUrl(m.webUrl || 'https://mail.google.com') }
-                  ]
-                });
-              }
-            } else {
+            const orderedFresh = fresh.slice(0, 12).reverse();
+            for (const m of orderedFresh) {
               showGoogleNotification({
                 kind: 'mail',
-                title: `${fresh.length} correos nuevos sin leer`,
-                body: fresh
-                  .slice(0, 3)
-                  .map((m) => `• ${m.fromName || m.fromEmail || '—'}: ${m.subject || ''}`)
-                  .join('\n'),
-                actions: [{ label: 'Ir a Mail', primary: true, run: () => switchSideTab('mail', { focusTab: false }) }]
+                persist: true,
+                mailId: m.id || '',
+                threadId: m.threadId || '',
+                title: m.subject || '(Sin asunto)',
+                body: `De: ${m.fromName || m.fromEmail || m.from || '—'}${m.snippet ? '\n' + String(m.snippet).slice(0, 140) : ''}`,
+                actions: [
+                  { label: '📖 Ver correo', primary: true, run: () => openGmailDetailDialog(m) },
+                  { label: '✦ Abrir con Claude', run: () => toggleGmailMessageTerminal(m) },
+                  { label: 'Ver en Gmail ↗', run: () => openExternalUrl(m.webUrl || 'https://mail.google.com') }
+                ]
               });
             }
             if (googleState.gmail.loadedOnce && activeSideTab === 'mail') {

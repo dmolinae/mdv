@@ -6062,7 +6062,42 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   justify-content: flex-end;
   gap: 8px;
   width: min(340px, calc(100vw - 28px));
+  max-height: calc(100vh - 110px);
   pointer-events: none;
+}
+
+.mdv-notify-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+  pointer-events: none;
+}
+
+.mdv-notify-stack-bar {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.38);
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.mdv-notify-stack-bar[hidden] {
+  display: none;
+}
+
+.mdv-notify-skip-all {
+  font-size: 0.72rem !important;
+  padding: 3px 9px !important;
 }
 
 .mdv-notify-card {
