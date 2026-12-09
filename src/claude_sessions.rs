@@ -784,10 +784,12 @@ fn parse_session_jsonl_file(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if first_cwd.is_empty() {
-                first_cwd = c.to_string();
+            if !is_ephemeral_claude_cwd(c) {
+                if first_cwd.is_empty() {
+                    first_cwd = c.to_string();
+                }
+                last_cwd = c.to_string();
             }
-            last_cwd = c.to_string();
         }
 
         if let Some(br) = val
@@ -1140,12 +1142,23 @@ fn shorten_display_cwd(raw_cwd: &str) -> String {
     raw_cwd.to_string()
 }
 
+fn is_ephemeral_claude_cwd(raw_cwd: &str) -> bool {
+    let norm = raw_cwd.trim().replace('\\', "/").to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    norm.contains("/.claude-empty-")
+        || norm.starts_with(".claude-empty-")
+        || norm.contains("/.claude/shell-snapshots")
+        || norm.contains("/claude-empty-")
+}
+
 fn resolve_spawn_cwd_for_session(
     raw_cwd: &str,
     wsl_distro: Option<&str>,
     dir_exists_cache: &mut HashMap<String, bool>,
 ) -> String {
-    if raw_cwd.is_empty() {
+    if raw_cwd.is_empty() || is_ephemeral_claude_cwd(raw_cwd) {
         return String::new();
     }
     let candidate = if cfg!(windows) {
@@ -2695,6 +2708,22 @@ mod tests {
         assert!(!scan_md_activity(&rt, &roots, &req4).found);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn filters_out_ephemeral_claude_empty_shell_cwds() {
+        assert!(is_ephemeral_claude_cwd("/tmp/.claude-empty-ekdkd/shell"));
+        assert!(is_ephemeral_claude_cwd("/home/dev/.claude-empty-ekdkd/shell"));
+        assert!(is_ephemeral_claude_cwd(r"C:\Users\dev\.claude-empty-abc12\shell"));
+        assert!(is_ephemeral_claude_cwd("/home/dev/.claude/shell-snapshots/s1"));
+        assert!(!is_ephemeral_claude_cwd("/home/dev/code/fintree"));
+        assert!(!is_ephemeral_claude_cwd(r"C:\Users\dev\Fintree"));
+
+        let mut cache = HashMap::new();
+        assert_eq!(
+            resolve_spawn_cwd_for_session("/tmp/.claude-empty-ekdkd/shell", None, &mut cache),
+            ""
+        );
     }
 
     #[test]

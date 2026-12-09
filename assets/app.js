@@ -165,6 +165,11 @@
     window.__MDV_NATIVE_MAC__ ||
     new URLSearchParams(location.search).get('native_mac') === '1'
   );
+  const isWindowsPlatform = Boolean(
+    isNativeWinHost || /Win/i.test(navigator.platform || navigator.userAgent || '')
+  );
+  let lastWindowFocusAt = 0;
+  let lastWindowBlurAt = 0;
 
   function postNativeWin(msg) {
     if (!isNativeWinHost && !isNativeMacHost) return;
@@ -713,7 +718,6 @@
     setFocusZone('terminal', pane.id, false);
     requestAnimationFrame(() => {
       pane.fitTerminal(false, { repaint: true });
-      pane.refreshCanvas?.();
     });
     showToast(`Terminal maximizada (${sc('Ctrl+Shift+X', '⌘⏎')} para restaurar)`);
   }
@@ -748,6 +752,7 @@
   }
 
   let workspaceRestoring = false;
+  let workspaceStateFrozenForRestart = false;
   let saveWsTimer = null;
 
   function serializeTermPaneRecord(node) {
@@ -845,7 +850,7 @@
   }
 
   function flushWorkspaceStateBeacon() {
-    if (workspaceRestoring) return;
+    if (workspaceRestoring || workspaceStateFrozenForRestart) return;
     clearTimeout(saveWsTimer);
     saveWsTimer = null;
     try {
@@ -864,7 +869,7 @@
   }
 
   async function flushWorkspaceStateAsync(timeoutMs = 260) {
-    if (workspaceRestoring) return;
+    if (workspaceRestoring || workspaceStateFrozenForRestart) return;
     clearTimeout(saveWsTimer);
     saveWsTimer = null;
     try {
@@ -883,12 +888,27 @@
   window.__mdvFlushBeforeNativeClose = async () => {
     if (nativeCloseFlushing) return;
     nativeCloseFlushing = true;
-    await flushWorkspaceStateAsync(260);
+    try {
+      const pendingSidLookups = [];
+      for (const p of termPanes.values()) {
+        if (p.claudeState !== 'none' && !p.resumedClaudeSessionId && !p.dedicatedInstabox) {
+          pendingSidLookups.push(resolveClaudeSessionIdForPane(p));
+        }
+      }
+      if (pendingSidLookups.length > 0) {
+        await Promise.race([
+          Promise.allSettled(pendingSidLookups),
+          new Promise((r) => setTimeout(r, 120))
+        ]);
+      }
+    } catch {}
+    await flushWorkspaceStateAsync(200);
+    workspaceStateFrozenForRestart = true;
     postNativeWin('force_close');
   };
 
   function scheduleSaveWorkspaceState() {
-    if (workspaceRestoring) return;
+    if (workspaceRestoring || workspaceStateFrozenForRestart) return;
     clearTimeout(saveWsTimer);
     saveWsTimer = setTimeout(() => {
       saveWsTimer = null;
@@ -3113,7 +3133,30 @@
       recoverAllTerminals({ afterWake: slept, repaint: true, clearAtlas: true });
     }
   });
+  function restoreTerminalDomFocusOnWindowActivate() {
+    if (focusZone !== 'terminal') return;
+    if (modalEl && !modalEl.hidden) return;
+    if (document.querySelector('.mdv-event-alert-backdrop, .mdv-quick-picker-backdrop')) return;
+    const ae = document.activeElement;
+    if (
+      ae &&
+      (ae.matches?.('input, textarea:not(.xterm-helper-textarea), select, [contenteditable="true"]') ||
+        ae.closest?.('.mdv-term-search'))
+    ) {
+      return;
+    }
+    const tp = activeTermPane();
+    if (tp && !tp.isHidden && tp.term?.textarea && ae !== tp.term.textarea) {
+      tp.term.focus();
+    }
+  }
+
+  window.addEventListener('blur', () => {
+    lastWindowBlurAt = Date.now();
+  });
   window.addEventListener('focus', () => {
+    lastWindowFocusAt = Date.now();
+    restoreTerminalDomFocusOnWindowActivate();
     if (document.visibilityState !== 'hidden') {
       if (isMacPlatform) {
         recoverAllTerminals({ afterWake: false, repaint: false, clearAtlas: false });
@@ -3130,6 +3173,8 @@
     recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: false });
   });
   window.__mdvOnNativeWindowRestore = (fromMinimize = false) => {
+    lastWindowFocusAt = Date.now();
+    restoreTerminalDomFocusOnWindowActivate();
     if (fromMinimize) {
       recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: true });
     } else if (!isMacPlatform) {
@@ -3737,6 +3782,59 @@
       }
     }
     return best;
+  }
+
+  function findExistingPaneForTask(task) {
+    if (!task?.id) return null;
+    const mappedId = taskTerminals.get(task.id);
+    if (mappedId) {
+      const mapped = termPanes.get(mappedId);
+      if (mapped) return mapped;
+      taskTerminals.delete(task.id);
+    }
+    const primary = pickBestPrimaryPaneForTask(task.id);
+    if (primary) {
+      taskTerminals.set(task.id, primary.id);
+      return primary;
+    }
+    const cleanCode = String(task.customId || '').trim().replace(/^#+/, '').toLowerCase();
+    for (const p of termPanes.values()) {
+      if (p.worktreeMeta?.taskId && p.worktreeMeta.taskId === task.id) {
+        taskTerminals.set(task.id, p.id);
+        return p;
+      }
+      if (cleanCode && p.taskMeta?.code) {
+        const pCode = String(p.taskMeta.code).trim().replace(/^#+/, '').toLowerCase();
+        if (pCode && pCode === cleanCode) {
+          taskTerminals.set(task.id, p.id);
+          return p;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findPristineIdleDefaultPane(targetWsl = '') {
+    if (termPanes.size !== 1) return null;
+    const onlyPane = termPanes.values().next().value;
+    if (
+      !onlyPane ||
+      onlyPane.isHidden ||
+      onlyPane.taskMeta ||
+      onlyPane.worktreeMeta ||
+      onlyPane.dedicatedInstabox ||
+      onlyPane.instabox ||
+      onlyPane.claudeState !== 'none' ||
+      onlyPane.hadUserInput ||
+      onlyPane.pendingAutoResumeClaude
+    ) {
+      return null;
+    }
+    const sameWsl =
+      !targetWsl ||
+      !onlyPane.wslDistro ||
+      onlyPane.wslDistro.toLowerCase() === String(targetWsl).toLowerCase();
+    return sameWsl ? onlyPane : null;
   }
 
   function reconcilePrimaryTaskTerminal(taskId, { preferredPaneId = '' } = {}) {
@@ -4921,13 +5019,26 @@
       clearAtlas();
       fireRedraw(0, bufferService.rows - 1);
     });
-    sub(optionsService.onOptionChange, () => {
+    sub(optionsService.onOptionChange, (key) => {
+      if (
+        key === 'cursorBlink' ||
+        key === 'cursorStyle' ||
+        key === 'cursorInactiveStyle' ||
+        key === 'cursorWidth'
+      ) {
+        syncBlinkTimer();
+        const buf = bufferService.buffer;
+        const curVp = buf.ybase + buf.y - buf.ydisp;
+        if (curVp >= 0 && curVp < bufferService.rows) {
+          renderRows(curVp, curVp);
+        }
+        return;
+      }
       updateDimensions(false);
       syncBlinkTimer();
       if (bufferService.rows > 0) {
         renderRows(0, bufferService.rows - 1);
       }
-      fireRedraw(0, bufferService.rows - 1);
     });
 
     // Disable xterm's internal IntersectionObserver pause (`_isPaused`), which frequently stays stuck `true`
@@ -4956,7 +5067,6 @@
       updateDimensions(false);
       if (bufferService.rows > 0) {
         renderRows(0, bufferService.rows - 1);
-        fireRedraw(0, bufferService.rows - 1);
       }
     };
     canvas.addEventListener('contextlost', onCanvasContextLost);
@@ -5051,7 +5161,6 @@
         updateDimensions(false);
         if (bufferService.rows > 0) {
           renderRows(0, bufferService.rows - 1);
-          fireRedraw(0, bufferService.rows - 1);
         }
         try { core.viewport?._sync?.(); } catch {}
       },
@@ -5301,7 +5410,67 @@
     }
   }
 
-  function schedulePaneClaudeSessionIdTrack(pane, delaysMs = [900, 3200]) {
+  const claimedAutoResumeSessionIds = new Set();
+
+  async function triggerAutoResumeClaudeForPane(pane, autoRes) {
+    if (!pane || pane.dedicatedInstabox || !autoRes) return;
+    let rawSid = String(autoRes.sessionId || '').trim();
+    if (rawSid && /^[A-Za-z0-9._-]+$/.test(rawSid)) {
+      claimedAutoResumeSessionIds.add(rawSid);
+      pane.resumedClaudeSessionId = rawSid;
+      pane.runShellCommand(`claude --resume "${rawSid}"`);
+    } else {
+      let resolvedSid = '';
+      try {
+        const paneCwd =
+          (!pane.instabox && !parseInstaboxUri(pane.liveCwd) && pane.liveCwd) ||
+          (!pane.instabox && pane.cwd) ||
+          '';
+        const paneWsl =
+          (!pane.instabox && pane.wslDistro) || resolveCurrentWslDistro() || undefined;
+        const knownTasks =
+          pane.taskMeta?.id && !isGoogleItemKey(pane.taskMeta.id)
+            ? [{ id: pane.taskMeta.id, code: String(pane.taskMeta.code || '').replace(/^#+/, '') }]
+            : [];
+        const res = await fetch('/api/clickup/resolve-claude-session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            isContinue: true,
+            cwd: paneCwd || undefined,
+            wslDistro: paneWsl,
+            ptySessionId: pane.id,
+            knownTasks
+          })
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          const cand = String(data?.sessionId || '').trim();
+          if (
+            data?.ok &&
+            cand &&
+            /^[A-Za-z0-9._-]+$/.test(cand) &&
+            !claimedAutoResumeSessionIds.has(cand)
+          ) {
+            resolvedSid = cand;
+          }
+        }
+      } catch {}
+      if (resolvedSid) {
+        claimedAutoResumeSessionIds.add(resolvedSid);
+        pane.resumedClaudeSessionId = resolvedSid;
+        pane.runShellCommand(`claude --resume "${resolvedSid}"`);
+      } else {
+        pane.runShellCommand('claude --continue');
+      }
+    }
+    if (!window.__mdvAutoResumeToasted) {
+      window.__mdvAutoResumeToasted = true;
+      showToast('Retomando chats de Claude…');
+    }
+  }
+
+  function schedulePaneClaudeSessionIdTrack(pane, delaysMs = [700, 2000, 4800]) {
     if (!pane || pane.dedicatedInstabox) return;
     for (const ms of delaysMs) {
       const t = setTimeout(() => {
@@ -5577,12 +5746,6 @@
               term._core?._renderService?._syncOutputHandler?.flush?.();
             } catch {}
             pane.fitTerminal(false, { repaint: true });
-            pane.refreshCanvas();
-            requestAnimationFrame(() => {
-              if (!disposed && !pane.isHidden) {
-                pane.refreshCanvas();
-              }
-            });
           }
           if (activeReplayWrites === 0 && backendShellReady && !shellReady) {
             schedulePromoteShellReady(0);
@@ -5706,6 +5869,7 @@
 
     let promoteWaitStartedAt = 0;
     let resizeSettledForConn = false;
+    let lastNonReplayOutputAt = 0;
     const schedulePromoteShellReady = (delayMs = 0) => {
       if (disposed || shellReady || !backendShellReady) return;
       clearTimeout(promoteReadyTimer);
@@ -5720,11 +5884,24 @@
 
         // Wait briefly for initial replay buffer write so xterm processes `?2004h` (bracketed paste)
         // and prompt escape codes before flushing queued pastes or commands!
+        const nowTs = Date.now();
+        const elapsedPromote = nowTs - promoteWaitStartedAt;
         const waitingReplay =
           (expectingReplayBinary || activeReplayWrites > 0 || writeQueue.length > 0) &&
-          Date.now() - promoteWaitStartedAt < 380;
+          elapsedPromote < 380;
         if (waitingReplay) {
           promoteReadyTimer = setTimeout(runCheck, 14);
+          return;
+        }
+
+        // Wait for any active shell startup / SIGWINCH prompt redraw burst to settle (< 45ms quiet)
+        if (
+          pendingInputQueue.length > 0 &&
+          lastNonReplayOutputAt > 0 &&
+          nowTs - lastNonReplayOutputAt < 45 &&
+          elapsedPromote < 520
+        ) {
+          promoteReadyTimer = setTimeout(runCheck, 35);
           return;
         }
 
@@ -5733,7 +5910,6 @@
           const prevCols = lastSentCols;
           const prevRows = lastSentRows;
           pane.fitTerminal();
-          pane.refreshCanvas();
           dimsJustChanged =
             prevCols > 0 &&
             prevRows > 0 &&
@@ -5742,7 +5918,7 @@
 
         if (dimsJustChanged && pendingInputQueue.length > 0 && !resizeSettledForConn) {
           resizeSettledForConn = true;
-          promoteReadyTimer = setTimeout(runCheck, 24);
+          promoteReadyTimer = setTimeout(runCheck, 45);
           return;
         }
 
@@ -5765,9 +5941,12 @@
       }
     };
 
+    let lastProgrammaticPasteAt = 0;
     const deliverPasteText = (text) => {
       if (!text || disposed) return;
+      lastProgrammaticPasteAt = Date.now();
       hadUserInputOnConn = true;
+      pane.hadUserInput = true;
       if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
         pane.ensureHealthyConnection({ afterWake: false });
       }
@@ -6020,6 +6199,7 @@
       taskMeta: taskMeta || null,
       worktreeMeta: worktreeMeta || null,
       worktrees: [],
+      hadUserInput: false,
       resumedClaudeSessionId: '',
       pendingAutoResumeClaude: pendingAutoResumeClaude || null,
       claudeWatchSince: 0,
@@ -6129,8 +6309,7 @@
           flushWriteQueue();
         }
         if (repaint && !pane.isHidden) {
-          pane.refreshCanvas();
-          pane.fitTerminal(afterWake);
+          pane.fitTerminal(afterWake, { repaint: true });
         }
         if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
           reconnectAttempts = 0;
@@ -6169,6 +6348,7 @@
       },
       runShellCommand(cmdLine) {
         if (!cmdLine) return;
+        pane.hadUserInput = true;
         if (!hadUserInputOnConn && startupAutoCommands.length < 4) {
           startupAutoCommands.push(cmdLine);
         }
@@ -6286,12 +6466,19 @@
           true
         );
 
-        // Guard native OS/browser paste (e.g. Ctrl+V on Windows/Linux) while the shell is still booting
-        // so xterm waits until bracketed paste (`?2004h`) and the prompt are ready!
+        // Guard native OS/browser paste:
+        // 1) Dedupe any browser-generated `paste` event right after our programmatic shortcut paste (< 80ms),
+        // 2) Queue paste while the shell is still booting until bracketed paste (`?2004h`) and prompt are ready!
         wrapEl.addEventListener(
           'paste',
           (ev) => {
-            if (disposed || shellReady) return;
+            if (disposed) return;
+            if (Date.now() - lastProgrammaticPasteAt < 80) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              return;
+            }
+            if (shellReady) return;
             const pasted = ev.clipboardData?.getData('text/plain');
             if (pasted) {
               ev.preventDefault();
@@ -6506,16 +6693,56 @@
             if (ev.code === 'KeyW' || kLow === 'w' || ev.code === 'KeyX' || kLow === 'x') {
               return false;
             }
-            if (ev.code === 'KeyC' && term.hasSelection()) {
+            if ((ev.code === 'KeyC' || kLow === 'c') && term.hasSelection()) {
               if (ev.type === 'keydown') {
+                ev.preventDefault();
+                ev.stopPropagation();
                 copyTextToClipboard(term.getSelection());
               }
               return false;
             }
-            if (ev.code === 'KeyV') {
+            if (ev.code === 'KeyV' || kLow === 'v') {
               if (ev.type === 'keydown') {
+                ev.preventDefault();
+                ev.stopPropagation();
                 readTextFromClipboard().then((txt) => {
                   if (txt && !disposed) deliverPasteText(txt);
+                });
+              }
+              return false;
+            }
+          }
+          // Windows `Win+V` (Clipboard History) & standard Windows `Ctrl+V` paste:
+          // `Win+V` closes its flyout, restores focus to `mdv`, and injects `Ctrl+V` (without Shift),
+          // which xterm.js otherwise swallows as raw ASCII 0x16 (`^V`) + `preventDefault()`.
+          // Inside Vim/Neovim alternate screen, keep keyboard `Ctrl+V` as Visual Block (`\x16`) UNLESS
+          // focus just returned from `Win+V` (< 950ms). Outside alternate screen, paste clipboard text
+          // or fall back to `\x16` when clipboard holds an image (preserving Claude Code image paste!).
+          if (
+            isWindowsPlatform &&
+            ev.ctrlKey &&
+            !ev.shiftKey &&
+            !ev.altKey &&
+            !ev.metaKey &&
+            !isAltGraph &&
+            (ev.code === 'KeyV' || kLow === 'v')
+          ) {
+            const inAlt = term.buffer?.active?.type === 'alternate';
+            const now = Date.now();
+            const justReturnedFromFlyout =
+              now - lastWindowFocusAt < 950 ||
+              (lastWindowBlurAt > 0 && now - lastWindowBlurAt < 1200);
+            if (!inAlt || justReturnedFromFlyout) {
+              if (ev.type === 'keydown') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                readTextFromClipboard().then((txt) => {
+                  if (disposed) return;
+                  if (txt) {
+                    deliverPasteText(txt);
+                  } else if (!justReturnedFromFlyout) {
+                    deliverUserKeystroke('\x16');
+                  }
                 });
               }
               return false;
@@ -6568,9 +6795,10 @@
           backendShellReady = false;
           promoteWaitStartedAt = 0;
           resizeSettledForConn = false;
+          lastNonReplayOutputAt = 0;
           expectingReplayBinary = false;
-          lastSentCols = 0;
-          lastSentRows = 0;
+          lastSentCols = term.cols;
+          lastSentRows = term.rows;
           connectedAt = Date.now();
           hadUserInputOnConn = false;
           clearTimeout(readyTimer);
@@ -6611,7 +6839,14 @@
           let taskMentionScanTimer = null;
           const isInAltScreen = () => term?.buffer?.active?.type === 'alternate';
           const scheduleIbxBufferScan = (delayMs = 240) => {
-            if (pane.dedicatedInstabox || ibxScanTimer || isInAltScreen()) return;
+            if (
+              pane.dedicatedInstabox ||
+              (pane.claudeState !== 'none' && !pane.instabox) ||
+              ibxScanTimer ||
+              isInAltScreen()
+            ) {
+              return;
+            }
             ibxScanTimer = setTimeout(() => {
               ibxScanTimer = null;
               if (!disposed && mySeq === connectSeq && !isInAltScreen()) {
@@ -6640,6 +6875,9 @@
             if (ev.data instanceof ArrayBuffer) {
               const isReplay = expectingReplayBinary;
               expectingReplayBinary = false;
+              if (!isReplay) {
+                lastNonReplayOutputAt = Date.now();
+              }
               enqueuePtyOutput(ev.data, isReplay);
               if (!isInAltScreen()) {
                 scheduleIbxBufferScan(240);
@@ -6698,17 +6936,7 @@
                     const autoRes = pane.pendingAutoResumeClaude;
                     pane.pendingAutoResumeClaude = null;
                     if (!msg.reattached && !isReconnect && !pane.dedicatedInstabox) {
-                      const rawSid = String(autoRes.sessionId || '').trim();
-                      if (rawSid && /^[A-Za-z0-9._-]+$/.test(rawSid)) {
-                        pane.resumedClaudeSessionId = rawSid;
-                        pane.runShellCommand(`claude --resume "${rawSid}"`);
-                      } else {
-                        pane.runShellCommand('claude --continue');
-                      }
-                      if (!window.__mdvAutoResumeToasted) {
-                        window.__mdvAutoResumeToasted = true;
-                        showToast('Retomando chats de Claude…');
-                      }
+                      triggerAutoResumeClaudeForPane(pane, autoRes);
                     }
                   }
                   if (msg.reattached || msg.shellReady) {
@@ -6718,8 +6946,9 @@
                     if (!pane.isHidden) {
                       requestAnimationFrame(() => {
                         if (disposed || mySeq !== connectSeq) return;
-                        pane.fitTerminal(Boolean(msg.reattached || isReconnect));
-                        pane.refreshCanvas();
+                        pane.fitTerminal(Boolean(msg.reattached || isReconnect), {
+                          repaint: !msg.hasReplay
+                        });
                         schedulePromoteShellReady(0);
                       });
                     } else {
@@ -6729,7 +6958,6 @@
                     requestAnimationFrame(() => {
                       if (disposed || mySeq !== connectSeq) return;
                       pane.fitTerminal(true);
-                      pane.refreshCanvas();
                     });
                   }
                 } else if (msg.type === 'shell_ready') {
@@ -6746,6 +6974,12 @@
                     pane.refreshCanvas();
                   }
                 } else if (msg.type === 'claude_state') {
+                  if (
+                    msg.state === 'none' &&
+                    (workspaceStateFrozenForRestart || isInstallingUpdate || nativeCloseFlushing)
+                  ) {
+                    return;
+                  }
                   setPaneClaudeState(pane, msg.state);
                 } else if (msg.type === 'cwd') {
                   if (msg.cwd) {
@@ -6754,24 +6988,11 @@
                       remotePath: msg.remotePath
                     });
                   }
-                  if (pane.pendingAutoResumeClaude) {
-                    const autoRes = pane.pendingAutoResumeClaude;
-                    pane.pendingAutoResumeClaude = null;
-                    if (!msg.reattached && !isReconnect && !pane.dedicatedInstabox) {
-                      const rawSid = String(autoRes.sessionId || '').trim();
-                      if (rawSid && /^[A-Za-z0-9._-]+$/.test(rawSid)) {
-                        pane.resumedClaudeSessionId = rawSid;
-                        pane.runShellCommand(`claude --resume "${rawSid}"`);
-                      } else {
-                        pane.runShellCommand('claude --continue');
-                      }
-                      if (!window.__mdvAutoResumeToasted) {
-                        window.__mdvAutoResumeToasted = true;
-                        showToast('Retomando chats de Claude…');
-                      }
-                    }
-                  }
                 } else if (msg.type === 'exit') {
+                  if (workspaceStateFrozenForRestart || isInstallingUpdate || nativeCloseFlushing) {
+                    intentionalExit = true;
+                    return;
+                  }
                   // Guard against instant startup failure (e.g. deleted worktree CWD passed to `wsl.exe --cd`):
                   // retry automatically in safe Home (~) instead of closing the ClickUp/split terminal!
                   const diedOnLaunch =
@@ -6876,10 +7097,8 @@
               loadedTermFontKeys.add(fontKeySnapshot);
               if (disposed || pane.isHidden) return;
               try {
-                term._core?._charSizeService?.measure?.();
                 term.clearTextureAtlas?.();
-                pane.fitTerminal();
-                pane.refreshCanvas();
+                pane.fitTerminal(false, { repaint: true });
               } catch {}
             });
           } else {
@@ -6901,6 +7120,7 @@
             return;
           }
           hadUserInputOnConn = true;
+          pane.hadUserInput = true;
           if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
             pane.ensureHealthyConnection({ afterWake: false });
           }
@@ -7027,9 +7247,6 @@
           resizeRaf = requestAnimationFrame(() => {
             resizeRaf = 0;
             pane.fitTerminal(false, { repaint: recoveredFromCollapse });
-            if (recoveredFromCollapse) {
-              pane.refreshCanvas();
-            }
           });
         });
         resizeObserver.observe(wrapEl);
@@ -7360,34 +7577,21 @@
     updateZoneCounts();
     setFocusZone('terminal', pane.id, false);
     try {
-      pane.term?._core?._charSizeService?.measure?.();
       pane.term?.clearTextureAtlas?.();
     } catch {}
-    fitAllTerminals(false, { repaint: true });
-    pane.fitTerminal(true, { repaint: true });
-    pane.refreshCanvas?.();
     if (wasHidden) {
       pane.setOutputPaused?.(false);
     }
-    pane.ensureHealthyConnection?.({ afterWake: true, forceSync: false });
+    pane.ensureHealthyConnection?.({ afterWake: true, forceSync: false, repaint: false });
     requestAnimationFrame(() => {
       if (pane.isHidden) return;
       fitAllTerminals(false, { repaint: true });
       pane.fitTerminal(true, { repaint: true });
-      pane.refreshCanvas?.();
       setTimeout(() => {
         if (!pane.isHidden) {
           fitAllTerminals(false, { repaint: true });
-          pane.fitTerminal(false, { repaint: true });
-          pane.refreshCanvas?.();
         }
-      }, 65);
-      setTimeout(() => {
-        if (!pane.isHidden) {
-          pane.fitTerminal(false, { repaint: true });
-          pane.refreshCanvas?.();
-        }
-      }, 200);
+      }, 90);
     });
     syncTaskCardAfterTermChange(pane.taskMeta?.id);
     scheduleSaveWorkspaceState();
@@ -7404,13 +7608,9 @@
     setFocusZone('terminal', newPane.id, false);
     requestAnimationFrame(() => {
       fitAllTerminals(false, { repaint: true });
-      newPane.fitTerminal(true, { repaint: true });
-      newPane.refreshCanvas?.();
       setTimeout(() => {
         if (!newPane.isHidden) {
           fitAllTerminals(false, { repaint: true });
-          newPane.fitTerminal(false, { repaint: true });
-          newPane.refreshCanvas?.();
         }
       }, 90);
     });
@@ -7699,13 +7899,20 @@
     const safeCode = closeCode.replace(/(["\\$`])/g, '\\$1');
     const claudeCmd = `claude "/close-task ${safeCode}"`;
 
-    const existingPaneId = taskTerminals.get(task.id);
-    const existingPane = existingPaneId ? termPanes.get(existingPaneId) : null;
+    const existingPane = findExistingPaneForTask(task);
 
     if (!existingPane) {
-      if (existingPaneId) taskTerminals.delete(task.id);
       const code = task.customId || `#${task.id}`;
       const spec = resolveTaskTerminalSpawnSpec();
+      const pristinePane = findPristineIdleDefaultPane(spec.wslDistro);
+      if (pristinePane) {
+        associateExistingPaneWithTask(pristinePane, task);
+        setFocusZone('terminal', pristinePane.id, false);
+        pristinePane.runShellCommand(claudeCmd);
+        scheduleRefreshTaskWorktrees(250);
+        showToast(`Claude: /close-task ${closeCode}`);
+        return;
+      }
       const newPane = createTerminalPane({
         cwd: spec.cwd,
         wslDistro: spec.wslDistro,
@@ -7736,7 +7943,6 @@
       setFocusZone('terminal', existingPane.id, false);
       requestAnimationFrame(() => {
         fitAllTerminals(false, { repaint: true });
-        existingPane.refreshCanvas?.();
       });
     }
     existingPane.runShellCommand(claudeCmd);
@@ -7745,31 +7951,38 @@
 
   async function toggleTaskTerminal(task) {
     if (!task?.id) return;
-    const existingPaneId = taskTerminals.get(task.id);
-    const existingPane = existingPaneId ? termPanes.get(existingPaneId) : null;
+    const existingPane = findExistingPaneForTask(task);
 
     if (!existingPane) {
-      if (existingPaneId) taskTerminals.delete(task.id);
       const code = task.customId || `#${task.id}`;
       const spec = resolveTaskTerminalSpawnSpec();
-      const newPane = createTerminalPane({
-        cwd: spec.cwd,
-        wslDistro: spec.wslDistro,
-        taskMeta: {
-          id: task.id,
-          code,
-          name: task.name || code,
-          url: task.url || '',
-          status: task.status || '',
-          statusColor: task.statusColor || ''
-        }
-      });
-      taskTerminals.set(task.id, newPane.id);
-      cuState.pinnedTasks.set(task.id, task);
-      mountAndBootTaskPane(newPane, '');
-      syncTaskCardAfterTermChange(task.id);
-      scheduleSaveWorkspaceState();
-      scheduleRefreshTaskWorktrees(25, { force: true });
+      const pristinePane = findPristineIdleDefaultPane(spec.wslDistro);
+      let targetPane = pristinePane;
+      if (pristinePane) {
+        associateExistingPaneWithTask(pristinePane, task);
+        setFocusZone('terminal', pristinePane.id, false);
+        scheduleRefreshTaskWorktrees(25, { force: true });
+      } else {
+        targetPane = createTerminalPane({
+          cwd: spec.cwd,
+          wslDistro: spec.wslDistro,
+          taskMeta: {
+            id: task.id,
+            code,
+            name: task.name || code,
+            url: task.url || '',
+            status: task.status || '',
+            statusColor: task.statusColor || ''
+          }
+        });
+        taskTerminals.set(task.id, targetPane.id);
+        cuState.pinnedTasks.set(task.id, task);
+        mountAndBootTaskPane(targetPane, '');
+        syncTaskCardAfterTermChange(task.id);
+        scheduleSaveWorkspaceState();
+        scheduleRefreshTaskWorktrees(25, { force: true });
+      }
+      targetPane._preparingContext = true;
       showToast(`Claude · Tarea ${code}`);
 
       try {
@@ -7778,19 +7991,26 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             task,
-            wslDistro: newPane.wslDistro || '',
-            isInstabox: Boolean(newPane.instabox)
+            wslDistro: targetPane.wslDistro || '',
+            isInstabox: Boolean(targetPane.instabox)
           })
         });
         const prepData = await prepRes.json().catch(() => ({}));
         if (prepRes.ok && prepData?.shellCommand) {
-          newPane.runShellCommand(prepData.shellCommand);
+          targetPane.runShellCommand(prepData.shellCommand);
         } else {
-          newPane.runShellCommand('claude');
+          targetPane.runShellCommand('claude');
         }
       } catch {
-        newPane.runShellCommand('claude');
+        targetPane.runShellCommand('claude');
+      } finally {
+        targetPane._preparingContext = false;
       }
+      return;
+    }
+
+    if (existingPane._preparingContext) {
+      setFocusZone('terminal', existingPane.id, false);
       return;
     }
 
@@ -7803,7 +8023,6 @@
       setFocusZone('terminal', existingPane.id, false);
       requestAnimationFrame(() => {
         fitAllTerminals(false, { repaint: true });
-        existingPane.refreshCanvas?.();
       });
       showToast(`Terminal activa: ${existingPane.taskMeta?.code || task.customId || task.id}`);
     } else {
@@ -7837,8 +8056,7 @@
       setFocusZone('terminal', tp.id, false);
       requestAnimationFrame(() => {
         fitAllTerminals(false, { repaint: true });
-        tp.fitTerminal(true, { repaint: true });
-        tp.refreshCanvas?.();
+        tp.fitTerminal(true);
       });
       scheduleSaveWorkspaceState();
       return tp;
@@ -7881,8 +8099,7 @@
     setFocusZone('terminal', newPane.id, false);
     requestAnimationFrame(() => {
       fitAllTerminals(false, { repaint: true });
-      newPane.fitTerminal(true, { repaint: true });
-      newPane.refreshCanvas?.();
+      newPane.fitTerminal(true);
     });
     scheduleSaveWorkspaceState();
     showToast(
@@ -7998,7 +8215,6 @@
     else movePaneToZoneEdge(pane, dir);
     requestAnimationFrame(() => {
       fitAllTerminals(false, { repaint: true });
-      pane.refreshCanvas?.();
       if (pane.kind === 'markdown') pane.scroller.scrollTop = scrollTop;
     });
     setTimeout(() => fitAllTerminals(false, { repaint: true }), 90);
@@ -11619,6 +11835,15 @@
       if (data.file) {
         st.file = data.file;
         st.cursor = data.cursor;
+        if (!pane.resumedClaudeSessionId && pane.claudeState !== 'none') {
+          const sidM = String(data.file).match(
+            /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
+          );
+          if (sidM) {
+            pane.resumedClaudeSessionId = sidM[1];
+            scheduleSaveWorkspaceState();
+          }
+        }
       }
       const events = Array.isArray(data.events) ? data.events : [];
       for (const ev of events) {
@@ -13364,6 +13589,17 @@
     }
   }
 
+  function isEphemeralClaudeCwd(rawPath) {
+    const norm = String(rawPath || '').trim().replace(/\\/g, '/').toLowerCase();
+    if (!norm) return false;
+    return (
+      norm.includes('/.claude-empty-') ||
+      norm.startsWith('.claude-empty-') ||
+      norm.includes('/.claude/shell-snapshots') ||
+      norm.includes('/claude-empty-')
+    );
+  }
+
   function resumeTaskClaudeSession(task, session) {
     if (!task?.id || !session?.sessionId) return;
     const rawSid = String(session.sessionId).trim();
@@ -13375,7 +13611,9 @@
 
     const code = task.customId || `#${task.id}`;
     const fallbackSpec = resolveTaskTerminalSpawnSpec();
-    const targetCwd = session.cwd || fallbackSpec.cwd;
+    const cleanSessionCwd =
+      session.cwd && !isEphemeralClaudeCwd(session.cwd) ? String(session.cwd).trim() : '';
+    const targetCwd = cleanSessionCwd || fallbackSpec.cwd;
     const targetWsl = session.wslDistro || fallbackSpec.wslDistro;
     const resumeCmd = `claude --resume "${rawSid}"`;
 
@@ -13395,7 +13633,6 @@
           setFocusZone('terminal', p.id, false);
           requestAnimationFrame(() => {
             fitAllTerminals(false, { repaint: true });
-            p.refreshCanvas?.();
           });
         }
         syncTaskCardAfterTermChange(task.id);
@@ -13405,17 +13642,16 @@
       }
     }
 
-    // 2. If the task's primary terminal is completely idle at a compatible local/WSL shell prompt, reuse it cleanly!
-    const existingPrimaryId = taskTerminals.get(task.id);
-    const existingPane = existingPrimaryId ? termPanes.get(existingPrimaryId) : null;
+    // 2. If the task's primary terminal is idle at a compatible local/WSL shell prompt, reuse it cleanly!
+    const existingPane = findExistingPaneForTask(task);
     const sameWsl =
       !targetWsl ||
       !existingPane?.wslDistro ||
       existingPane.wslDistro.toLowerCase() === targetWsl.toLowerCase();
     const sameCwd =
-      !session.cwd ||
+      !cleanSessionCwd ||
       normalizeComparablePath(existingPane?.liveCwd || existingPane?.cwd) ===
-        normalizeComparablePath(session.cwd);
+        normalizeComparablePath(cleanSessionCwd);
 
     if (
       existingPane &&
@@ -13423,8 +13659,7 @@
       !existingPane.dedicatedInstabox &&
       !existingPane.instabox &&
       existingPane.claudeState === 'none' &&
-      sameWsl &&
-      sameCwd
+      sameWsl
     ) {
       existingPane.resumedClaudeSessionId = rawSid;
       cuState.pinnedTasks.set(task.id, task);
@@ -13437,11 +13672,37 @@
         setFocusZone('terminal', existingPane.id, false);
         requestAnimationFrame(() => {
           fitAllTerminals(false, { repaint: true });
-          existingPane.refreshCanvas?.();
         });
       }
-      existingPane.runShellCommand(resumeCmd);
+      if (!sameCwd && cleanSessionCwd && !cleanSessionCwd.startsWith('\\\\')) {
+        const quotedDir = `'${cleanSessionCwd.replace(/'/g, `'\\''`)}'`;
+        existingPane.runShellCommand(`cd -- ${quotedDir} && ${resumeCmd}`);
+      } else {
+        existingPane.runShellCommand(resumeCmd);
+      }
       syncTaskCardAfterTermChange(task.id);
+      scheduleSaveWorkspaceState();
+      scheduleRefreshTaskWorktrees(25, { force: true });
+      showToast(`Claude --resume: ${session.title || rawSid.slice(0, 8)}`);
+      return;
+    }
+
+    // 2b. If there is only a single untouched default shell terminal open, reuse it instead of splitting!
+    const pristinePane = findPristineIdleDefaultPane(targetWsl);
+    if (pristinePane) {
+      associateExistingPaneWithTask(pristinePane, task);
+      pristinePane.resumedClaudeSessionId = rawSid;
+      setFocusZone('terminal', pristinePane.id, false);
+      const pristineSameCwd =
+        !cleanSessionCwd ||
+        normalizeComparablePath(pristinePane.liveCwd || pristinePane.cwd) ===
+          normalizeComparablePath(cleanSessionCwd);
+      if (!pristineSameCwd && cleanSessionCwd && !cleanSessionCwd.startsWith('\\\\')) {
+        const quotedDir = `'${cleanSessionCwd.replace(/'/g, `'\\''`)}'`;
+        pristinePane.runShellCommand(`cd -- ${quotedDir} && ${resumeCmd}`);
+      } else {
+        pristinePane.runShellCommand(resumeCmd);
+      }
       scheduleSaveWorkspaceState();
       scheduleRefreshTaskWorktrees(25, { force: true });
       showToast(`Claude --resume: ${session.title || rawSid.slice(0, 8)}`);
@@ -13451,7 +13712,7 @@
     // 3. Otherwise open a new terminal for the restored chat and promote it as the task's primary terminal!
     const newPane = createTerminalPane({
       cwd: targetCwd,
-      explicitCwd: Boolean(session.cwd),
+      explicitCwd: Boolean(cleanSessionCwd),
       wslDistro: targetWsl,
       taskMeta: {
         id: task.id,
@@ -14917,7 +15178,6 @@
       setFocusZone('terminal', existingPane.id, false);
       requestAnimationFrame(() => {
         fitAllTerminals(false, { repaint: true });
-        existingPane.refreshCanvas?.();
       });
     } else {
       hideTerminalPane(existingPane.id);
@@ -15584,7 +15844,6 @@
       setFocusZone('terminal', existingPane.id, false);
       requestAnimationFrame(() => {
         fitAllTerminals(false, { repaint: true });
-        existingPane.refreshCanvas?.();
       });
     } else {
       hideTerminalPane(existingPane.id);
@@ -16796,8 +17055,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildWorkspaceStateSnapshot())
       });
+      workspaceStateFrozenForRestart = true;
     } catch {}
 
+    let updateBinaryInstalled = false;
     try {
       const res = await fetch('/api/update/install', {
         method: 'POST',
@@ -16811,10 +17072,12 @@
 
       if (data.alreadyUpToDate) {
         isInstallingUpdate = false;
+        workspaceStateFrozenForRestart = false;
         modalEl.hidden = true;
         showToast(`✓ Ya estás en mdv v${data.newVersion}`);
         return;
       }
+      updateBinaryInstalled = true;
 
       if (statusTextEl) {
         statusTextEl.textContent = `✓ Binario v${data.newVersion || info.latestVersion} instalado — Reiniciando servidor...`;
@@ -16886,6 +17149,9 @@
       );
     } catch (err) {
       isInstallingUpdate = false;
+      if (!updateBinaryInstalled) {
+        workspaceStateFrozenForRestart = false;
+      }
       if (laterBtn) laterBtn.disabled = false;
       if (nowBtn) {
         nowBtn.disabled = false;

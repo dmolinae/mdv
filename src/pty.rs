@@ -2091,14 +2091,20 @@ impl PtySession {
             {
                 false
             } else {
+                let quiet_dur = now.duration_since(tr.last_raw_chunk_at);
                 tr.saw_visible_prompt_end
                     || (tr.saw_any_prompt
-                        && now.duration_since(tr.last_prompt_seen_at) >= Duration::from_millis(85)
-                        && now.duration_since(tr.last_raw_chunk_at) >= Duration::from_millis(85))
+                        && tr.saw_printable_output
+                        && now.duration_since(tr.last_prompt_seen_at) >= Duration::from_millis(140)
+                        && quiet_dur >= Duration::from_millis(140))
+                    || (tr.saw_any_prompt
+                        && age >= Duration::from_millis(650)
+                        && now.duration_since(tr.last_prompt_seen_at) >= Duration::from_millis(450)
+                        && quiet_dur >= Duration::from_millis(450))
                     || (tr.saw_printable_output
                         && has_child_proc != Some(true)
-                        && age >= Duration::from_millis(350)
-                        && now.duration_since(tr.last_raw_chunk_at) >= Duration::from_millis(480))
+                        && age >= Duration::from_millis(400)
+                        && quiet_dur >= Duration::from_millis(480))
                     || (has_child_proc != Some(true) && age >= Duration::from_millis(3200))
                     || age >= Duration::from_millis(4500)
             }
@@ -6201,14 +6207,22 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
         assert!(!tr.saw_visible_prompt_end);
 
         // 2. Oh-My-Zsh `precmd` emits `OSC 2;user@host:~/code` BEFORE `agnoster`/`p10k` finishes rendering prompt:
-        let t1 = t0 + Duration::from_millis(400);
+        let t1 = t0 + Duration::from_millis(200);
         tr.ingest_output(b"\x1b]2;daniel@WIN11-PC:~/code\x07", t1);
         assert!(tr.saw_any_prompt);
+        assert!(!tr.saw_printable_output);
         assert!(!tr.saw_visible_prompt_end);
 
+        // Even if `git status` inside `PROMPT` runs silently for 150ms after `precmd` OSC,
+        // `saw_printable_output` is still false so we do NOT prematurely treat the shell as ready!
+        let quiet_150 = (t1 + Duration::from_millis(150)).duration_since(tr.last_raw_chunk_at);
+        assert!(quiet_150 >= Duration::from_millis(140));
+        assert!(!tr.saw_printable_output && !tr.saw_visible_prompt_end);
+
         // 3. Visible resting prompt arrives (`➜  code `) -> `saw_visible_prompt_end` becomes true immediately!
-        let t2 = t1 + Duration::from_millis(35);
+        let t2 = t1 + Duration::from_millis(185);
         tr.ingest_output("\x1b[32m\u{279c}\x1b[0m  code ".as_bytes(), t2);
+        assert!(tr.saw_printable_output);
         assert!(tr.saw_visible_prompt_end);
 
         // 4. Retarget marker `__mdv_rt__` resets readiness cleanly and strips from replay history:

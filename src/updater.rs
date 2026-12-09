@@ -495,6 +495,7 @@ fn update_hkcu_uninstall_version(clean_ver: &str) {
 fn spawn_deferred_staged_binary(
     staged_exe: &Path,
     target_exe: &Path,
+    launch_ws_dir: &Path,
     reopen_target: Option<&str>,
 ) {
     crate::win_app::allow_foreground_activation(None);
@@ -503,6 +504,8 @@ fn spawn_deferred_staged_binary(
     cmd.current_dir(std::env::temp_dir())
         .arg("--apply-staged-update")
         .arg(target_exe)
+        .arg("--workspace")
+        .arg(launch_ws_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(target) = reopen_target.filter(|s| !s.trim().is_empty()) {
@@ -514,7 +517,11 @@ fn spawn_deferred_staged_binary(
 }
 
 #[cfg(windows)]
-pub fn apply_staged_windows_update(target_exe_raw: &str, reopen_target: Option<&str>) {
+pub fn apply_staged_windows_update(
+    target_exe_raw: &str,
+    reopen_target: Option<&str>,
+    launch_ws_raw: Option<&str>,
+) {
     let target_exe = PathBuf::from(target_exe_raw.trim());
     let Ok(staged_self) = std::env::current_exe() else {
         return;
@@ -544,13 +551,18 @@ pub fn apply_staged_windows_update(target_exe_raw: &str, reopen_target: Option<&
 
     if let Some(reopen) = reopen_target.filter(|s| !s.trim().is_empty()) {
         crate::win_app::allow_foreground_activation(None);
-        let safe_cwd = dirs::home_dir()
-            .filter(|p| p.is_dir())
+        let safe_cwd = launch_ws_raw
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir() && !p.to_string_lossy().starts_with(r"\\"))
+            .or_else(|| dirs::home_dir().filter(|p| p.is_dir()))
             .unwrap_or_else(std::env::temp_dir);
         let mut launch = Command::new(&target_exe);
         configure_hidden_cmd(&mut launch);
+        launch.current_dir(safe_cwd);
+        if let Some(ws) = launch_ws_raw.filter(|s| !s.trim().is_empty()) {
+            launch.arg("--workspace").arg(ws);
+        }
         launch
-            .current_dir(safe_cwd)
             .arg("--")
             .arg(reopen)
             .stdout(Stdio::null())
@@ -835,7 +847,10 @@ pub(crate) fn spawn_hot_restart_server(
         .stderr(Stdio::null());
 
     if reopen_window || port == 0 {
-        cmd.arg("--").arg(target_uri_or_path);
+        cmd.arg("--workspace")
+            .arg(launch_ws_dir)
+            .arg("--")
+            .arg(target_uri_or_path);
     } else {
         cmd.arg("--workspace")
             .arg(launch_ws_dir)
@@ -1006,6 +1021,7 @@ pub async fn api_update_install_handler(
                 spawn_deferred_staged_binary(
                     &staged_exe,
                     &target_exe,
+                    &launch_ws_dir,
                     Some(&target_uri_or_path),
                 );
             }

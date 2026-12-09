@@ -1056,7 +1056,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.41.5" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.41.6" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1588,7 +1588,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.41.5"></script>
+  <script src="/assets/app.js?v=2.41.6"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -4151,7 +4151,11 @@ fn main() {
 
     #[cfg(windows)]
     if let Some(ref target_exe) = cli.apply_staged_update {
-        updater::apply_staged_windows_update(target_exe, cli.target.as_deref());
+        updater::apply_staged_windows_update(
+            target_exe,
+            cli.target.as_deref(),
+            cli.workspace.as_deref(),
+        );
         return;
     }
     #[cfg(not(windows))]

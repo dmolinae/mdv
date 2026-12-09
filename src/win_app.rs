@@ -309,6 +309,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
 
     window.set_visible(true);
     window.set_focus();
+    let _ = webview.focus();
 
     let mut webview_opt = Some(webview);
     let mut last_max = window.is_maximized();
@@ -353,6 +354,9 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                 was_minimized = is_min;
                 if !is_min {
                     if let Some(ref wv) = webview_opt {
+                        // Move Win32 keyboard focus directly into WebView2's child HWND immediately so
+                        // `Win+V` (Windows Clipboard History) and `Win+.` synthesized keystrokes reach xterm/inputs!
+                        let _ = wv.focus();
                         let js = if from_min {
                             "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(true);"
                         } else {
