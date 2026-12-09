@@ -495,7 +495,7 @@ fn update_hkcu_uninstall_version(clean_ver: &str) {
 fn spawn_deferred_staged_binary(
     staged_exe: &Path,
     target_exe: &Path,
-    launch_ws_dir: &Path,
+    launch_ws_dir: Option<&Path>,
     reopen_target: Option<&str>,
 ) {
     crate::win_app::allow_foreground_activation(None);
@@ -503,11 +503,11 @@ fn spawn_deferred_staged_binary(
     configure_hidden_cmd(&mut cmd);
     cmd.current_dir(std::env::temp_dir())
         .arg("--apply-staged-update")
-        .arg(target_exe)
-        .arg("--workspace")
-        .arg(launch_ws_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .arg(target_exe);
+    if let Some(ws) = launch_ws_dir {
+        cmd.arg("--workspace").arg(ws);
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(target) = reopen_target.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--").arg(target);
     }
@@ -1021,7 +1021,7 @@ pub async fn api_update_install_handler(
                 spawn_deferred_staged_binary(
                     &staged_exe,
                     &target_exe,
-                    &launch_ws_dir,
+                    Some(&launch_ws_dir),
                     Some(&target_uri_or_path),
                 );
             }
@@ -1081,7 +1081,7 @@ pub fn run_cli_self_update() -> ! {
             staged_exe,
             target_exe,
         }) => {
-            spawn_deferred_staged_binary(&staged_exe, &target_exe, None);
+            spawn_deferred_staged_binary(&staged_exe, &target_exe, None, None);
             println!("✓ Aplicando actualización a mdv v{}...", info.latest_version);
             std::process::exit(0);
         }
