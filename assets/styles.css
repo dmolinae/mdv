@@ -2820,12 +2820,211 @@ html, body {
   --mdv-side-width: 46vw;
 }
 
-/* Left / Main Principal Zone: WSL Terminals */
-.mdv-term-zone {
+/* Left / Main Principal Column: Workspace Tabs + WSL Terminals */
+.mdv-term-column {
   flex: 1 1 0%;
   min-width: 280px;
   min-height: 0;
   height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-code);
+}
+
+.mdv-term-tabbar {
+  flex: 0 0 auto;
+  min-height: calc(30px * var(--ui-scale, 1));
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 3px 6px 0;
+  background: var(--bg-app);
+  border-bottom: 1px solid var(--border-subtle);
+  user-select: none;
+  overflow: hidden;
+}
+
+.mdv-term-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.mdv-term-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.mdv-term-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: calc(26px * var(--ui-scale, 1));
+  max-width: 220px;
+  min-width: 78px;
+  padding: 0 6px 0 10px;
+  border-radius: 7px 7px 0 0;
+  border: 1px solid transparent;
+  border-bottom: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 560;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.13s, color 0.13s, border-color 0.13s;
+}
+
+.mdv-term-tab:hover {
+  background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
+  color: var(--text-heading);
+}
+
+.mdv-term-tab.is-active {
+  background: var(--bg-code);
+  color: var(--text-heading);
+  border-color: var(--border-subtle);
+  font-weight: 650;
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+.mdv-term-tab-ind {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: none;
+}
+
+.mdv-term-tab.is-claude-working .mdv-term-tab-ind {
+  display: inline-block;
+  background: #38bdf8;
+  box-shadow: 0 0 6px #38bdf8;
+  animation: mdvClaudePulse 1s ease-in-out infinite;
+}
+
+.mdv-term-tab.is-claude-waiting .mdv-term-tab-ind {
+  display: inline-block;
+  background: #fbbf24;
+  box-shadow: 0 0 6px #fbbf24;
+}
+
+.mdv-term-tab.is-bg-done .mdv-term-tab-ind {
+  display: inline-block;
+  background: #34d399;
+  box-shadow: 0 0 6px #34d399;
+}
+
+.mdv-term-tab-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.mdv-term-tab-count {
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 0 5px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-elevated) 85%, transparent);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.mdv-term-tab-input {
+  width: 118px;
+  max-width: 165px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--accent);
+  background: var(--bg-elevated);
+  color: var(--text-heading);
+  font: inherit;
+  font-size: 0.75rem;
+  outline: none;
+}
+
+.mdv-term-tab-close {
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.68rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.58;
+  flex-shrink: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+
+.mdv-term-tab:hover .mdv-term-tab-close,
+.mdv-term-tab.is-active .mdv-term-tab-close {
+  opacity: 0.9;
+}
+
+.mdv-term-tab-close:hover {
+  opacity: 1 !important;
+  background: rgba(239, 68, 68, 0.16);
+  color: #ef4444;
+}
+
+.mdv-term-tabbar[data-tab-count="1"] .mdv-term-tab-close {
+  display: none;
+}
+
+.mdv-term-tab-add {
+  width: calc(24px * var(--ui-scale, 1));
+  height: calc(23px * var(--ui-scale, 1));
+  align-self: center;
+  margin-left: 2px;
+  margin-bottom: 2px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.96rem;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.13s, color 0.13s, border-color 0.13s;
+}
+
+.mdv-term-tab-add:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-subtle);
+  color: var(--text-heading);
+}
+
+.mdv-term-zone {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
   display: flex;
   overflow: hidden;
   background: var(--bg-code);
@@ -7086,4 +7285,267 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
 @keyframes mdv-alert-blink {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.25; }
+}
+
+/* ============================================================================
+   ClickUp Task Card Tags & Space Tag Picker Popover
+   ============================================================================ */
+.mdv-cu-tags-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mdv-cu-tag-chip {
+  --cu-tag-color: #64748b;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 185px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 0.68rem;
+  font-weight: 650;
+  line-height: 1;
+  background: color-mix(in srgb, var(--cu-tag-color) 18%, var(--bg-elevated));
+  color: color-mix(in srgb, var(--cu-tag-color) 82%, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--cu-tag-color) 45%, transparent);
+  white-space: nowrap;
+}
+
+[data-theme="light"] .mdv-cu-tag-chip {
+  background: color-mix(in srgb, var(--cu-tag-color) 15%, #ffffff);
+  color: color-mix(in srgb, var(--cu-tag-color) 85%, #0f172a);
+  border-color: color-mix(in srgb, var(--cu-tag-color) 42%, transparent);
+}
+
+.mdv-cu-tag-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--cu-tag-color);
+  flex-shrink: 0;
+}
+
+.mdv-cu-tag-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mdv-cu-tag-remove {
+  width: 14px;
+  height: 14px;
+  margin-right: -2px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.62;
+  font-size: 0.72rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.12s, background 0.12s;
+}
+
+.mdv-cu-tag-remove:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.2);
+}
+
+[data-theme="light"] .mdv-cu-tag-remove:hover {
+  background: rgba(15, 23, 42, 0.12);
+}
+
+.mdv-cu-tag-add-btn {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 0.67rem;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.13s, color 0.13s, background 0.13s;
+}
+
+.mdv-cu-tag-add-btn:hover,
+.mdv-cu-tag-add-btn.is-open {
+  border-style: solid;
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.mdv-cu-tag-popover {
+  position: fixed;
+  z-index: 1450;
+  width: min(290px, calc(100vw - 20px));
+  max-height: min(350px, calc(100vh - 24px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.44);
+  overflow: hidden;
+}
+
+.mdv-cu-tag-popover[hidden] {
+  display: none !important;
+}
+
+.mdv-cu-tag-pop-head {
+  padding: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mdv-cu-tag-pop-input {
+  width: 100%;
+  height: 29px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-heading);
+  font-family: inherit;
+  font-size: 0.78rem;
+  outline: none;
+  transition: border-color 0.14s;
+}
+
+.mdv-cu-tag-pop-input:focus {
+  border-color: var(--accent);
+}
+
+.mdv-cu-tag-pop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  overflow-y: auto;
+  max-height: 225px;
+}
+
+.mdv-cu-tag-option {
+  --cu-tag-color: #64748b;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-body);
+  font-family: inherit;
+  font-size: 0.77rem;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.mdv-cu-tag-option:hover,
+.mdv-cu-tag-option.is-highlighted {
+  background: var(--bg-elevated);
+  border-color: var(--border-subtle);
+}
+
+.mdv-cu-tag-option.is-assigned {
+  font-weight: 650;
+}
+
+.mdv-cu-tag-option-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--cu-tag-color, #64748b);
+  flex-shrink: 0;
+}
+
+.mdv-cu-tag-option-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mdv-cu-tag-option-check {
+  font-size: 0.76rem;
+  color: var(--accent);
+  font-weight: 750;
+  flex-shrink: 0;
+}
+
+.mdv-cu-tag-create-box {
+  padding: 7px 8px;
+  border-top: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-elevated) 55%, var(--bg-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mdv-cu-tag-create-box[hidden] {
+  display: none !important;
+}
+
+.mdv-cu-tag-palette {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+}
+
+.mdv-cu-tag-palette-label {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+.mdv-cu-tag-color-btn {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+
+.mdv-cu-tag-color-btn.is-selected {
+  transform: scale(1.16);
+  border-color: #ffffff;
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
+[data-theme="light"] .mdv-cu-tag-color-btn.is-selected {
+  border-color: #0f172a;
+}
+
+.mdv-cu-tag-empty {
+  padding: 12px 10px;
+  text-align: center;
+  font-size: 0.76rem;
+  color: var(--text-muted);
 }

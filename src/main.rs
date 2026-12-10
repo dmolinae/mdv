@@ -1056,7 +1056,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.41.6" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.42.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1117,6 +1117,11 @@ fn build_html_shell(
               <span>Acciones de terminal</span>
             </div>
             <div class="mdv-pop-list">
+              <button type="button" id="mdv-term-new-tab-menu-btn" class="mdv-pop-item" title="Abrir nueva pestaña de terminales (Ctrl+Shift+T / ⌘N)">
+                <span class="mdv-term-glyph">+▢</span>
+                <span class="mdv-pop-item-main"><strong>Nueva pestaña</strong></span>
+                <kbd class="mdv-kbd" id="mdv-term-new-tab-kbd">Ctrl+Shift+T</kbd>
+              </button>
               <button type="button" id="mdv-term-vertical" class="mdv-pop-item" title="Dividir Terminal a la derecha (Ctrl+Alt+R o Alt+Shift+R)">
                 <span class="mdv-term-glyph">+|</span>
                 <span class="mdv-pop-item-main"><strong>Dividir a la derecha</strong></span>
@@ -1277,15 +1282,21 @@ fn build_html_shell(
   </header>
 
   <div class="mdv-workspace">
-    <main id="mdv-term-zone" class="mdv-term-zone" data-term-count="1" data-total-terms="1" aria-label="Vista Principal de Terminales">
-      <div id="mdv-term-empty" class="mdv-term-empty" hidden>
-        <div class="mdv-term-empty-box">
-          <div class="mdv-term-glyph" style="font-size:1.35rem">&gt;_</div>
-          <p id="mdv-term-empty-msg">Terminales en segundo plano</p>
-          <button type="button" id="mdv-term-new-default" class="mdv-pane-btn">+ Abrir nueva terminal</button>
-        </div>
+    <div id="mdv-term-column" class="mdv-term-column">
+      <div id="mdv-term-tabbar" class="mdv-term-tabbar" data-tab-count="1" role="tablist" aria-label="Pestañas de espacio de trabajo">
+        <div id="mdv-term-tabs" class="mdv-term-tabs"></div>
+        <button type="button" id="mdv-term-tab-add" class="mdv-term-tab-add" title="Nueva pestaña (Ctrl+Shift+T / ⌘N)" aria-label="Nueva pestaña">+</button>
       </div>
-    </main>
+      <main id="mdv-term-zone" class="mdv-term-zone" data-term-count="1" data-total-terms="1" aria-label="Vista Principal de Terminales">
+        <div id="mdv-term-empty" class="mdv-term-empty" hidden>
+          <div class="mdv-term-empty-box">
+            <div class="mdv-term-glyph" style="font-size:1.35rem">&gt;_</div>
+            <p id="mdv-term-empty-msg">Terminales en segundo plano</p>
+            <button type="button" id="mdv-term-new-default" class="mdv-pane-btn">+ Abrir nueva terminal</button>
+          </div>
+        </div>
+      </main>
+    </div>
 
     <div id="mdv-zone-resizer" class="mdv-zone-resizer" title="Arrastra para redimensionar · Doble clic restablecer"></div>
 
@@ -1588,7 +1599,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.41.6"></script>
+  <script src="/assets/app.js?v=2.42.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -4600,6 +4611,18 @@ fn main() {
             .route("/api/clickup/disconnect", post(clickup::api_clickup_disconnect_handler))
             .route("/api/clickup/tasks", get(clickup::api_clickup_tasks_handler))
             .route("/api/clickup/task-lookup", get(clickup::api_clickup_task_lookup_handler))
+            .route(
+                "/api/clickup/space-tags",
+                get(clickup::api_clickup_space_tags_handler),
+            )
+            .route(
+                "/api/clickup/task-tag",
+                post(clickup::api_clickup_add_task_tag_handler),
+            )
+            .route(
+                "/api/clickup/task-tag/remove",
+                post(clickup::api_clickup_remove_task_tag_handler),
+            )
             .route(
                 "/api/clickup/prepare-context",
                 post(clickup::api_clickup_prepare_context_handler),

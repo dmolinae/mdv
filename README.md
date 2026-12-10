@@ -84,6 +84,7 @@ mdv --update
 
 ### Características principales
 - **Ventana nativa sin bordes en Windows (`WebView2`):** ventana Win32 propia con identidad e ícono nativo en Barra de Tareas y `Alt+Tab`, barra superior integrada con arrastre, redimensionado en bordes y controles `─` / `□` / `✕` (con fallback automático a Chrome/Edge `--app` si `WebView2` no está disponible).
+- **Pestañas de espacio de trabajo (`Ctrl+Shift+T` / `⌘N`):** barra superior de pestañas sobre la zona principal, donde cada pestaña mantiene su propio árbol independiente de splits (terminales + paneles Markdown), con `0%` de consumo de render en segundo plano, indicadores de actividad de Claude por pestaña, renombrado con doble clic y restauración completa (incluyendo auto-resume de Claude en todas las pestañas tras actualizar o reiniciar).
 - **Terminales reales y persistentes (`portable-pty` + `xterm.js`):** PTY nativo en Linux/WSL2 y ConPTY hacia `wsl.exe` / PowerShell en Windows. Al cerrar la ventana, el demonio por carpeta mantiene vivas tus sesiones para reconectar al instante al volver a ejecutar `mdv` (usa `mdv --stop` para detenerlo).
 - **Indicador de estado para Claude Code:** detecta automáticamente procesos de Claude Code en cada terminal y muestra si está trabajando o esperando respuesta del usuario.
 - **Tipografía y temas en vivo:** selector de tamaño en puntos (`6 pt` – `20 pt`), selector de fuente de terminal con detección automática de fuentes instaladas (`Iosevka Term`, `JetBrains Mono`, `Cascadia Code`, `Fira Code`, `MesloLGS NF`, `0xProto`, `Geist Mono`, etc.) y 4 temas (`Tokyo Night`, `GitHub Dark`, `Catppuccin`, `Claro`).
@@ -96,7 +97,7 @@ mdv --update
 - **Buscar dentro de la terminal (`Ctrl+Shift+F`):** resalta coincidencias en todo el historial con contador, `Enter` / `Shift+Enter`, mayúsculas y regex; cada panel tiene su propia búsqueda.
 - **Google Calendar y Gmail:** conecta tu cuenta una vez (Calendar en solo lectura; Gmail para leer y marcar como leído, nunca borra ni envía). Al presionar un **evento** se abre un diálogo con un calendario mensual y el detalle (Meet, asistentes, descripción); al presionar un **correo**, el hilo completo con adjuntos descargables y vista HTML aislada. Ambos tienen el botón *✦ Abrir con Claude* para abrir una terminal sobre ese tema. Avisos 15 y 2 minutos antes de cada evento y de correos nuevos (últimos 2 días), abajo a la derecha.
 - **Sugerencia de Home:** si existe `~/Fintree` (o `~/fintree`) y todavía no tienes un Home guardado, al abrir mdv aparece un diálogo para configurarlo (con *Ahora no* y *No volver a preguntar*).
-- **Integración con ClickUp y GitHub PRs:** conecta tu Personal API Token (`pk_...`), filtra tareas por responsable o área, consulta el estado de los PRs vinculados mediante `gh`, detecta `git worktrees` locales asociados al código de la tarea y abre terminales con las variables `CLICKUP_TASK_ID`, `CLICKUP_TASK_CODE`, `CLICKUP_TASK_NAME` y `CLICKUP_TASK_URL` preconfiguradas.
+- **Integración con ClickUp, Etiquetas y GitHub PRs:** conecta tu Personal API Token (`pk_...`), filtra tareas por responsable, área o etiqueta, visualiza y edita etiquetas (`tags`) del Space directamente desde cada card (quitar con un clic, buscar existentes o crear etiquetas nuevas con selector de color), consulta el estado de los PRs vinculados mediante `gh`, detecta `git worktrees` locales asociados al código de la tarea y abre terminales con las variables `CLICKUP_TASK_ID`, `CLICKUP_TASK_CODE`, `CLICKUP_TASK_NAME` y `CLICKUP_TASK_URL` preconfiguradas.
 
 ---
 
@@ -134,9 +135,11 @@ mdv --update
 
 > En macOS: `Alt+M` → `⌘O`, `Alt+1/2/3` → `⌘1/2/3`, `Ctrl+Shift+F` → `⌘⇧F`, mover panel → `⌘⌥⇧ + Flechas`.
 
-### Terminales y Paneles
+### Terminales, Pestañas y Paneles
 | Acción | Atajo |
 | :--- | :--- |
+| Nueva pestaña de espacio de trabajo | `Ctrl + Shift + T` (macOS `⌘N`) |
+| Siguiente / anterior pestaña de espacio de trabajo | `Ctrl + Tab` / `Ctrl + Shift + Tab` o `Alt + ]` / `Alt + [` (macOS `⌃Tab` o `⌘⇧]` / `⌘⇧[`) |
 | Mover foco entre paneles y zonas | `Alt + ← / ↓ / ↑ / →` (o `Alt + h / j / k / l`) |
 | Cambiar pestaña lateral **ClickUp / Calendar / Mail** | `Alt + 1` / `Alt + 2` / `Alt + 3` (o `Alt + Shift + ← / →`) |
 | Buscador rápido de Markdown (abre en un split nuevo; `Tab` = Explorar) | `Alt + M` (`Ctrl + P` fuera de la terminal; en la terminal pasa a Neovim) |

@@ -1,0 +1,186 @@
+const fs = require('fs');
+const test = require('node:test');
+const assert = require('node:assert');
+
+const src = fs.readFileSync(__dirname + '/../assets/app.js', 'utf8');
+
+function extractBlock(startMarker, endMarker) {
+  const s = src.indexOf(startMarker);
+  const e = src.indexOf(endMarker, s);
+  assert.ok(s >= 0, `Missing start marker: ${startMarker}`);
+  assert.ok(e > s, `Missing end marker: ${endMarker}`);
+  return src.slice(s, e);
+}
+
+test('workspace tabs helpers scope panes and derive titles accurately', () => {
+  const blockA = extractBlock(
+    'function getWorkspaceTabById(tabId)',
+    'function firstTermLeaf(node)'
+  );
+  const blockB = extractBlock(
+    'function deriveWorkspaceTabDisplayTitle(tab, index = 0)',
+    'function renderWorkspaceTabBar()'
+  );
+
+  const factory = new Function(`
+    const workspaceTabs = [];
+    let activeWorkspaceTabId = '';
+    let nextTabSeq = 1;
+    let termRootTree = null;
+    let focusedTermPaneId = null;
+    let focusedMdPaneId = null;
+    let zoomedTermPaneId = null;
+    const termPanes = new Map();
+    const mdPanes = new Map();
+    ${blockA}
+    ${blockB}
+    return {
+      workspaceTabs,
+      termPanes,
+      mdPanes,
+      setState(s) {
+        if ('activeWorkspaceTabId' in s) activeWorkspaceTabId = s.activeWorkspaceTabId;
+        if ('focusedTermPaneId' in s) focusedTermPaneId = s.focusedTermPaneId;
+        if ('focusedMdPaneId' in s) focusedMdPaneId = s.focusedMdPaneId;
+      },
+      ensureDefaultWorkspaceTab,
+      isPaneParkedOffTab,
+      isPaneEffectivelyHidden,
+      visibleTermPanes,
+      visibleMdPanes,
+      treePaneMap,
+      deriveWorkspaceTabDisplayTitle
+    };
+  `);
+
+  const h = factory();
+  const tab1 = h.ensureDefaultWorkspaceTab();
+  assert.strictEqual(tab1.id, 'tab-1');
+  h.workspaceTabs.push({
+    id: 'tab-2',
+    title: 'Backend Release',
+    customTitle: true,
+    rootTree: null,
+    focusedTermPaneId: 'term-2',
+    focusedMdPaneId: null,
+    zoomedTermPaneId: null
+  });
+
+  const p1 = {
+    id: 'term-1',
+    tabId: 'tab-1',
+    isHidden: false,
+    taskMeta: { id: 't1', code: 'FIN-42', name: 'Add tabs' }
+  };
+  const p2 = {
+    id: 'term-2',
+    tabId: 'tab-2',
+    isHidden: false,
+    liveCwd: '/home/dev/code/mdv'
+  };
+  const m1 = { id: 'md-1', tabId: 'tab-1', relPath: 'docs/plan.md' };
+  const m2 = { id: 'md-2', tabId: 'tab-2', relPath: 'README.md' };
+
+  h.termPanes.set(p1.id, p1);
+  h.termPanes.set(p2.id, p2);
+  h.mdPanes.set(m1.id, m1);
+  h.mdPanes.set(m2.id, m2);
+
+  h.setState({ activeWorkspaceTabId: 'tab-1', focusedTermPaneId: 'term-1' });
+  assert.strictEqual(h.isPaneParkedOffTab(p1), false);
+  assert.strictEqual(h.isPaneParkedOffTab(p2), true);
+  assert.strictEqual(h.isPaneEffectivelyHidden(p2), true);
+  assert.deepStrictEqual(
+    h.visibleTermPanes().map((p) => p.id),
+    ['term-1']
+  );
+  assert.deepStrictEqual(
+    h.visibleMdPanes().map((m) => m.id),
+    ['md-1']
+  );
+  assert.deepStrictEqual(Array.from(h.treePaneMap().keys()), ['term-1', 'md-1']);
+
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(tab1, 0), 'FIN-42');
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'Backend Release');
+
+  // Removing customTitle falls back to directory basename on tab-2
+  h.workspaceTabs[1].customTitle = false;
+  h.workspaceTabs[1].title = '';
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'mdv');
+});
+
+test('ClickUp card tag chips and Space tag merging', () => {
+  const tagBlock = extractBlock(
+    'const CU_NEW_TAG_COLORS =',
+    'async function fetchSpaceTagsForClickUpSpace'
+  );
+
+  const factory = new Function(`
+    const cuState = {
+      tasks: [],
+      pinnedTasks: new Map(),
+      spaceTagsBySpaceId: new Map()
+    };
+    const cuTaskListEl = null;
+    function sanitizeCssColor(raw) {
+      const s = String(raw || '').trim();
+      return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : '';
+    }
+    function escapeHtmlAttr(str) {
+      return String(str ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+    function escapeHtmlText(str) {
+      return escapeHtmlAttr(str);
+    }
+    function findClickUpTaskById(id) {
+      return cuState.tasks.find((t) => t.id === id) || cuState.pinnedTasks.get(id) || null;
+    }
+    function getMergedAllKnownTasks() {
+      return cuState.tasks;
+    }
+    ${tagBlock}
+    return {
+      cuState,
+      renderClickUpTaskTagsRowHtml,
+      getMergedSpaceTagsForTask,
+      applyLocalClickUpTaskTagsPatch
+    };
+  `);
+
+  const h = factory();
+  const task = {
+    id: '86abc',
+    spaceId: 'sp-1',
+    tags: [{ name: 'urgente', bgColor: '#ef4444', fgColor: '#ffffff' }]
+  };
+  const siblingTask = {
+    id: '86def',
+    spaceId: 'sp-1',
+    tags: [{ name: 'frontend', bgColor: '#3b82f6', fgColor: '#ffffff' }]
+  };
+  const otherSpaceTask = {
+    id: '86zzz',
+    spaceId: 'sp-2',
+    tags: [{ name: 'infra', bgColor: '#10b981', fgColor: '#ffffff' }]
+  };
+  h.cuState.tasks.push(task, siblingTask, otherSpaceTask);
+  h.cuState.spaceTagsBySpaceId.set('sp-1', [
+    { name: 'Urgente', bgColor: '#ef4444', fgColor: '#ffffff' },
+    { name: 'qa', bgColor: '#8b5cf6', fgColor: '#ffffff' }
+  ]);
+
+  const html = h.renderClickUpTaskTagsRowHtml(task);
+  assert.ok(html.includes('urgente'));
+  assert.ok(html.includes('--cu-tag-color:#ef4444'));
+  assert.ok(html.includes('data-cu-remove-tag="urgente"'));
+  assert.ok(html.includes('data-cu-add-tag="86abc"'));
+
+  const merged = h.getMergedSpaceTagsForTask(task).map((t) => t.name.toLowerCase()).sort();
+  assert.deepStrictEqual(merged, ['frontend', 'qa', 'urgente']);
+
+  h.applyLocalClickUpTaskTagsPatch('86abc', (prev) => [
+    ...prev,
+    { name: 'qa', bgColor: '#8b5cf6', fgColor: '#ffffff' }
+  ]);
+  assert.strictEqual(task.tags.length, 2);
+});

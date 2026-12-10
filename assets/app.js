@@ -95,6 +95,11 @@
   const workspaceEl = document.querySelector('.mdv-workspace');
   const sidebarFilesEl = document.querySelector('.mdv-sidebar-files');
   const mdZoneEl = document.getElementById('mdv-md-zone');
+  const termTabBarEl = document.getElementById('mdv-term-tabbar');
+  const termTabsEl = document.getElementById('mdv-term-tabs');
+  const termTabAddBtn = document.getElementById('mdv-term-tab-add');
+  const btnTermNewTabMenu = document.getElementById('mdv-term-new-tab-menu-btn');
+  const termNewTabKbdEl = document.getElementById('mdv-term-new-tab-kbd');
   const termZoneEl = document.getElementById('mdv-term-zone');
   const sideZoneEl = document.getElementById('mdv-side-zone');
   const zoneResizerEl = document.getElementById('mdv-zone-resizer');
@@ -352,6 +357,15 @@
     if (btnHome) {
       btnHome.title = 'Cambiar Home Local / Instabox (⌘L)';
     }
+    if (termTabAddBtn) {
+      termTabAddBtn.title = 'Nueva pestaña (⌘N)';
+    }
+    if (btnTermNewTabMenu) {
+      btnTermNewTabMenu.title = 'Abrir nueva pestaña de terminales (⌘N)';
+    }
+    if (termNewTabKbdEl) {
+      termNewTabKbdEl.textContent = '⌘N';
+    }
     if (btnTermV) {
       btnTermV.title = 'Dividir Terminal a la derecha (⌘D o ⌘R)';
       const k = btnTermV.querySelector('.mdv-kbd');
@@ -484,6 +498,12 @@
   const mdPanes = new Map(); // id -> MarkdownPane
   const termPanes = new Map(); // id -> TerminalPane
 
+  // Workspace tabs: each tab owns its own split tree (terminals + Markdown panes) & focus state
+  const workspaceTabs = []; // { id, title, customTitle, rootTree, focusedTermPaneId, focusedMdPaneId, zoomedTermPaneId }
+  let activeWorkspaceTabId = '';
+  let nextTabSeq = 1;
+  let editingWorkspaceTabId = '';
+
   let focusedMdPaneId = null;
   let focusedTermPaneId = null;
   let zoomedTermPaneId = null;
@@ -566,6 +586,7 @@
     pinnedTasks: new Map(), // taskId -> task (looked up by ID)
     prsByTask: new Map(), // taskId -> GitHubPrSummary[]
     claudeSessionsByTask: new Map(), // taskId -> ClaudeTaskSessionSummary[]
+    spaceTagsBySpaceId: new Map(), // spaceId -> ClickUpTagSummary[]
     lookupLoading: false,
     lastLookupKey: '',
     selectedIdx: -1,
@@ -614,25 +635,99 @@
     }
   };
 
+  function getWorkspaceTabById(tabId) {
+    if (!tabId) return null;
+    return workspaceTabs.find((t) => t.id === tabId) || null;
+  }
+
+  function getActiveWorkspaceTab() {
+    return getWorkspaceTabById(activeWorkspaceTabId) || workspaceTabs[0] || null;
+  }
+
+  function ensureDefaultWorkspaceTab({ id = '', title = '', customTitle = false } = {}) {
+    if (workspaceTabs.length > 0) {
+      if (!activeWorkspaceTabId) {
+        activeWorkspaceTabId = workspaceTabs[0].id;
+      }
+      return getActiveWorkspaceTab();
+    }
+    let tabId = String(id || '').trim();
+    if (tabId) {
+      const m = /^tab-(\d+)$/.exec(tabId);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n >= nextTabSeq) nextTabSeq = n + 1;
+      }
+    } else {
+      tabId = `tab-${nextTabSeq++}`;
+    }
+    const tab = {
+      id: tabId,
+      title: String(title || '').trim(),
+      customTitle: Boolean(customTitle && String(title || '').trim()),
+      rootTree: null,
+      focusedTermPaneId: null,
+      focusedMdPaneId: null,
+      zoomedTermPaneId: null
+    };
+    workspaceTabs.push(tab);
+    activeWorkspaceTabId = tab.id;
+    return tab;
+  }
+
+  function syncActiveTabRecordFromGlobals() {
+    const cur = getActiveWorkspaceTab();
+    if (!cur) return null;
+    cur.rootTree = termRootTree;
+    cur.focusedTermPaneId = focusedTermPaneId;
+    cur.focusedMdPaneId = focusedMdPaneId;
+    cur.zoomedTermPaneId = zoomedTermPaneId;
+    return cur;
+  }
+
+  function isPaneParkedOffTab(pane) {
+    return Boolean(
+      pane && pane.tabId && activeWorkspaceTabId && pane.tabId !== activeWorkspaceTabId
+    );
+  }
+
+  function isPaneEffectivelyHidden(pane) {
+    return Boolean(!pane || pane.isHidden || isPaneParkedOffTab(pane));
+  }
+
+  function visibleMdPanes() {
+    return Array.from(mdPanes.values()).filter(
+      (p) => !activeWorkspaceTabId || !p.tabId || p.tabId === activeWorkspaceTabId
+    );
+  }
+
   function activeMdPane() {
-    return mdPanes.get(focusedMdPaneId) || mdPanes.values().next().value || null;
+    const focused = mdPanes.get(focusedMdPaneId);
+    if (focused && (!activeWorkspaceTabId || !focused.tabId || focused.tabId === activeWorkspaceTabId)) {
+      return focused;
+    }
+    return visibleMdPanes()[0] || null;
   }
 
   function visibleTermPanes() {
-    return Array.from(termPanes.values()).filter((p) => !p.isHidden);
+    return Array.from(termPanes.values()).filter((p) => !isPaneEffectivelyHidden(p));
   }
 
   function activeTermPane() {
     const focused = termPanes.get(focusedTermPaneId);
-    if (focused && !focused.isHidden) return focused;
+    if (focused && !isPaneEffectivelyHidden(focused)) return focused;
     return visibleTermPanes()[0] || null;
   }
 
-  // v2.8: el árbol de splits de la zona principal mezcla terminales y paneles Markdown.
+  // v2.8+: el árbol de splits de cada pestaña mezcla terminales y paneles Markdown.
   function treePaneMap() {
     const m = new Map();
-    for (const [k, v] of termPanes) if (!v.isHidden) m.set(k, v);
-    for (const [k, v] of mdPanes) m.set(k, v);
+    for (const [k, v] of termPanes) if (!isPaneEffectivelyHidden(v)) m.set(k, v);
+    for (const [k, v] of mdPanes) {
+      if (!activeWorkspaceTabId || !v.tabId || v.tabId === activeWorkspaceTabId) {
+        m.set(k, v);
+      }
+    }
     return m;
   }
 
@@ -722,24 +817,135 @@
     showToast(`Terminal maximizada (${sc('Ctrl+Shift+X', '⌘⏎')} para restaurar)`);
   }
 
+  function deriveWorkspaceTabDisplayTitle(tab, index = 0) {
+    if (!tab) return `Pestaña ${index + 1}`;
+    if (tab.customTitle && tab.title) return tab.title;
+    const isAct = tab.id === activeWorkspaceTabId;
+    const tabTerms = Array.from(termPanes.values()).filter(
+      (p) => (p.tabId || activeWorkspaceTabId) === tab.id && !p.isHidden
+    );
+    const prefTermId = isAct ? focusedTermPaneId : tab.focusedTermPaneId;
+    const primaryTerm =
+      (prefTermId && tabTerms.find((p) => p.id === prefTermId)) || tabTerms[0] || null;
+
+    if (primaryTerm) {
+      if (primaryTerm.taskMeta) {
+        return primaryTerm.taskMeta.code || primaryTerm.taskMeta.name || `Pestaña ${index + 1}`;
+      }
+      if (primaryTerm.worktreeMeta) {
+        return `⎇ ${primaryTerm.worktreeMeta.code || primaryTerm.worktreeMeta.repo || 'worktree'}`;
+      }
+      if (primaryTerm.instabox) {
+        return `☁ ${primaryTerm.instabox}`;
+      }
+      const rawDir = primaryTerm.liveCwd || primaryTerm.cwd || '';
+      const shortDir = rawDir.split(/[/\\]/).filter(Boolean).pop() || '';
+      if (shortDir) return shortDir;
+    }
+
+    const tabMds = Array.from(mdPanes.values()).filter(
+      (m) => (m.tabId || activeWorkspaceTabId) === tab.id
+    );
+    if (tabMds.length > 0) {
+      const prefMdId = isAct ? focusedMdPaneId : tab.focusedMdPaneId;
+      const primaryMd =
+        (prefMdId && tabMds.find((m) => m.id === prefMdId)) || tabMds[0];
+      const name = (primaryMd.relPath || primaryMd.filePath || '').split(/[/\\]/).filter(Boolean).pop();
+      if (name) return name;
+    }
+
+    const hiddenTaskTerm = Array.from(termPanes.values()).find(
+      (p) => (p.tabId || activeWorkspaceTabId) === tab.id && p.isHidden && p.taskMeta
+    );
+    if (hiddenTaskTerm?.taskMeta) {
+      return hiddenTaskTerm.taskMeta.code || hiddenTaskTerm.taskMeta.name || `Pestaña ${index + 1}`;
+    }
+
+    return tab.title || `Pestaña ${index + 1}`;
+  }
+
+  function renderWorkspaceTabBar() {
+    if (!termTabsEl || !termTabBarEl) return;
+    termTabBarEl.setAttribute('data-tab-count', String(Math.max(1, workspaceTabs.length)));
+    if (editingWorkspaceTabId) return;
+
+    const html = workspaceTabs
+      .map((tab, idx) => {
+        const isAct = tab.id === activeWorkspaceTabId;
+        const tabTerms = Array.from(termPanes.values()).filter(
+          (p) => (p.tabId || activeWorkspaceTabId) === tab.id
+        );
+        const visTermsCount = tabTerms.filter((p) => !p.isHidden).length;
+        const visMdsCount = Array.from(mdPanes.values()).filter(
+          (m) => (m.tabId || activeWorkspaceTabId) === tab.id
+        ).length;
+        const visPanesCount = visTermsCount + visMdsCount;
+
+        const hasWorking = tabTerms.some((p) => p.claudeState === 'working');
+        const hasWaiting = !hasWorking && tabTerms.some((p) => p.claudeState === 'waiting');
+        const hasBgDone =
+          !hasWorking &&
+          !hasWaiting &&
+          tabTerms.some((p) => p.bgDone && !isPaneFocusedInForeground(p));
+
+        const stateCls = hasWorking
+          ? ' is-claude-working'
+          : hasWaiting
+            ? ' is-claude-waiting'
+            : hasBgDone
+              ? ' is-bg-done'
+              : '';
+        const label = deriveWorkspaceTabDisplayTitle(tab, idx);
+        const stateTip = hasWorking
+          ? ' · Claude en ejecución'
+          : hasWaiting
+            ? ' · Claude esperando respuesta'
+            : hasBgDone
+              ? ' · Proceso finalizado en 2° plano'
+              : '';
+        const tip = `${label}${visPanesCount > 1 ? ` (${visPanesCount} paneles)` : ''}${stateTip} — Doble clic para renombrar`;
+        const countBadge =
+          visPanesCount > 1
+            ? `<span class="mdv-term-tab-count" title="${visPanesCount} paneles abiertos">${visPanesCount}</span>`
+            : '';
+
+        return `
+          <div class="mdv-term-tab${isAct ? ' is-active' : ''}${stateCls}" role="tab" aria-selected="${isAct ? 'true' : 'false'}" tabindex="${isAct ? '0' : '-1'}" data-ws-tab="${escapeHtmlAttr(tab.id)}" title="${escapeHtmlAttr(tip)}">
+            <span class="mdv-term-tab-ind" aria-hidden="true"></span>
+            <span class="mdv-term-tab-title" data-ws-tab-title="${escapeHtmlAttr(tab.id)}">${escapeHtmlText(label)}</span>
+            ${countBadge}
+            <button type="button" class="mdv-term-tab-close" data-ws-tab-close="${escapeHtmlAttr(tab.id)}" title="Cerrar pestaña" aria-label="Cerrar pestaña">✕</button>
+          </div>`;
+      })
+      .join('');
+
+    termTabsEl.innerHTML = html;
+  }
+
   function updateZoneCounts() {
     const visTerms = visibleTermPanes().length;
-    mdZoneEl.setAttribute('data-md-count', String(mdPanes.size));
+    const visMds = visibleMdPanes().length;
+    mdZoneEl.setAttribute('data-md-count', String(visMds));
     termZoneEl.setAttribute('data-term-count', String(visTerms));
-    termZoneEl.setAttribute('data-total-terms', String(termPanes.size));
+    const effectiveTotalTerms =
+      workspaceTabs.length > 1 ? Math.max(2, termPanes.size) : termPanes.size + visMds;
+    termZoneEl.setAttribute('data-total-terms', String(Math.max(1, effectiveTotalTerms)));
     if (termEmptyEl) {
-      termEmptyEl.hidden = visTerms > 0;
-      if (visTerms === 0 && termEmptyMsgEl) {
-        const hiddenCount = termPanes.size;
+      const hasAnyVisibleLeaf = visTerms + visMds > 0;
+      termEmptyEl.hidden = hasAnyVisibleLeaf;
+      if (!hasAnyVisibleLeaf && termEmptyMsgEl) {
+        const hiddenCount = Array.from(termPanes.values()).filter((p) => p.isHidden).length;
         termEmptyMsgEl.textContent =
           hiddenCount > 0
             ? `${hiddenCount} terminal${hiddenCount === 1 ? '' : 'es'} activa${hiddenCount === 1 ? '' : 's'} en 2° plano · haz clic en su tarea para mostrarla`
-            : 'Sin terminales abiertas';
+            : 'Sin terminales abiertas en esta pestaña';
       }
     }
+    syncActiveTabRecordFromGlobals();
     syncTerminalZoomUi();
     syncWslTopbarLabel();
     syncBackgroundActivityUi();
+    renderWorkspaceTabBar();
     document.querySelectorAll('[data-pane-sync]').forEach((b) => b.classList.toggle('is-active', syncScroll));
   }
 
@@ -805,14 +1011,25 @@
   }
 
   function buildWorkspaceStateSnapshot() {
+    syncActiveTabRecordFromGlobals();
     const hiddenTerms = [];
     for (const p of termPanes.values()) {
       if (p.isHidden) {
         const rec = serializeTermPaneRecord(p);
         delete rec.type;
+        rec.tabId = p.tabId || activeWorkspaceTabId || '';
         hiddenTerms.push(rec);
       }
     }
+    const tabs = workspaceTabs.map((t) => ({
+      id: t.id,
+      title: t.title || '',
+      customTitle: Boolean(t.customTitle && t.title),
+      focusedTermPaneId: t.focusedTermPaneId || null,
+      focusedMdPaneId: t.focusedMdPaneId || null,
+      zoomedTermPaneId: t.zoomedTermPaneId || null,
+      termTree: serializeTermTree(t.rootTree)
+    }));
     const openTaskIds = new Set(taskTerminals.keys());
     for (const p of termPanes.values()) {
       if (p.taskMeta?.id) openTaskIds.add(p.taskMeta.id);
@@ -836,12 +1053,15 @@
       }
     }
     return {
-      version: 1,
+      version: 2,
       nextNodeSeq,
+      nextTabSeq,
+      activeTabId: activeWorkspaceTabId,
       activeSideTab,
       sideZoneHidden: document.body.classList.contains('hide-side-zone'),
       focusedTermPaneId,
       termTree: serializeTermTree(termRootTree),
+      tabs,
       hiddenTerms,
       pinnedTasks,
       pinnedGoogleEvents,
@@ -3029,6 +3249,7 @@
 
   function fitAllTerminals(forceSend = false, { repaint = false } = {}) {
     for (const tp of termPanes.values()) {
+      if (isPaneEffectivelyHidden(tp)) continue;
       if (zoomedTermPaneId && tp.id !== zoomedTermPaneId) continue;
       tp.fitTerminal?.(forceSend, { repaint });
     }
@@ -3049,7 +3270,7 @@
       winFocusRepaintRaf = 0;
       if (document.visibilityState === 'hidden') return;
       for (const tp of termPanes.values()) {
-        if (tp.isHidden) continue;
+        if (isPaneEffectivelyHidden(tp)) continue;
         if (zoomedTermPaneId && tp.id !== zoomedTermPaneId) continue;
         tp.fitTerminal?.(false, { repaint: true });
       }
@@ -3084,7 +3305,7 @@
     const shouldCheckConn = afterWake || now - lastTermWakeRecoveryAt >= minInterval;
     if (clearAtlas) {
       for (const tp of termPanes.values()) {
-        if (!tp.isHidden) {
+        if (!isPaneEffectivelyHidden(tp)) {
           try {
             tp.term?.clearTextureAtlas?.();
           } catch {}
@@ -3094,11 +3315,11 @@
     if (shouldCheckConn) {
       lastTermWakeRecoveryAt = now;
       for (const tp of termPanes.values()) {
-        tp.ensureHealthyConnection?.({ afterWake, repaint });
+        tp.ensureHealthyConnection?.({ afterWake, repaint: repaint && !isPaneEffectivelyHidden(tp) });
       }
     } else if (repaint) {
       for (const tp of termPanes.values()) {
-        if (!tp.isHidden) {
+        if (!isPaneEffectivelyHidden(tp)) {
           tp.refreshCanvas?.();
         }
       }
@@ -3332,7 +3553,9 @@
       .replace(/"/g, '&quot;');
   }
 
-  function createMarkdownPane({ filePath = '', relPath = '', html = '', toc = [] } = {}) {
+  function createMarkdownPane({ filePath = '', relPath = '', html = '', toc = [], tabId = '' } = {}) {
+    ensureDefaultWorkspaceTab();
+    const assignedTabId = String(tabId || activeWorkspaceTabId || '').trim();
     const id = `md-${nextNodeSeq++}`;
     const section = document.createElement('section');
     section.className = 'mdv-pane';
@@ -3354,6 +3577,7 @@
       type: 'pane',
       id,
       kind: 'markdown',
+      tabId: assignedTabId,
       el: section,
       section,
       scrollerHost,
@@ -3406,7 +3630,8 @@
       const btn = tp.setHomeBtnEl;
       if (!btn) continue;
       const isTaskTerm = Boolean(tp.taskMeta || tp.worktreeMeta);
-      const isActiveOrIbx = (id === focusedTermPaneId || Boolean(tp.instabox)) && !tp.isHidden;
+      const isActiveOrIbx =
+        (id === focusedTermPaneId || Boolean(tp.instabox)) && !isPaneEffectivelyHidden(tp);
       const termDir = tp.liveCwd || tp.cwd || '';
       const termNorm = normalizeComparablePath(termDir);
       const shouldShow =
@@ -3475,6 +3700,7 @@
       }
     }
     refreshSetHomeButtons();
+    renderWorkspaceTabBar();
     if (prevNorm !== nextNorm) {
       scheduleSaveWorkspaceState();
     }
@@ -3815,8 +4041,13 @@
   }
 
   function findPristineIdleDefaultPane(targetWsl = '') {
-    if (termPanes.size !== 1) return null;
-    const onlyPane = termPanes.values().next().value;
+    const curTabId = activeWorkspaceTabId || '';
+    const tabTerms = Array.from(termPanes.values()).filter(
+      (p) => !curTabId || !p.tabId || p.tabId === curTabId
+    );
+    const tabMds = visibleMdPanes();
+    if (tabTerms.length !== 1 || tabMds.length > 0) return null;
+    const onlyPane = tabTerms[0];
     if (
       !onlyPane ||
       onlyPane.isHidden ||
@@ -4141,6 +4372,7 @@
     });
 
     refreshSetHomeButtons();
+    renderWorkspaceTabBar();
     syncTaskCardAfterTermChange(task.id);
     syncFocusedTerminalTaskHighlight({ scrollCard: false });
     scheduleRefreshTaskWorktrees(25, { force: true });
@@ -5484,6 +5716,7 @@
 
   function createTerminalPane({
     id: requestedId = '',
+    tabId = '',
     cwd = '',
     explicitCwd = false,
     wslDistro = '',
@@ -5494,6 +5727,8 @@
     worktreeMeta = null,
     pendingAutoResumeClaude = null
   } = {}) {
+    ensureDefaultWorkspaceTab();
+    const assignedTabId = String(tabId || activeWorkspaceTabId || '').trim();
     let id = requestedId ? String(requestedId).trim() : '';
     if (id) {
       const m = /^term-(\d+)$/.exec(id);
@@ -5685,7 +5920,7 @@
         writeQueueBytes = 0;
         return;
       }
-      if (!pane.isHidden) {
+      if (!isPaneEffectivelyHidden(pane)) {
         ensureTermRenderAwake();
       }
       // Cap per-frame write at 131 KiB so a massive `cat` dump never blocks keystrokes
@@ -5722,7 +5957,7 @@
     };
 
     const enqueuePtyOutput = (arrayBuf, isReplayChunk = false) => {
-      if (disposed || pane.isHidden || !term) return;
+      if (disposed || isPaneEffectivelyHidden(pane) || !term) return;
       const u8 = new Uint8Array(arrayBuf);
       if (u8.byteLength === 0) return;
       ensureTermRenderAwake();
@@ -5737,7 +5972,7 @@
           finished = true;
           clearTimeout(replayGuard);
           activeReplayWrites = Math.max(0, activeReplayWrites - 1);
-          if (!disposed && !pane.isHidden && term) {
+          if (!disposed && !isPaneEffectivelyHidden(pane) && term) {
             try {
               const coreSvc = term._core?.coreService || term._core?._coreService;
               if (coreSvc?.decPrivateModes?.synchronizedOutput) {
@@ -5838,7 +6073,7 @@
       }
       flushingPendingInput = true;
       try {
-        if (!pane.isHidden) {
+        if (!isPaneEffectivelyHidden(pane)) {
           pane.fitTerminal();
         }
         while (
@@ -5906,7 +6141,7 @@
         }
 
         let dimsJustChanged = false;
-        if (!pane.isHidden) {
+        if (!isPaneEffectivelyHidden(pane)) {
           const prevCols = lastSentCols;
           const prevRows = lastSentRows;
           pane.fitTerminal();
@@ -5930,7 +6165,7 @@
 
       if (delayMs > 0) {
         promoteReadyTimer = setTimeout(runCheck, delayMs);
-      } else if (!pane.isHidden && document.visibilityState !== 'hidden') {
+      } else if (!isPaneEffectivelyHidden(pane) && document.visibilityState !== 'hidden') {
         requestAnimationFrame(() => {
           if (!disposed && !shellReady && backendShellReady) {
             runCheck();
@@ -6186,6 +6421,7 @@
       type: 'pane',
       id,
       kind: 'terminal',
+      tabId: assignedTabId,
       cwd: targetCwd,
       localCwd: targetCwd,
       liveCwd: initialLiveCwd,
@@ -6282,7 +6518,7 @@
         clearPendingWriteQueue();
         term?.reset?.();
         connectShellFn?.({ isReconnect: false });
-        if (!pane.isHidden) {
+        if (!isPaneEffectivelyHidden(pane)) {
           requestAnimationFrame(() => term?.focus?.());
         }
       },
@@ -6297,7 +6533,7 @@
         }
       },
       refreshCanvas() {
-        if (disposed || pane.isHidden || !term?.element) return;
+        if (disposed || isPaneEffectivelyHidden(pane) || !term?.element) return;
         try {
           term._core?._charSizeService?.measure?.();
           fastRenderer?.forceRepaint?.();
@@ -6305,10 +6541,10 @@
       },
       ensureHealthyConnection({ afterWake = false, forceSync = false, repaint = afterWake } = {}) {
         if (disposed || !connectShellFn) return;
-        if (!pane.isHidden && writeQueue.length > 0) {
+        if (!isPaneEffectivelyHidden(pane) && writeQueue.length > 0) {
           flushWriteQueue();
         }
-        if (repaint && !pane.isHidden) {
+        if (repaint && !isPaneEffectivelyHidden(pane)) {
           pane.fitTerminal(afterWake, { repaint: true });
         }
         if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
@@ -6326,7 +6562,7 @@
         if (ws.readyState === WebSocket.OPEN) {
           try {
             ws.send(JSON.stringify({ type: 'ping' }));
-            if (forceSync && !pane.isHidden) {
+            if (forceSync && !isPaneEffectivelyHidden(pane)) {
               ws.send(JSON.stringify({ type: 'sync' }));
             }
           } catch {
@@ -6374,7 +6610,7 @@
         termSearch.close();
       },
       fitTerminal(forceSend = false, { repaint = false } = {}) {
-        if (disposed || pane.isHidden || !term || !fitAddon || !mountEl.isConnected) return;
+        if (disposed || isPaneEffectivelyHidden(pane) || !term || !fitAddon || !mountEl.isConnected) return;
         if (mountEl.clientWidth < 20 || mountEl.clientHeight < 20) return;
         try {
           ensureTermRenderAwake();
@@ -6571,6 +6807,9 @@
               // Let all other Option+key combinations (@, |, #, ~, [, ], {, }) type naturally on Mac!
               return true;
             }
+            if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.code === 'Tab') {
+              return false;
+            }
             if (ev.metaKey && !ev.ctrlKey) {
               if (
                 ev.altKey &&
@@ -6615,6 +6854,7 @@
                   !ev.shiftKey &&
                   [
                     'KeyQ',
+                    'KeyN',
                     'KeyD',
                     'KeyR',
                     'KeyE',
@@ -6679,18 +6919,28 @@
           ) {
             return false;
           }
+          if (ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.code === 'Tab') {
+            return false;
+          }
           if (
             ev.altKey &&
             !ev.ctrlKey &&
             !ev.shiftKey &&
             !ev.metaKey &&
             !isAltGraph &&
-            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'Digit3', 'KeyM', 'KeyT', 'KeyB'].includes(ev.code)
+            ['ArrowLeft', 'ArrowDown', 'ArrowUp', 'ArrowRight', 'Digit1', 'Digit2', 'Digit3', 'KeyM', 'KeyT', 'KeyB', 'BracketLeft', 'BracketRight'].includes(ev.code)
           ) {
             return false;
           }
           if (ev.ctrlKey && eShiftOrCopy(ev)) {
-            if (ev.code === 'KeyW' || kLow === 'w' || ev.code === 'KeyX' || kLow === 'x') {
+            if (
+              ev.code === 'KeyW' ||
+              kLow === 'w' ||
+              ev.code === 'KeyX' ||
+              kLow === 'x' ||
+              ev.code === 'KeyT' ||
+              kLow === 't'
+            ) {
               return false;
             }
             if ((ev.code === 'KeyC' || kLow === 'c') && term.hasSelection()) {
@@ -6761,7 +7011,7 @@
           reconnectTimer = 0;
           closeCurrentSocket();
 
-          if (!pane.isHidden) {
+          if (!isPaneEffectivelyHidden(pane)) {
             pane.fitTerminal();
           }
           const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -6779,7 +7029,7 @@
           } else if (pane.wslDistro) {
             qp.set('wsl_distro', pane.wslDistro);
           }
-          if (pane.isHidden) qp.set('paused', '1');
+          if (isPaneEffectivelyHidden(pane)) qp.set('paused', '1');
           const curTaskMeta = pane.taskMeta || taskMeta;
           if (curTaskMeta?.id) qp.set('task_id', curTaskMeta.id);
           if (curTaskMeta?.code) qp.set('task_code', curTaskMeta.code);
@@ -6943,7 +7193,7 @@
                     clearTimeout(readyTimer);
                     readyTimer = null;
                     backendShellReady = true;
-                    if (!pane.isHidden) {
+                    if (!isPaneEffectivelyHidden(pane)) {
                       requestAnimationFrame(() => {
                         if (disposed || mySeq !== connectSeq) return;
                         pane.fitTerminal(Boolean(msg.reattached || isReconnect), {
@@ -6954,7 +7204,7 @@
                     } else {
                       schedulePromoteShellReady(0);
                     }
-                  } else if (!pane.isHidden) {
+                  } else if (!isPaneEffectivelyHidden(pane)) {
                     requestAnimationFrame(() => {
                       if (disposed || mySeq !== connectSeq) return;
                       pane.fitTerminal(true);
@@ -6970,7 +7220,7 @@
                   expectingReplayBinary = Boolean(msg.hasReplay);
                   if (msg.hasReplay) {
                     term.reset();
-                  } else if (!pane.isHidden) {
+                  } else if (!isPaneEffectivelyHidden(pane)) {
                     pane.refreshCanvas();
                   }
                 } else if (msg.type === 'claude_state') {
@@ -7031,7 +7281,7 @@
                   }
 
                   intentionalExit = true;
-                  if (pane.taskMeta || taskMeta || termPanes.size > 1) {
+                  if (pane.taskMeta || taskMeta || termPanes.size > 1 || workspaceTabs.length > 1) {
                     closeTerminalPane(id);
                   } else {
                     if (pane.dedicatedInstabox) {
@@ -7095,7 +7345,7 @@
               activeProbes.slice(0, 3).map((f) => document.fonts.load(`${termPx}px "${f}"`))
             ).then(() => {
               loadedTermFontKeys.add(fontKeySnapshot);
-              if (disposed || pane.isHidden) return;
+              if (disposed || isPaneEffectivelyHidden(pane)) return;
               try {
                 term.clearTextureAtlas?.();
                 pane.fitTerminal(false, { repaint: true });
@@ -7240,7 +7490,11 @@
             (lastObservedW < 20 || lastObservedH < 20) && curW >= 20 && curH >= 20;
           lastObservedW = curW;
           lastObservedH = curH;
-          if (isDraggingSplit || pane.isHidden || (zoomedTermPaneId && zoomedTermPaneId !== id)) {
+          if (
+            isDraggingSplit ||
+            isPaneEffectivelyHidden(pane) ||
+            (zoomedTermPaneId && zoomedTermPaneId !== id)
+          ) {
             return;
           }
           if (resizeRaf) cancelAnimationFrame(resizeRaf);
@@ -7423,19 +7677,24 @@
   }
 
   // Abre un .md en un split NUEVO junto a una terminal (la dirección se elige según el espacio libre).
-  // Nunca reemplaza el contenido de otro panel; si ese mismo archivo ya está abierto, enfoca ese panel.
+  // Nunca reemplaza el contenido de otro panel; si ese mismo archivo ya está abierto en la pestaña actual, enfoca ese panel.
   async function openMarkdownBeside(termPaneId, filePath, { direction = null, focus = true } = {}) {
+    const refTerm = termPaneId ? termPanes.get(termPaneId) : null;
+    if (refTerm && refTerm.tabId && refTerm.tabId !== activeWorkspaceTabId) {
+      switchWorkspaceTab(refTerm.tabId, { focus: false, announce: false });
+    }
     const file = filePath || initCfg.currentFile || '';
     const sameFile = file
-      ? Array.from(mdPanes.values()).find((mp) => mp.filePath && normalizeComparablePath(mp.filePath) === normalizeComparablePath(file))
+      ? visibleMdPanes().find(
+          (mp) => mp.filePath && normalizeComparablePath(mp.filePath) === normalizeComparablePath(file)
+        )
       : null;
     if (sameFile) {
       if (focus) setFocusZone('markdown', sameFile.id, false);
       showToast(`${mdBaseName(file)} ya está abierto`);
       return sameFile;
     }
-    const refTerm = termPanes.get(termPaneId);
-    const target = refTerm && !refTerm.isHidden ? refTerm : activeTermPane();
+    const target = refTerm && !isPaneEffectivelyHidden(refTerm) ? refTerm : activeTermPane();
     const pane = createMarkdownPane({
       filePath: file,
       relPath: file ? file.split(/[\\/]/).pop() : 'Markdown'
@@ -7480,29 +7739,50 @@
     return newPane;
   }
 
-  function detachPaneFromTermTree(pane) {
-    if (!pane || pane.isHidden) return null;
-    if (termRootTree === pane) {
-      termRootTree = null;
+  function detachPaneFromTreeInTab(tab, pane) {
+    if (!tab || !pane) return null;
+    const isAct = tab.id === activeWorkspaceTabId;
+    let root = isAct ? termRootTree : tab.rootTree;
+    if (!root) return null;
+    if (root === pane) {
+      root = null;
       pane.el.remove();
+      if (isAct) termRootTree = null;
+      tab.rootTree = null;
       return null;
     }
-    const parentBranch = findParentBranch(termRootTree, pane);
+    const parentBranch = findParentBranch(root, pane);
     if (!parentBranch) return null;
     const sibling = parentBranch.first === pane ? parentBranch.second : parentBranch.first;
     sibling.el.style.flex = parentBranch.el.style.flex || '1 1 100%';
     parentBranch.el.replaceWith(sibling.el);
 
-    const grandParent = findParentBranch(termRootTree, parentBranch);
+    const grandParent = findParentBranch(root, parentBranch);
     if (!grandParent) {
-      termRootTree = sibling;
+      root = sibling;
       sibling.el.style.flex = '1 1 100%';
     } else {
       if (grandParent.first === parentBranch) grandParent.first = sibling;
       else grandParent.second = sibling;
       applyBranchSizes(grandParent);
     }
+    if (isAct) termRootTree = root;
+    tab.rootTree = root;
     return sibling;
+  }
+
+  function detachPaneFromTermTree(pane) {
+    if (!pane || pane.isHidden) return null;
+    const targetTab =
+      getWorkspaceTabById(pane.tabId || activeWorkspaceTabId) || getActiveWorkspaceTab();
+    if (!targetTab) {
+      if (termRootTree === pane) {
+        termRootTree = null;
+        pane.el.remove();
+      }
+      return null;
+    }
+    return detachPaneFromTreeInTab(targetTab, pane);
   }
 
   function attachPaneToTermTree(pane, preferredDirection = null) {
@@ -7561,6 +7841,13 @@
   function showTerminalPane(paneId) {
     const pane = termPanes.get(paneId);
     if (!pane) return;
+    if (pane.tabId && pane.tabId !== activeWorkspaceTabId) {
+      if (!getWorkspaceTabById(pane.tabId)) {
+        pane.tabId = activeWorkspaceTabId;
+      } else {
+        switchWorkspaceTab(pane.tabId, { focus: false, announce: false });
+      }
+    }
     const wasHidden = pane.isHidden;
     if (pane.isHidden) {
       pane.isHidden = false;
@@ -7746,6 +8033,9 @@
     const taskId = sourcePane?.taskMeta?.id || '';
     const existingWtPane = findExistingWorktreePane(taskId, wtPath, wtRepo);
     if (existingWtPane) {
+      if (existingWtPane.tabId && existingWtPane.tabId !== activeWorkspaceTabId) {
+        switchWorkspaceTab(existingWtPane.tabId, { focus: false, announce: false });
+      }
       if (existingWtPane.isHidden) {
         showTerminalPane(existingWtPane.id);
       } else {
@@ -7935,6 +8225,9 @@
       return;
     }
 
+    if (existingPane.tabId && existingPane.tabId !== activeWorkspaceTabId) {
+      switchWorkspaceTab(existingPane.tabId, { focus: false, announce: false });
+    }
     if (existingPane.isHidden) {
       showTerminalPane(existingPane.id);
     } else {
@@ -8010,7 +8303,26 @@
     }
 
     if (existingPane._preparingContext) {
+      if (existingPane.tabId && existingPane.tabId !== activeWorkspaceTabId) {
+        switchWorkspaceTab(existingPane.tabId, { focus: false, announce: false });
+      }
       setFocusZone('terminal', existingPane.id, false);
+      return;
+    }
+
+    if (existingPane.tabId && existingPane.tabId !== activeWorkspaceTabId) {
+      switchWorkspaceTab(existingPane.tabId, { focus: false, announce: false });
+      if (existingPane.isHidden) {
+        showTerminalPane(existingPane.id);
+      } else {
+        clearZoomedTerminalPane({ fit: false });
+        existingPane.ensureHealthyConnection?.({ afterWake: false });
+        setFocusZone('terminal', existingPane.id, false);
+        requestAnimationFrame(() => {
+          fitAllTerminals(false, { repaint: true });
+        });
+        showToast(`Terminal activa: ${existingPane.taskMeta?.code || task.customId || task.id}`);
+      }
       return;
     }
 
@@ -8314,19 +8626,432 @@
     mp.section.appendChild(pop);
   }
 
+  // =========================================================================
+  // WORKSPACE TABS CONTROLLER (#mdv-term-tabbar)
+  // =========================================================================
+  let activeTabRenameCleanup = null;
+
+  function commitWorkspaceTabRename({ cancel = false } = {}) {
+    if (typeof activeTabRenameCleanup === 'function') {
+      activeTabRenameCleanup(cancel);
+    }
+  }
+
+  function startWorkspaceTabRename(tabId) {
+    const tab = getWorkspaceTabById(tabId);
+    if (!tab || !termTabsEl) return;
+    commitWorkspaceTabRename({ cancel: false });
+
+    const titleSpan = termTabsEl.querySelector(`[data-ws-tab-title="${CSS.escape(tab.id)}"]`);
+    if (!titleSpan) return;
+
+    editingWorkspaceTabId = tab.id;
+    const idx = workspaceTabs.indexOf(tab);
+    const initialVal = tab.customTitle && tab.title ? tab.title : deriveWorkspaceTabDisplayTitle(tab, idx);
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = 'mdv-term-tab-input';
+    inp.value = initialVal;
+    inp.placeholder = `Pestaña ${idx + 1}`;
+    inp.spellcheck = false;
+    inp.autocomplete = 'off';
+    titleSpan.replaceWith(inp);
+
+    let done = false;
+    const finish = (cancelled = false) => {
+      if (done) return;
+      done = true;
+      activeTabRenameCleanup = null;
+      editingWorkspaceTabId = '';
+      if (!cancelled) {
+        const nextTitle = inp.value.trim();
+        if (nextTitle) {
+          tab.title = nextTitle;
+          tab.customTitle = true;
+        } else {
+          tab.title = '';
+          tab.customTitle = false;
+        }
+        scheduleSaveWorkspaceState();
+      }
+      renderWorkspaceTabBar();
+      if (focusZone === 'terminal') {
+        requestAnimationFrame(() => activeTermPane()?.term?.focus?.());
+      }
+    };
+
+    activeTabRenameCleanup = finish;
+
+    inp.addEventListener('keydown', (ev) => {
+      ev.stopPropagation();
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        finish(false);
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        finish(true);
+      }
+    });
+    inp.addEventListener('blur', () => finish(false));
+    inp.addEventListener('mousedown', (ev) => ev.stopPropagation());
+    inp.addEventListener('click', (ev) => ev.stopPropagation());
+    inp.focus();
+    inp.select();
+  }
+
+  function switchWorkspaceTab(targetTabId, { focus = true, announce = false } = {}) {
+    const nextTab = getWorkspaceTabById(targetTabId);
+    if (!nextTab) return false;
+    commitWorkspaceTabRename({ cancel: false });
+
+    if (nextTab.id === activeWorkspaceTabId) {
+      if (focus) {
+        if (focusedTermPaneId) setFocusZone('terminal', focusedTermPaneId, false);
+        else if (focusedMdPaneId) setFocusZone('markdown', focusedMdPaneId, false);
+      }
+      return true;
+    }
+
+    closeMovePopover();
+    closeMarkdownTocPopovers();
+
+    const prevTab = syncActiveTabRecordFromGlobals();
+    if (prevTab) {
+      for (const tp of termPanes.values()) {
+        if ((tp.tabId || prevTab.id) === prevTab.id && !tp.isHidden) {
+          tp.setOutputPaused?.(true);
+          if (tp.term) tp.term.options.cursorBlink = false;
+          tp.term?.blur?.();
+        }
+      }
+      if (prevTab.rootTree?.el && termParkEl) {
+        termParkEl.appendChild(prevTab.rootTree.el);
+      }
+    }
+
+    activeWorkspaceTabId = nextTab.id;
+    termRootTree = nextTab.rootTree || null;
+
+    const validFocusedTerm =
+      nextTab.focusedTermPaneId &&
+      termPanes.get(nextTab.focusedTermPaneId)?.tabId === nextTab.id &&
+      !termPanes.get(nextTab.focusedTermPaneId)?.isHidden
+        ? nextTab.focusedTermPaneId
+        : firstTermLeaf(termRootTree)?.id || null;
+    focusedTermPaneId = validFocusedTerm;
+
+    const validFocusedMd =
+      nextTab.focusedMdPaneId && mdPanes.get(nextTab.focusedMdPaneId)?.tabId === nextTab.id
+        ? nextTab.focusedMdPaneId
+        : visibleMdPanes()[0]?.id || null;
+    focusedMdPaneId = validFocusedMd;
+
+    const validZoomed =
+      nextTab.zoomedTermPaneId &&
+      termPanes.get(nextTab.zoomedTermPaneId)?.tabId === nextTab.id &&
+      !termPanes.get(nextTab.zoomedTermPaneId)?.isHidden
+        ? nextTab.zoomedTermPaneId
+        : null;
+    zoomedTermPaneId = validZoomed;
+
+    if (termRootTree?.el && termZoneEl) {
+      termRootTree.el.style.flex = '1 1 100%';
+      termZoneEl.appendChild(termRootTree.el);
+    }
+
+    for (const tp of termPanes.values()) {
+      if (tp.tabId === nextTab.id && !tp.isHidden) {
+        if (!tp.term?.element) {
+          tp.boot();
+        }
+        try {
+          tp.term?.clearTextureAtlas?.();
+        } catch {}
+        tp.setOutputPaused?.(false);
+        tp.ensureHealthyConnection?.({ afterWake: true, forceSync: false, repaint: false });
+      }
+    }
+
+    updateZoneCounts();
+    updateFileTreeMarkers({ revealActive: false });
+    refreshSetHomeButtons();
+
+    if (focus) {
+      if (focusedTermPaneId) {
+        setFocusZone('terminal', focusedTermPaneId, false);
+      } else if (focusedMdPaneId) {
+        setFocusZone('markdown', focusedMdPaneId, false);
+      } else {
+        syncFocusedTerminalTaskHighlight({ scrollCard: false });
+      }
+    } else {
+      syncFocusedTerminalTaskHighlight({ scrollCard: false });
+    }
+
+    requestAnimationFrame(() => {
+      fitAllTerminals(false, { repaint: true });
+      setTimeout(() => fitAllTerminals(false, { repaint: true }), 65);
+    });
+
+    scheduleSaveWorkspaceState();
+    if (announce) {
+      const idx = workspaceTabs.indexOf(nextTab);
+      showToast(`Pestaña: ${deriveWorkspaceTabDisplayTitle(nextTab, idx)}`);
+    }
+    return true;
+  }
+
+  function createWorkspaceTab({
+    id = '',
+    title = '',
+    customTitle = false,
+    switchTo = true,
+    spawnDefaultTerm = true,
+    cwd = '',
+    wslDistro = ''
+  } = {}) {
+    commitWorkspaceTabRename({ cancel: false });
+    syncActiveTabRecordFromGlobals();
+
+    let tabId = String(id || '').trim();
+    if (tabId) {
+      const m = /^tab-(\d+)$/.exec(tabId);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n >= nextTabSeq) nextTabSeq = n + 1;
+      }
+    } else {
+      tabId = `tab-${nextTabSeq++}`;
+    }
+
+    const curActiveTerm = activeTermPane();
+    const targetWsl =
+      wslDistro ||
+      (!curActiveTerm?.instabox && curActiveTerm?.wslDistro) ||
+      resolveCurrentWslDistro() ||
+      '';
+    const targetCwd = cwd || resolvePreferredCwd() || '';
+
+    const tab = {
+      id: tabId,
+      title: String(title || '').trim(),
+      customTitle: Boolean(customTitle && String(title || '').trim()),
+      rootTree: null,
+      focusedTermPaneId: null,
+      focusedMdPaneId: null,
+      zoomedTermPaneId: null
+    };
+    workspaceTabs.push(tab);
+
+    if (spawnDefaultTerm) {
+      const tp = createTerminalPane({
+        tabId: tab.id,
+        cwd: targetCwd,
+        wslDistro: targetWsl
+      });
+      tp.el.style.flex = '1 1 100%';
+      tab.rootTree = tp;
+      tab.focusedTermPaneId = tp.id;
+
+      if (switchTo) {
+        switchWorkspaceTab(tab.id, { focus: true, announce: false });
+      } else {
+        termParkEl?.appendChild(tp.el);
+        tp.boot();
+        renderWorkspaceTabBar();
+      }
+      requestPtyPrewarm({ cwd: targetCwd, wslDistro: targetWsl });
+    } else if (switchTo) {
+      switchWorkspaceTab(tab.id, { focus: true, announce: false });
+    } else {
+      renderWorkspaceTabBar();
+    }
+
+    scheduleSaveWorkspaceState();
+    return tab;
+  }
+
+  function closeWorkspaceTab(tabId, { skipConfirm = false, silent = false } = {}) {
+    commitWorkspaceTabRename({ cancel: true });
+    if (workspaceTabs.length <= 1) {
+      if (!silent) showToast('Se mantiene al menos 1 pestaña abierta');
+      return false;
+    }
+    const idx = workspaceTabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return false;
+    const tab = workspaceTabs[idx];
+
+    const tabTerms = Array.from(termPanes.values()).filter(
+      (p) => (p.tabId || activeWorkspaceTabId) === tab.id
+    );
+    const tabMds = Array.from(mdPanes.values()).filter(
+      (m) => (m.tabId || activeWorkspaceTabId) === tab.id
+    );
+
+    if (!skipConfirm) {
+      const hasActiveClaude = tabTerms.some((p) => p.claudeState && p.claudeState !== 'none');
+      if (hasActiveClaude) {
+        const ok = window.confirm(
+          'Esta pestaña tiene una sesión de Claude activa. ¿Deseas cerrar la pestaña y sus terminales?'
+        );
+        if (!ok) return false;
+      }
+    }
+
+    if (activeWorkspaceTabId === tab.id) {
+      const neighbor = workspaceTabs[idx + 1] || workspaceTabs[idx - 1];
+      if (neighbor) {
+        switchWorkspaceTab(neighbor.id, { focus: true, announce: false });
+      }
+    }
+
+    const removeIdx = workspaceTabs.indexOf(tab);
+    if (removeIdx >= 0) {
+      workspaceTabs.splice(removeIdx, 1);
+    }
+
+    const affectedTaskIds = new Set();
+    for (const mp of tabMds) {
+      mp.dispose?.();
+      mp.el.remove();
+      mdPanes.delete(mp.id);
+    }
+    for (const tp of tabTerms) {
+      if (tp.taskMeta?.id) affectedTaskIds.add(tp.taskMeta.id);
+      fetch('/api/pty/kill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: tp.id })
+      }).catch(() => {});
+      tp.dispose?.();
+      tp.el.remove();
+      termPanes.delete(tp.id);
+    }
+    tab.rootTree?.el?.remove?.();
+
+    for (const tid of affectedTaskIds) {
+      reconcilePrimaryTaskTerminal(tid);
+      syncTaskCardAfterTermChange(tid);
+    }
+
+    refreshSetHomeButtons();
+    updateZoneCounts();
+    updateFileTreeMarkers({ revealActive: false });
+    scheduleSaveWorkspaceState();
+    if (!silent) showToast('Pestaña cerrada');
+    return true;
+  }
+
+  function cycleWorkspaceTab(delta = 1) {
+    if (workspaceTabs.length <= 1) return;
+    const curIdx = workspaceTabs.findIndex((t) => t.id === activeWorkspaceTabId);
+    const base = curIdx >= 0 ? curIdx : 0;
+    const next = workspaceTabs[(base + delta + workspaceTabs.length) % workspaceTabs.length];
+    if (next) {
+      switchWorkspaceTab(next.id, { focus: true, announce: false });
+      termTabsEl
+        ?.querySelector(`[data-ws-tab="${CSS.escape(next.id)}"]`)
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  if (termTabsEl) {
+    bindHorizontalWheel(termTabsEl);
+    termTabsEl.addEventListener('click', (e) => {
+      if (e.target.closest('.mdv-term-tab-input')) return;
+      const closeBtn = e.target.closest('[data-ws-tab-close]');
+      if (closeBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const tid = closeBtn.getAttribute('data-ws-tab-close');
+        if (tid) closeWorkspaceTab(tid);
+        return;
+      }
+      const tabEl = e.target.closest('[data-ws-tab]');
+      if (tabEl) {
+        const tid = tabEl.getAttribute('data-ws-tab');
+        if (tid) switchWorkspaceTab(tid, { focus: true, announce: false });
+      }
+    });
+
+    termTabsEl.addEventListener('dblclick', (e) => {
+      if (e.target.closest('[data-ws-tab-close]')) return;
+      const tabEl = e.target.closest('[data-ws-tab]');
+      const tid = tabEl?.getAttribute('data-ws-tab');
+      if (tid) {
+        e.preventDefault();
+        e.stopPropagation();
+        startWorkspaceTabRename(tid);
+      }
+    });
+
+    termTabsEl.addEventListener('auxclick', (e) => {
+      if (e.button !== 1) return;
+      const tabEl = e.target.closest('[data-ws-tab]');
+      const tid = tabEl?.getAttribute('data-ws-tab');
+      if (tid) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeWorkspaceTab(tid);
+      }
+    });
+  }
+
+  termTabAddBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    createWorkspaceTab();
+  });
+
+  btnTermNewTabMenu?.addEventListener('click', () => {
+    closeTermMoreMenu({ restoreTerminalFocus: false });
+    createWorkspaceTab();
+  });
+
   function closeMarkdownPane(paneId) {
     const pane = mdPanes.get(paneId);
     if (!pane) return;
+    const paneTabId = pane.tabId || activeWorkspaceTabId;
+    const isActTab = paneTabId === activeWorkspaceTabId;
     const sibling = detachPaneFromTermTree(pane);
     pane.dispose?.();
     mdPanes.delete(paneId);
-    if (focusedMdPaneId === paneId) {
-      focusedMdPaneId = mdPanes.keys().next().value || null;
+
+    const remTabTerms = Array.from(termPanes.values()).filter(
+      (p) => (p.tabId || activeWorkspaceTabId) === paneTabId
+    );
+    const remTabMds = Array.from(mdPanes.values()).filter(
+      (m) => (m.tabId || activeWorkspaceTabId) === paneTabId
+    );
+
+    if (remTabTerms.length === 0 && remTabMds.length === 0) {
+      if (workspaceTabs.length > 1) {
+        closeWorkspaceTab(paneTabId, { skipConfirm: true, silent: true });
+        showToast('Pestaña cerrada');
+        return;
+      }
+      if (isActTab) {
+        const fresh = createTerminalPane({ tabId: paneTabId });
+        termRootTree = fresh;
+        termZoneEl.appendChild(fresh.el);
+        focusedTermPaneId = fresh.id;
+        fresh.boot();
+      }
     }
+
+    if (isActTab && focusedMdPaneId === paneId) {
+      focusedMdPaneId = visibleMdPanes()[0]?.id || null;
+    } else if (!isActTab) {
+      const otherTab = getWorkspaceTabById(paneTabId);
+      if (otherTab && otherTab.focusedMdPaneId === paneId) {
+        otherTab.focusedMdPaneId = remTabMds[0]?.id || null;
+      }
+    }
+
     updateZoneCounts();
     updateFileTreeMarkers();
 
-    if (focusZone === 'markdown') {
+    if (isActTab && focusZone === 'markdown') {
       if (focusedMdPaneId) {
         setFocusZone('markdown', focusedMdPaneId, false);
       } else {
@@ -8342,13 +9067,32 @@
   function closeTerminalPane(paneId) {
     const pane = termPanes.get(paneId);
     if (!pane) return;
-    if (!pane.taskMeta && termPanes.size <= 1) {
+    const paneTabId = pane.tabId || activeWorkspaceTabId;
+    const isActTab = paneTabId === activeWorkspaceTabId;
+    const sameTabTerms = Array.from(termPanes.values()).filter(
+      (p) => (p.tabId || activeWorkspaceTabId) === paneTabId
+    );
+    const sameTabMds = Array.from(mdPanes.values()).filter(
+      (m) => (m.tabId || activeWorkspaceTabId) === paneTabId
+    );
+
+    if (
+      workspaceTabs.length <= 1 &&
+      !pane.taskMeta &&
+      sameTabTerms.length <= 1 &&
+      sameTabMds.length === 0
+    ) {
       showToast('La vista principal mantiene al menos 1 terminal activa');
       return;
     }
 
-    if (zoomedTermPaneId === paneId) {
+    if (isActTab && zoomedTermPaneId === paneId) {
       zoomedTermPaneId = null;
+    } else if (!isActTab) {
+      const otherTab = getWorkspaceTabById(paneTabId);
+      if (otherTab && otherTab.zoomedTermPaneId === paneId) {
+        otherTab.zoomedTermPaneId = null;
+      }
     }
 
     let sibling = null;
@@ -8373,8 +9117,21 @@
       reconcilePrimaryTaskTerminal(closingTaskId);
     }
 
-    if (termPanes.size === 0) {
-      const fresh = createTerminalPane();
+    const remTabTerms = Array.from(termPanes.values()).filter(
+      (p) => (p.tabId || activeWorkspaceTabId) === paneTabId
+    );
+    const remTabMds = Array.from(mdPanes.values()).filter(
+      (m) => (m.tabId || activeWorkspaceTabId) === paneTabId
+    );
+
+    if (remTabTerms.length === 0 && remTabMds.length === 0) {
+      if (workspaceTabs.length > 1) {
+        closeWorkspaceTab(paneTabId, { skipConfirm: true, silent: true });
+        syncTaskCardAfterTermChange(closingTaskId);
+        showToast(closingTaskId ? 'Terminal cerrada' : 'Pestaña cerrada');
+        return;
+      }
+      const fresh = createTerminalPane({ tabId: paneTabId });
       if (termRootTree) {
         attachPaneToTermTree(fresh, 'vertical');
       } else {
@@ -8383,16 +9140,26 @@
       }
       focusedTermPaneId = fresh.id;
       fresh.boot();
-    } else if (focusedTermPaneId === paneId) {
+      if (focusZone === 'terminal') setFocusZone('terminal', fresh.id, false);
+    } else if (isActTab && focusedTermPaneId === paneId) {
       const next = firstTermLeaf(sibling) || firstTermLeaf(termRootTree);
       focusedTermPaneId = next ? next.id : null;
-      if (focusZone === 'terminal' && next) setFocusZone('terminal', next.id, false);
+      if (focusZone === 'terminal') {
+        if (next) setFocusZone('terminal', next.id, false);
+        else if (focusedMdPaneId) setFocusZone('markdown', focusedMdPaneId, false);
+      }
+    } else if (!isActTab) {
+      const otherTab = getWorkspaceTabById(paneTabId);
+      if (otherTab && otherTab.focusedTermPaneId === paneId) {
+        const nextOther = firstTermLeaf(sibling) || firstTermLeaf(otherTab.rootTree);
+        otherTab.focusedTermPaneId = nextOther ? nextOther.id : null;
+      }
     }
 
     refreshSetHomeButtons();
     updateZoneCounts();
     requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
-    syncTaskCardAfterTermChange(pane.taskMeta?.id);
+    syncTaskCardAfterTermChange(closingTaskId);
     scheduleSaveWorkspaceState();
     showToast('Terminal cerrada');
   }
@@ -8497,7 +9264,7 @@
   function getActiveTerminalTaskId() {
     if (!focusedTermPaneId) return null;
     const tp = termPanes.get(focusedTermPaneId);
-    if (!tp || tp.isHidden) return null;
+    if (!tp || isPaneEffectivelyHidden(tp)) return null;
     return tp.taskMeta?.id || tp.worktreeMeta?.taskId || null;
   }
 
@@ -8578,7 +9345,7 @@
       tp.section.classList.remove('is-zone-focused');
       const isTargetTerm = zone === 'terminal' && tp.id === (targetPaneId || focusedTermPaneId);
       if (tp.term) {
-        const nextBlink = isTargetTerm && !tp.isHidden;
+        const nextBlink = isTargetTerm && !isPaneEffectivelyHidden(tp);
         if (tp.term.options.cursorBlink !== nextBlink) {
           tp.term.options.cursorBlink = nextBlink;
         }
@@ -8591,8 +9358,12 @@
     if (zone === 'terminal') {
       const tp = termPanes.get(targetPaneId) || activeTermPane();
       if (!tp) return;
+      if (tp.tabId && tp.tabId !== activeWorkspaceTabId) {
+        switchWorkspaceTab(tp.tabId, { focus: false, announce: false });
+      }
       const changedFocus = focusedTermPaneId !== tp.id;
       focusedTermPaneId = tp.id;
+      syncActiveTabRecordFromGlobals();
       for (const [id, p] of termPanes.entries()) {
         p.section.classList.toggle('is-focused', id === tp.id);
       }
@@ -8609,6 +9380,7 @@
       refreshSetHomeButtons();
       syncWslTopbarLabel();
       syncBackgroundActivityUi();
+      renderWorkspaceTabBar();
       syncFocusedTerminalTaskHighlight({ scrollCard: changedFocus });
       if (changedFocus) {
         scheduleSaveWorkspaceState();
@@ -8674,7 +9446,12 @@
       if (document.activeElement?.closest('.xterm')) document.activeElement.blur();
       const mp = mdPanes.get(targetPaneId) || activeMdPane();
       if (!mp) return;
+      if (mp.tabId && mp.tabId !== activeWorkspaceTabId) {
+        switchWorkspaceTab(mp.tabId, { focus: false, announce: false });
+      }
       focusedMdPaneId = mp.id;
+      syncActiveTabRecordFromGlobals();
+      renderWorkspaceTabBar();
       for (const [id, p] of mdPanes.entries()) {
         p.section.classList.toggle('is-focused', id === mp.id);
       }
@@ -9794,7 +10571,8 @@
     const termShortcutsHtml = isMacPlatform
       ? `
           <div class="mdv-help-section">
-            <h4>Terminales y Tabs (macOS ⌘)</h4>
+            <h4>Terminales y Pestañas (macOS ⌘)</h4>
+            <div class="mdv-help-row"><span>Nueva pestaña · Cambiar pestaña</span><span><kbd class="mdv-kbd">⌘N</kbd> · <kbd class="mdv-kbd">⌃Tab</kbd> o <kbd class="mdv-kbd">⌘⇧[</kbd>/<kbd class="mdv-kbd">⌘⇧]</kbd></span></div>
             <div class="mdv-help-row"><span>Inicio / fin de línea en terminal</span><span><kbd class="mdv-kbd">⌘←</kbd> / <kbd class="mdv-kbd">⌘→</kbd></span></div>
             <div class="mdv-help-row"><span>Palabra ant./sig. · Borrar línea/pal.</span><span><kbd class="mdv-kbd">⌥←/→</kbd> · <kbd class="mdv-kbd">⌘⌫</kbd>/<kbd class="mdv-kbd">⌥⌫</kbd></span></div>
             <div class="mdv-help-row"><span>Moverse entre paneles y zonas</span><span><kbd class="mdv-kbd">⌘[</kbd>/<kbd class="mdv-kbd">⌘]</kbd> o <kbd class="mdv-kbd">⌘⌥ + Flechas</kbd></span></div>
@@ -9811,8 +10589,9 @@
           </div>`
       : `
           <div class="mdv-help-section">
-            <h4>Terminales y Tabs</h4>
-            <div class="mdv-help-row"><span>Moverse entre paneles y pestañas</span><span><kbd class="mdv-kbd">Alt + ← / ↓ / ↑ / →</kbd></span></div>
+            <h4>Terminales y Pestañas</h4>
+            <div class="mdv-help-row"><span>Nueva pestaña · Cambiar pestaña</span><span><kbd class="mdv-kbd">Ctrl+Shift+T</kbd> · <kbd class="mdv-kbd">Ctrl+Tab</kbd> / <kbd class="mdv-kbd">Alt+[ ]</kbd></span></div>
+            <div class="mdv-help-row"><span>Moverse entre paneles y zonas</span><span><kbd class="mdv-kbd">Alt + ← / ↓ / ↑ / →</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">Alt+1..3</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
             <div class="mdv-help-row"><span>Abrir un .md junto a la terminal</span><span><kbd class="mdv-kbd">Alt+M</kbd> (<kbd class="mdv-kbd">Ctrl+P</kbd> fuera de la terminal)</span></div>
             <div class="mdv-help-row"><span>En el buscador: navegar resultados</span><span><kbd class="mdv-kbd">↑ ↓</kbd> · <kbd class="mdv-kbd">Ctrl+N / P</kbd> · <kbd class="mdv-kbd">Ctrl+J / K</kbd></span></div>
@@ -10440,6 +11219,14 @@
         }
         return;
       }
+      if (isCuTagMenuOpen()) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeClickUpTagPopover({ restoreTerminalFocus: true });
+        }
+        return;
+      }
       if (modalEl && !modalEl.hidden && e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -10462,6 +11249,15 @@
       const inXterm = Boolean(e.target?.closest?.('.xterm'));
       const inInput = !inXterm && Boolean(e.target?.matches?.('input, textarea, select'));
       const isCtrlAlt = (e.ctrlKey && e.altKey && !e.metaKey) || (!inInput && isAltGraph && !e.metaKey);
+
+      // Ctrl+Tab / Ctrl+Shift+Tab (Windows, Linux & macOS ⌃Tab) => cycle workspace tabs
+      if (e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'Tab') {
+        e.preventDefault();
+        e.stopPropagation();
+        resetVimPending();
+        cycleWorkspaceTab(e.shiftKey ? -1 : 1);
+        return;
+      }
 
       // macOS Command (⌘) unified shortcut system
       if (isMacPlatform && e.metaKey && !e.ctrlKey) {
@@ -10499,14 +11295,22 @@
             return;
           }
 
-          // ⌘[ / ⌘] => spatial focus left / right; ⌘⇧[ / ⌘⇧] => switch Markdown / ClickUp tab
+          // ⌘N => open new workspace tab
+          if (!e.shiftKey && (e.code === 'KeyN' || kLow === 'n')) {
+            e.preventDefault();
+            e.stopPropagation();
+            resetVimPending();
+            createWorkspaceTab();
+            return;
+          }
+
+          // ⌘[ / ⌘] => spatial focus left / right; ⌘⇧[ / ⌘⇧] => switch workspace tab
           if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
             e.preventDefault();
             e.stopPropagation();
             resetVimPending();
             if (e.shiftKey) {
-              const nextTab = SIDE_TABS[(SIDE_TABS.indexOf(activeSideTab) + 1) % SIDE_TABS.length];
-              switchSideTab(nextTab, { focusTab: true });
+              cycleWorkspaceTab(e.code === 'BracketRight' ? 1 : -1);
             } else {
               handleSpatialFocusNavigation(e.code === 'BracketLeft' ? 'left' : 'right');
             }
@@ -10753,6 +11557,22 @@
         }
       }
 
+      // New workspace tab with Ctrl+Shift+T (Windows / Linux)
+      if (
+        !isMacPlatform &&
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        (e.code === 'KeyT' || e.key?.toLowerCase() === 't')
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        resetVimPending();
+        createWorkspaceTab();
+        return;
+      }
+
       // Close focused terminal with Ctrl+Shift+W
       if (!isMacPlatform && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'KeyW' || e.key?.toLowerCase() === 'w')) {
         e.preventDefault();
@@ -10870,8 +11690,15 @@
         }
       }
 
-      // 2. Quick Side Panel Tab & Visibility Shortcuts (Alt+1..3 = Tabs, Alt+M = buscador Markdown, Alt+B = Toggle Side Panel)
+      // 2. Quick Side Panel Tab & Visibility Shortcuts (Alt+1..3 = Tabs, Alt+M = buscador Markdown, Alt+B = Toggle Side Panel, Alt+[ / Alt+] = Workspace Tabs)
       if (!isMacPlatform && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && !isAltGraph) {
+        if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+          e.preventDefault();
+          e.stopPropagation();
+          resetVimPending();
+          cycleWorkspaceTab(e.code === 'BracketRight' ? 1 : -1);
+          return;
+        }
         if (e.code === 'KeyT') {
           // Alt+T => nueva terminal; se abre abajo o al lado según dónde haya más espacio
           e.preventDefault();
@@ -11275,9 +12102,10 @@
       if (!pane) return;
       const scroller = pane.scroller;
 
-      if (e.key === 'Tab' && mdPanes.size > 1) {
+      const visMdsInTab = visibleMdPanes();
+      if (e.key === 'Tab' && visMdsInTab.length > 1) {
         e.preventDefault();
-        const ids = Array.from(mdPanes.keys());
+        const ids = visMdsInTab.map((m) => m.id);
         const nextId = ids[(ids.indexOf(pane.id) + 1) % ids.length];
         setFocusZone('markdown', nextId);
         return;
@@ -11518,6 +12346,7 @@
         !isIbxMenuOpen() &&
         !isTermMoreMenuOpen() &&
         !isCuSessionsMenuOpen() &&
+        !isCuTagMenuOpen() &&
         !(e.getModifierState && e.getModifierState('AltGraph'))
       ) {
         return;
@@ -12829,7 +13658,8 @@
         t.listName || '',
         t.folderName || '',
         t.creator?.name || '',
-        ...assignees.map((a) => a.name || '')
+        ...assignees.map((a) => a.name || ''),
+        ...(Array.isArray(t.tags) ? t.tags.map((tg) => tg?.name || '') : [])
       ]
         .join(' ')
         .toLowerCase();
@@ -13000,7 +13830,7 @@
 
   function isPaneFocusedInForeground(pane) {
     return Boolean(
-      pane && !pane.isHidden && focusZone === 'terminal' && focusedTermPaneId === pane.id
+      pane && !isPaneEffectivelyHidden(pane) && focusZone === 'terminal' && focusedTermPaneId === pane.id
     );
   }
 
@@ -13084,6 +13914,7 @@
       bgJumpTargetPaneId = null;
       bgActivityBtnEl.hidden = true;
     }
+    renderWorkspaceTabBar();
   }
 
   bgActivityBtnEl?.addEventListener('click', (e) => {
@@ -13091,6 +13922,9 @@
     e.stopPropagation();
     const pane = bgJumpTargetPaneId ? termPanes.get(bgJumpTargetPaneId) : null;
     if (!pane) return;
+    if (pane.tabId && pane.tabId !== activeWorkspaceTabId) {
+      switchWorkspaceTab(pane.tabId, { focus: false, announce: false });
+    }
     if (pane.isHidden) {
       showTerminalPane(pane.id);
     } else {
@@ -13560,6 +14394,7 @@
     }
 
     closeTaskClaudeSessionsMenu({ restoreTerminalFocus: false });
+    closeClickUpTagPopover({ restoreTerminalFocus: false });
     closeWslMenu({ restoreTerminalFocus: false });
     closeIbxMenu({ restoreTerminalFocus: false });
     closeTermMoreMenu({ restoreTerminalFocus: false });
@@ -13586,6 +14421,629 @@
       cuSessionsMenuState.loading = false;
       renderCuSessionsPopoverContent();
       positionCuSessionsPopover();
+    }
+  }
+
+  // =========================================================================
+  // CLICKUP TASK TAG CHIPS & SPACE TAG PICKER / CREATOR POPOVER
+  // =========================================================================
+  const CU_NEW_TAG_COLORS = ['#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6', '#ec4899'];
+  let cuTagPopoverEl = null;
+  let cuTagPopInputEl = null;
+  let cuTagPopListEl = null;
+  let cuTagPopCreateBoxEl = null;
+  const cuTagMenuState = {
+    open: false,
+    taskId: '',
+    spaceId: '',
+    anchorEl: null,
+    loading: false,
+    query: '',
+    highlightIdx: 0,
+    selectedColor: CU_NEW_TAG_COLORS[3],
+    visibleItems: [] // [{ kind: 'tag', tag } | { kind: 'create', name }]
+  };
+
+  function isCuTagMenuOpen() {
+    return Boolean(cuTagMenuState.open && cuTagPopoverEl && !cuTagPopoverEl.hidden);
+  }
+
+  function renderClickUpTaskTagsRowHtml(t) {
+    if (!t?.id) return '';
+    const tags = Array.isArray(t.tags) ? t.tags.filter((tg) => tg?.name) : [];
+    const chipsHtml = tags
+      .map((tg) => {
+        const safeColor =
+          sanitizeCssColor(tg.bgColor) || sanitizeCssColor(tg.fgColor) || '#64748b';
+        return `<span class="mdv-cu-tag-chip" style="--cu-tag-color:${escapeHtmlAttr(safeColor)}" title="Etiqueta: ${escapeHtmlAttr(tg.name)}"><span class="mdv-cu-tag-dot" aria-hidden="true"></span><span class="mdv-cu-tag-label">${escapeHtmlText(tg.name)}</span><button type="button" class="mdv-cu-tag-remove" data-cu-remove-tag="${escapeHtmlAttr(tg.name)}" data-cu-tag-task="${escapeHtmlAttr(t.id)}" title="Quitar etiqueta ${escapeHtmlAttr(tg.name)}" aria-label="Quitar etiqueta ${escapeHtmlAttr(tg.name)}">×</button></span>`;
+      })
+      .join('');
+    const isPopOpen = isCuTagMenuOpen() && cuTagMenuState.taskId === t.id;
+    const addLabel = tags.length > 0 ? '+' : '+ Etiqueta';
+    const addBtnHtml = `<button type="button" class="mdv-cu-tag-add-btn${isPopOpen ? ' is-open' : ''}" data-cu-add-tag="${escapeHtmlAttr(t.id)}" aria-haspopup="true" aria-expanded="${isPopOpen ? 'true' : 'false'}" title="Ver o agregar etiquetas">${addLabel}</button>`;
+    return `<div class="mdv-cu-tags-row" data-cu-tags-slot="${escapeHtmlAttr(t.id)}">${chipsHtml}${addBtnHtml}</div>`;
+  }
+
+  function syncSingleTaskCardTagsDom(taskId) {
+    if (!taskId || !cuTaskListEl) return;
+    const task = findClickUpTaskById(taskId);
+    if (!task) return;
+    const slot = cuTaskListEl.querySelector(
+      `.mdv-cu-task-item[data-cu-task-id="${CSS.escape(taskId)}"] [data-cu-tags-slot]`
+    );
+    if (!slot) return;
+    const temp = document.createElement('div');
+    temp.innerHTML = renderClickUpTaskTagsRowHtml(task);
+    const nextRow = temp.firstElementChild;
+    if (!nextRow) return;
+    slot.replaceWith(nextRow);
+    if (isCuTagMenuOpen() && cuTagMenuState.taskId === taskId) {
+      const nextBtn = nextRow.querySelector('[data-cu-add-tag]');
+      if (nextBtn) {
+        cuTagMenuState.anchorEl = nextBtn;
+      }
+    }
+  }
+
+  function applyLocalClickUpTaskTagsPatch(taskId, computeNextTags) {
+    if (!taskId) return null;
+    let prevTags = null;
+    let updatedTask = null;
+    const patchObj = (t) => {
+      if (!t || t.id !== taskId) return;
+      if (!prevTags) {
+        prevTags = Array.isArray(t.tags) ? t.tags.map((x) => ({ ...x })) : [];
+      }
+      t.tags = computeNextTags(Array.isArray(t.tags) ? t.tags : []);
+      updatedTask = t;
+    };
+    for (const t of cuState.tasks) {
+      if (t?.id === taskId) patchObj(t);
+    }
+    if (cuState.pinnedTasks.has(taskId)) {
+      patchObj(cuState.pinnedTasks.get(taskId));
+    }
+    syncSingleTaskCardTagsDom(taskId);
+    return { prevTags: prevTags || [], task: updatedTask };
+  }
+
+  function getMergedSpaceTagsForTask(task) {
+    const map = new Map(); // lowerName -> { name, bgColor, fgColor }
+    const addCandidate = (tg) => {
+      const name = String(tg?.name || '').trim();
+      if (!name) return;
+      const key = name.toLowerCase();
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, {
+          name,
+          bgColor: tg.bgColor || null,
+          fgColor: tg.fgColor || null
+        });
+      } else {
+        if (!prev.bgColor && tg.bgColor) prev.bgColor = tg.bgColor;
+        if (!prev.fgColor && tg.fgColor) prev.fgColor = tg.fgColor;
+      }
+    };
+
+    const sid = String(task?.spaceId || '').trim();
+    if (sid && cuState.spaceTagsBySpaceId.has(sid)) {
+      for (const tg of cuState.spaceTagsBySpaceId.get(sid) || []) {
+        addCandidate(tg);
+      }
+    }
+    if (Array.isArray(task?.tags)) {
+      for (const tg of task.tags) addCandidate(tg);
+    }
+    for (const other of getMergedAllKnownTasks()) {
+      if (sid && other?.spaceId && String(other.spaceId) !== sid) continue;
+      if (Array.isArray(other?.tags)) {
+        for (const tg of other.tags) addCandidate(tg);
+      }
+    }
+    return Array.from(map.values());
+  }
+
+  async function fetchSpaceTagsForClickUpSpace(spaceId, { refresh = false } = {}) {
+    const sid = String(spaceId || '').trim();
+    if (!sid) return [];
+    if (!refresh && cuState.spaceTagsBySpaceId.has(sid)) {
+      return cuState.spaceTagsBySpaceId.get(sid) || [];
+    }
+    try {
+      const qs = new URLSearchParams({ spaceId: sid });
+      if (refresh) qs.set('refresh', 'true');
+      const res = await fetch(`/api/clickup/space-tags?${qs.toString()}`, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.ok && Array.isArray(data.tags)) {
+        cuState.spaceTagsBySpaceId.set(sid, data.tags);
+        return data.tags;
+      }
+    } catch {}
+    return cuState.spaceTagsBySpaceId.get(sid) || [];
+  }
+
+  async function addTagToClickUpTask(task, tagSpec, { createInSpace = false } = {}) {
+    if (!task?.id) return;
+    const cleanName = String(tagSpec?.name || '').trim();
+    if (!cleanName) return;
+    const low = cleanName.toLowerCase();
+    const curTags = Array.isArray(task.tags) ? task.tags : [];
+    if (curTags.some((tg) => String(tg?.name || '').trim().toLowerCase() === low)) {
+      return;
+    }
+
+    const bgColor = sanitizeCssColor(tagSpec?.bgColor) || '#3b82f6';
+    const fgColor = sanitizeCssColor(tagSpec?.fgColor) || '#ffffff';
+    const newEntry = { name: cleanName, bgColor, fgColor };
+
+    const snap = applyLocalClickUpTaskTagsPatch(task.id, (prev) => [...prev, newEntry]);
+    if (task.spaceId) {
+      const sid = String(task.spaceId);
+      const cached = cuState.spaceTagsBySpaceId.get(sid) || [];
+      if (!cached.some((x) => String(x?.name || '').trim().toLowerCase() === low)) {
+        cuState.spaceTagsBySpaceId.set(sid, [...cached, newEntry]);
+      }
+    }
+    if (isCuTagMenuOpen() && cuTagMenuState.taskId === task.id) {
+      if (createInSpace && cuTagPopInputEl) {
+        cuTagPopInputEl.value = '';
+        cuTagMenuState.query = '';
+        cuTagMenuState.highlightIdx = 0;
+      }
+      renderClickUpTagPopoverList();
+      positionClickUpTagPopover();
+    }
+
+    try {
+      const res = await fetch('/api/clickup/task-tag', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          taskId: task.id,
+          spaceId: task.spaceId || undefined,
+          tagName: cleanName,
+          bgColor,
+          fgColor,
+          createInSpace: Boolean(createInSpace)
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'No se pudo agregar la etiqueta en ClickUp.');
+      }
+      showToast(`Etiqueta agregada: ${cleanName}`);
+    } catch (err) {
+      if (snap) {
+        applyLocalClickUpTaskTagsPatch(task.id, () => snap.prevTags);
+      }
+      if (isCuTagMenuOpen() && cuTagMenuState.taskId === task.id) {
+        renderClickUpTagPopoverList();
+        positionClickUpTagPopover();
+      }
+      showToast(err?.message || 'Error al agregar etiqueta en ClickUp');
+    }
+  }
+
+  async function removeTagFromClickUpTask(task, tagName) {
+    if (!task?.id) return;
+    const cleanName = String(tagName || '').trim();
+    if (!cleanName) return;
+    const low = cleanName.toLowerCase();
+
+    const snap = applyLocalClickUpTaskTagsPatch(task.id, (prev) =>
+      prev.filter((tg) => String(tg?.name || '').trim().toLowerCase() !== low)
+    );
+    if (isCuTagMenuOpen() && cuTagMenuState.taskId === task.id) {
+      renderClickUpTagPopoverList();
+      positionClickUpTagPopover();
+    }
+
+    try {
+      const res = await fetch('/api/clickup/task-tag/remove', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          taskId: task.id,
+          tagName: cleanName
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'No se pudo quitar la etiqueta en ClickUp.');
+      }
+      showToast(`Etiqueta quitada: ${cleanName}`);
+    } catch (err) {
+      if (snap) {
+        applyLocalClickUpTaskTagsPatch(task.id, () => snap.prevTags);
+      }
+      if (isCuTagMenuOpen() && cuTagMenuState.taskId === task.id) {
+        renderClickUpTagPopoverList();
+        positionClickUpTagPopover();
+      }
+      showToast(err?.message || 'Error al quitar etiqueta en ClickUp');
+    }
+  }
+
+  function closeClickUpTagPopover({ restoreTerminalFocus = false } = {}) {
+    if (cuTagMenuState.anchorEl) {
+      cuTagMenuState.anchorEl.classList.remove('is-open');
+      cuTagMenuState.anchorEl.setAttribute('aria-expanded', 'false');
+    }
+    cuTagMenuState.open = false;
+    cuTagMenuState.taskId = '';
+    cuTagMenuState.spaceId = '';
+    cuTagMenuState.anchorEl = null;
+    cuTagMenuState.loading = false;
+    cuTagMenuState.query = '';
+    cuTagMenuState.highlightIdx = 0;
+    cuTagMenuState.visibleItems = [];
+    if (cuTagPopoverEl) {
+      cuTagPopoverEl.hidden = true;
+    }
+    if (restoreTerminalFocus && focusZone === 'terminal') {
+      requestAnimationFrame(() => activeTermPane()?.term?.focus?.());
+    }
+  }
+
+  function positionClickUpTagPopover() {
+    if (!cuTagPopoverEl || cuTagPopoverEl.hidden || !cuTagMenuState.anchorEl) return;
+    const anchorRect = cuTagMenuState.anchorEl.getBoundingClientRect();
+    const popRect = cuTagPopoverEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 8;
+
+    let left = anchorRect.left;
+    if (left + popRect.width > vw - margin) {
+      left = Math.max(margin, vw - popRect.width - margin);
+    }
+    if (left < margin) left = margin;
+
+    let top = anchorRect.bottom + 5;
+    if (top + popRect.height > vh - margin && anchorRect.top - popRect.height - 5 >= margin) {
+      top = anchorRect.top - popRect.height - 5;
+    }
+
+    cuTagPopoverEl.style.left = `${Math.round(left)}px`;
+    cuTagPopoverEl.style.top = `${Math.round(top)}px`;
+  }
+
+  function activateHighlightedClickUpTagItem() {
+    const task = findClickUpTaskById(cuTagMenuState.taskId);
+    if (!task) return;
+    const items = cuTagMenuState.visibleItems;
+    if (!items.length) return;
+    const idx = Math.max(0, Math.min(items.length - 1, cuTagMenuState.highlightIdx));
+    const item = items[idx];
+    if (!item) return;
+
+    if (item.kind === 'create') {
+      addTagToClickUpTask(
+        task,
+        {
+          name: item.name,
+          bgColor: cuTagMenuState.selectedColor,
+          fgColor: '#ffffff'
+        },
+        { createInSpace: true }
+      );
+      return;
+    }
+    if (item.kind === 'tag' && item.tag) {
+      const low = String(item.tag.name || '').trim().toLowerCase();
+      const assigned = (Array.isArray(task.tags) ? task.tags : []).some(
+        (tg) => String(tg?.name || '').trim().toLowerCase() === low
+      );
+      if (assigned) {
+        removeTagFromClickUpTask(task, item.tag.name);
+      } else {
+        addTagToClickUpTask(task, item.tag, { createInSpace: false });
+      }
+    }
+  }
+
+  function renderClickUpTagPopoverList() {
+    if (!cuTagPopListEl || !cuTagPopCreateBoxEl) return;
+    const task = findClickUpTaskById(cuTagMenuState.taskId);
+    if (!task) return;
+
+    const assignedSet = new Set(
+      (Array.isArray(task.tags) ? task.tags : [])
+        .map((tg) => String(tg?.name || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const allTags = getMergedSpaceTagsForTask(task);
+    const rawQ = String(cuTagMenuState.query || '').trim();
+    const lowQ = rawQ.toLowerCase();
+
+    const filtered = allTags
+      .filter((tg) => !lowQ || tg.name.toLowerCase().includes(lowQ))
+      .sort((a, b) => {
+        const aOn = assignedSet.has(a.name.toLowerCase());
+        const bOn = assignedSet.has(b.name.toLowerCase());
+        if (aOn !== bOn) return aOn ? -1 : 1;
+        return a.name.localeCompare(b.name, 'es', { sensitivity: 'base' });
+      });
+
+    const exactExists =
+      Boolean(lowQ) && allTags.some((tg) => tg.name.trim().toLowerCase() === lowQ);
+    const canCreate = Boolean(rawQ) && !exactExists;
+
+    const visibleItems = filtered.map((tag) => ({ kind: 'tag', tag }));
+    if (canCreate) {
+      visibleItems.push({ kind: 'create', name: rawQ });
+    }
+    cuTagMenuState.visibleItems = visibleItems;
+    if (cuTagMenuState.highlightIdx >= visibleItems.length) {
+      cuTagMenuState.highlightIdx = Math.max(0, visibleItems.length - 1);
+    }
+
+    if (filtered.length === 0) {
+      if (cuTagMenuState.loading) {
+        cuTagPopListEl.innerHTML = `<div class="mdv-cu-tag-empty">Cargando etiquetas del Space…</div>`;
+      } else if (!canCreate) {
+        cuTagPopListEl.innerHTML = `<div class="mdv-cu-tag-empty">Escribe un nombre para crear una etiqueta nueva.</div>`;
+      } else {
+        cuTagPopListEl.innerHTML = `<div class="mdv-cu-tag-empty">No existe «${escapeHtmlText(rawQ)}» en este Space.</div>`;
+      }
+    } else {
+      cuTagPopListEl.innerHTML = filtered
+        .map((tg, idx) => {
+          const isAssigned = assignedSet.has(tg.name.toLowerCase());
+          const isHi = idx === cuTagMenuState.highlightIdx;
+          const color =
+            sanitizeCssColor(tg.bgColor) || sanitizeCssColor(tg.fgColor) || '#64748b';
+          return `<button type="button" class="mdv-cu-tag-option${isAssigned ? ' is-assigned' : ''}${isHi ? ' is-highlighted' : ''}" style="--cu-tag-color:${escapeHtmlAttr(color)}" data-cu-tag-opt-idx="${idx}">
+            <span class="mdv-cu-tag-option-swatch" aria-hidden="true"></span>
+            <span class="mdv-cu-tag-option-name">${escapeHtmlText(tg.name)}</span>
+            <span class="mdv-cu-tag-option-check">${isAssigned ? '✓' : ''}</span>
+          </button>`;
+        })
+        .join('');
+    }
+
+    if (canCreate) {
+      const createIdx = visibleItems.length - 1;
+      const isCreateHi = cuTagMenuState.highlightIdx === createIdx;
+      const selColor = cuTagMenuState.selectedColor || CU_NEW_TAG_COLORS[3];
+      cuTagPopCreateBoxEl.hidden = false;
+      cuTagPopCreateBoxEl.innerHTML = `
+        <button type="button" class="mdv-cu-tag-option${isCreateHi ? ' is-highlighted' : ''}" style="--cu-tag-color:${escapeHtmlAttr(selColor)}" data-cu-tag-create-now="1">
+          <span class="mdv-cu-tag-option-swatch" aria-hidden="true"></span>
+          <span class="mdv-cu-tag-option-name">+ Crear etiqueta «<strong>${escapeHtmlText(rawQ)}</strong>»</span>
+        </button>
+        <div class="mdv-cu-tag-palette" role="radiogroup" aria-label="Color de nueva etiqueta">
+          <span class="mdv-cu-tag-palette-label">Color:</span>
+          ${CU_NEW_TAG_COLORS.map(
+            (hex) =>
+              `<button type="button" class="mdv-cu-tag-color-btn${hex === selColor ? ' is-selected' : ''}" style="background:${hex}" data-cu-tag-pick-color="${hex}" title="Color ${hex}" aria-label="Color ${hex}"></button>`
+          ).join('')}
+        </div>`;
+    } else {
+      cuTagPopCreateBoxEl.hidden = true;
+      cuTagPopCreateBoxEl.innerHTML = '';
+    }
+  }
+
+  function ensureClickUpTagPopoverDom() {
+    if (cuTagPopoverEl) return cuTagPopoverEl;
+    const pop = document.createElement('div');
+    pop.id = 'mdv-cu-tag-popover';
+    pop.className = 'mdv-cu-tag-popover';
+    pop.hidden = true;
+    pop.innerHTML = `
+      <div class="mdv-pop-head">
+        <span data-cu-tag-pop-title>Etiquetas</span>
+        <button type="button" class="mdv-pane-btn" data-cu-tag-pop-refresh title="Actualizar etiquetas del Space">↻</button>
+      </div>
+      <div class="mdv-cu-tag-pop-head">
+        <input type="text" class="mdv-cu-tag-pop-input" placeholder="Buscar o crear etiqueta..." autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="mdv-cu-tag-pop-list"></div>
+      <div class="mdv-cu-tag-create-box" hidden></div>`;
+    document.body.appendChild(pop);
+
+    cuTagPopInputEl = pop.querySelector('.mdv-cu-tag-pop-input');
+    cuTagPopListEl = pop.querySelector('.mdv-cu-tag-pop-list');
+    cuTagPopCreateBoxEl = pop.querySelector('.mdv-cu-tag-create-box');
+
+    cuTagPopInputEl.addEventListener('input', () => {
+      cuTagMenuState.query = cuTagPopInputEl.value;
+      cuTagMenuState.highlightIdx = 0;
+      renderClickUpTagPopoverList();
+      positionClickUpTagPopover();
+    });
+
+    cuTagPopInputEl.addEventListener('keydown', (ev) => {
+      ev.stopPropagation();
+      const total = cuTagMenuState.visibleItems.length;
+      const kLow = ev.key ? ev.key.toLowerCase() : '';
+      if (
+        ev.key === 'ArrowDown' ||
+        (ev.ctrlKey && !ev.altKey && !ev.metaKey && (kLow === 'j' || kLow === 'n'))
+      ) {
+        ev.preventDefault();
+        if (total > 0) {
+          cuTagMenuState.highlightIdx = (cuTagMenuState.highlightIdx + 1) % total;
+          renderClickUpTagPopoverList();
+          cuTagPopoverEl
+            ?.querySelector('.mdv-cu-tag-option.is-highlighted')
+            ?.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
+      if (
+        ev.key === 'ArrowUp' ||
+        (ev.ctrlKey && !ev.altKey && !ev.metaKey && (kLow === 'k' || kLow === 'p'))
+      ) {
+        ev.preventDefault();
+        if (total > 0) {
+          cuTagMenuState.highlightIdx = (cuTagMenuState.highlightIdx - 1 + total) % total;
+          renderClickUpTagPopoverList();
+          cuTagPopoverEl
+            ?.querySelector('.mdv-cu-tag-option.is-highlighted')
+            ?.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        activateHighlightedClickUpTagItem();
+        return;
+      }
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeClickUpTagPopover({ restoreTerminalFocus: focusZone === 'terminal' });
+      }
+    });
+
+    pop.addEventListener('mousedown', (ev) => {
+      if (!ev.target.closest('input')) {
+        ev.preventDefault();
+      }
+    });
+
+    pop.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const refreshBtn = ev.target.closest('[data-cu-tag-pop-refresh]');
+      if (refreshBtn) {
+        ev.preventDefault();
+        if (cuTagMenuState.spaceId) {
+          cuTagMenuState.loading = true;
+          renderClickUpTagPopoverList();
+          await fetchSpaceTagsForClickUpSpace(cuTagMenuState.spaceId, { refresh: true });
+          cuTagMenuState.loading = false;
+          renderClickUpTagPopoverList();
+          positionClickUpTagPopover();
+        }
+        cuTagPopInputEl?.focus();
+        return;
+      }
+
+      const colorBtn = ev.target.closest('[data-cu-tag-pick-color]');
+      if (colorBtn) {
+        ev.preventDefault();
+        const hex = colorBtn.getAttribute('data-cu-tag-pick-color');
+        if (hex) {
+          cuTagMenuState.selectedColor = hex;
+          renderClickUpTagPopoverList();
+        }
+        cuTagPopInputEl?.focus();
+        return;
+      }
+
+      const createBtn = ev.target.closest('[data-cu-tag-create-now]');
+      if (createBtn) {
+        ev.preventDefault();
+        const task = findClickUpTaskById(cuTagMenuState.taskId);
+        const rawQ = String(cuTagMenuState.query || '').trim();
+        if (task && rawQ) {
+          await addTagToClickUpTask(
+            task,
+            {
+              name: rawQ,
+              bgColor: cuTagMenuState.selectedColor,
+              fgColor: '#ffffff'
+            },
+            { createInSpace: true }
+          );
+        }
+        cuTagPopInputEl?.focus();
+        return;
+      }
+
+      const optBtn = ev.target.closest('[data-cu-tag-opt-idx]');
+      if (optBtn) {
+        ev.preventDefault();
+        const idx = Number(optBtn.getAttribute('data-cu-tag-opt-idx'));
+        if (Number.isInteger(idx) && idx >= 0 && idx < cuTagMenuState.visibleItems.length) {
+          cuTagMenuState.highlightIdx = idx;
+          activateHighlightedClickUpTagItem();
+        }
+        cuTagPopInputEl?.focus();
+      }
+    });
+
+    document.addEventListener('mousedown', (ev) => {
+      if (!isCuTagMenuOpen()) return;
+      if (cuTagPopoverEl.contains(ev.target)) return;
+      if (cuTagMenuState.anchorEl && cuTagMenuState.anchorEl.contains(ev.target)) return;
+      closeClickUpTagPopover({ restoreTerminalFocus: false });
+    });
+
+    window.addEventListener(
+      'scroll',
+      (ev) => {
+        if (!isCuTagMenuOpen()) return;
+        if (cuTagPopoverEl && cuTagPopoverEl.contains(ev.target)) return;
+        closeClickUpTagPopover({ restoreTerminalFocus: false });
+      },
+      true
+    );
+
+    window.addEventListener('resize', () => {
+      if (isCuTagMenuOpen()) {
+        closeClickUpTagPopover({ restoreTerminalFocus: false });
+      }
+    });
+
+    cuTagPopoverEl = pop;
+    return pop;
+  }
+
+  async function toggleClickUpTagPopover(taskId, anchorBtn) {
+    if (!taskId || !anchorBtn) return;
+    if (isCuTagMenuOpen() && cuTagMenuState.taskId === taskId) {
+      closeClickUpTagPopover({ restoreTerminalFocus: false });
+      return;
+    }
+
+    const task = findClickUpTaskById(taskId);
+    if (!task) return;
+
+    closeClickUpTagPopover({ restoreTerminalFocus: false });
+    closeTaskClaudeSessionsMenu({ restoreTerminalFocus: false });
+    closeWslMenu({ restoreTerminalFocus: false });
+    closeIbxMenu({ restoreTerminalFocus: false });
+    closeTermMoreMenu({ restoreTerminalFocus: false });
+    closeHomeMenu({ restoreTerminalFocus: false });
+    closeSettingsMenu({ restoreTerminalFocus: false });
+
+    const pop = ensureClickUpTagPopoverDom();
+    const code = task.customId || `#${task.id}`;
+    const titleEl = pop.querySelector('[data-cu-tag-pop-title]');
+    if (titleEl) {
+      titleEl.textContent = `Etiquetas · ${code}`;
+    }
+
+    cuTagMenuState.open = true;
+    cuTagMenuState.taskId = taskId;
+    cuTagMenuState.spaceId = String(task.spaceId || '').trim();
+    cuTagMenuState.anchorEl = anchorBtn;
+    cuTagMenuState.query = '';
+    cuTagMenuState.highlightIdx = 0;
+    cuTagMenuState.loading = Boolean(
+      cuTagMenuState.spaceId && !cuState.spaceTagsBySpaceId.has(cuTagMenuState.spaceId)
+    );
+    anchorBtn.classList.add('is-open');
+    anchorBtn.setAttribute('aria-expanded', 'true');
+
+    if (cuTagPopInputEl) {
+      cuTagPopInputEl.value = '';
+    }
+    renderClickUpTagPopoverList();
+    pop.hidden = false;
+    positionClickUpTagPopover();
+    requestAnimationFrame(() => cuTagPopInputEl?.focus());
+
+    if (cuTagMenuState.spaceId) {
+      await fetchSpaceTagsForClickUpSpace(cuTagMenuState.spaceId, { refresh: false });
+      if (cuTagMenuState.open && cuTagMenuState.taskId === taskId) {
+        cuTagMenuState.loading = false;
+        renderClickUpTagPopoverList();
+        positionClickUpTagPopover();
+      }
     }
   }
 
@@ -13625,6 +15083,9 @@
         }
         cuState.pinnedTasks.set(task.id, task);
         reconcilePrimaryTaskTerminal(task.id, { preferredPaneId: p.id });
+        if (p.tabId && p.tabId !== activeWorkspaceTabId) {
+          switchWorkspaceTab(p.tabId, { focus: false, announce: false });
+        }
         if (p.isHidden) {
           showTerminalPane(p.id);
         } else {
@@ -13664,6 +15125,9 @@
       existingPane.resumedClaudeSessionId = rawSid;
       cuState.pinnedTasks.set(task.id, task);
       reconcilePrimaryTaskTerminal(task.id, { preferredPaneId: existingPane.id });
+      if (existingPane.tabId && existingPane.tabId !== activeWorkspaceTabId) {
+        switchWorkspaceTab(existingPane.tabId, { focus: false, announce: false });
+      }
       if (existingPane.isHidden) {
         showTerminalPane(existingPane.id);
       } else {
@@ -13958,6 +15422,7 @@
             </div>
           </div>
           <div class="mdv-cu-task-title">${escapeHtmlText(t.name)}</div>
+          ${renderClickUpTaskTagsRowHtml(t)}
           <div class="mdv-cu-pr-slot" data-cu-pr-slot${prRowsHtml ? '' : ' hidden'}>${prRowsHtml}</div>
           <div class="mdv-cu-task-meta">
             ${areasHtml}
@@ -14440,6 +15905,28 @@
   });
 
   cuTaskListEl?.addEventListener('click', async (e) => {
+    const removeTagBtn = e.target.closest('[data-cu-remove-tag]');
+    if (removeTagBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const tagName = removeTagBtn.getAttribute('data-cu-remove-tag');
+      const taskId = removeTagBtn.getAttribute('data-cu-tag-task');
+      const task = findClickUpTaskById(taskId);
+      if (task && tagName) {
+        await removeTagFromClickUpTask(task, tagName);
+      }
+      return;
+    }
+    const addTagBtn = e.target.closest('[data-cu-add-tag]');
+    if (addTagBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const taskId = addTagBtn.getAttribute('data-cu-add-tag');
+      if (taskId) {
+        await toggleClickUpTagPopover(taskId, addTagBtn);
+      }
+      return;
+    }
     const sessionsBtn = e.target.closest('[data-cu-sessions-btn]');
     if (sessionsBtn) {
       e.preventDefault();
@@ -15170,6 +16657,21 @@
       return;
     }
 
+    if (existingPane.tabId && existingPane.tabId !== activeWorkspaceTabId) {
+      switchWorkspaceTab(existingPane.tabId, { focus: false, announce: false });
+      if (existingPane.isHidden) {
+        showTerminalPane(existingPane.id);
+      } else {
+        clearZoomedTerminalPane({ fit: false });
+        existingPane.ensureHealthyConnection?.({ afterWake: false });
+        setFocusZone('terminal', existingPane.id, false);
+        requestAnimationFrame(() => {
+          fitAllTerminals(false, { repaint: true });
+        });
+      }
+      return;
+    }
+
     if (existingPane.isHidden) {
       showTerminalPane(existingPane.id);
     } else if (zoomedTermPaneId && zoomedTermPaneId !== existingPane.id) {
@@ -15836,6 +17338,21 @@
       return;
     }
 
+    if (existingPane.tabId && existingPane.tabId !== activeWorkspaceTabId) {
+      switchWorkspaceTab(existingPane.tabId, { focus: false, announce: false });
+      if (existingPane.isHidden) {
+        showTerminalPane(existingPane.id);
+      } else {
+        clearZoomedTerminalPane({ fit: false });
+        existingPane.ensureHealthyConnection?.({ afterWake: false });
+        setFocusZone('terminal', existingPane.id, false);
+        requestAnimationFrame(() => {
+          fitAllTerminals(false, { repaint: true });
+        });
+      }
+      return;
+    }
+
     if (existingPane.isHidden) {
       showTerminalPane(existingPane.id);
     } else if (zoomedTermPaneId && zoomedTermPaneId !== existingPane.id) {
@@ -15945,6 +17462,9 @@
     const pid = taskTerminals.get(msg.itemKey);
     const p = pid ? termPanes.get(pid) : null;
     if (p && !p.isHidden) {
+      if (p.tabId && p.tabId !== activeWorkspaceTabId) {
+        switchWorkspaceTab(p.tabId, { focus: false, announce: false });
+      }
       setFocusZone('terminal', p.id, false);
     } else {
       toggleGmailMessageTerminal(msg);
@@ -17274,12 +18794,13 @@
   //   2) Tabbed Side Panel on the Right (#mdv-side-zone: [Markdown | Clickup])
   // =========================================================================
   const pendingMdRestore = [];
-  function restoreTermTreeNode(savedNode) {
+  function restoreTermTreeNode(savedNode, tabId = '') {
     if (!savedNode || typeof savedNode !== 'object') return null;
     if (savedNode.type === 'pane' && savedNode.kind === 'markdown') {
       const mp = createMarkdownPane({
         filePath: savedNode.filePath || '',
-        relPath: savedNode.relPath || savedNode.filePath || 'Markdown'
+        relPath: savedNode.relPath || savedNode.filePath || 'Markdown',
+        tabId
       });
       pendingMdRestore.push(mp);
       return mp;
@@ -17288,6 +18809,7 @@
       if (!savedNode.id || termPanes.has(savedNode.id)) return null;
       const pane = createTerminalPane({
         id: savedNode.id,
+        tabId,
         cwd: savedNode.cwd || '',
         explicitCwd: Boolean(savedNode.explicitCwd || savedNode.cwd),
         wslDistro: savedNode.wslDistro || '',
@@ -17306,8 +18828,8 @@
       return pane;
     }
     if (savedNode.type === 'split') {
-      const first = restoreTermTreeNode(savedNode.first);
-      const second = restoreTermTreeNode(savedNode.second);
+      const first = restoreTermTreeNode(savedNode.first, tabId);
+      const second = restoreTermTreeNode(savedNode.second, tabId);
       if (first && second) {
         return buildSplitBranch(first, second, savedNode.direction, savedNode.ratio);
       }
@@ -17318,14 +18840,21 @@
 
   function restoreWorkspaceTerminals(saved) {
     const liveList = Array.isArray(initCfg.livePtySessions) ? initCfg.livePtySessions : [];
+    const savedTabsList =
+      saved && typeof saved === 'object' && Array.isArray(saved.tabs) && saved.tabs.length > 0
+        ? saved.tabs
+        : null;
     const hasSavedTree = Boolean(saved && typeof saved === 'object' && saved.termTree);
     const hasSavedHidden = Boolean(
       saved && typeof saved === 'object' && Array.isArray(saved.hiddenTerms) && saved.hiddenTerms.length > 0
     );
-    if (!hasSavedTree && !hasSavedHidden && liveList.length === 0) return false;
+    if (!savedTabsList && !hasSavedTree && !hasSavedHidden && liveList.length === 0) return false;
 
     if (saved && typeof saved.nextNodeSeq === 'number' && Number.isFinite(saved.nextNodeSeq)) {
       nextNodeSeq = Math.max(nextNodeSeq, Math.floor(saved.nextNodeSeq));
+    }
+    if (saved && typeof saved.nextTabSeq === 'number' && Number.isFinite(saved.nextTabSeq)) {
+      nextTabSeq = Math.max(nextTabSeq, Math.floor(saved.nextTabSeq));
     }
 
     if (saved && Array.isArray(saved.pinnedTasks)) {
@@ -17350,18 +18879,85 @@
       }
     }
 
-    const restoredRoot = hasSavedTree ? restoreTermTreeNode(saved.termTree) : null;
-    if (restoredRoot) {
-      termRootTree = restoredRoot;
-      termRootTree.el.style.flex = '1 1 100%';
-      termZoneEl.appendChild(termRootTree.el);
+    workspaceTabs.length = 0;
+    activeWorkspaceTabId = '';
+
+    const rawTabsToRestore = savedTabsList
+      ? savedTabsList
+      : [
+          {
+            id: 'tab-1',
+            title: '',
+            customTitle: false,
+            focusedTermPaneId: saved?.focusedTermPaneId || null,
+            focusedMdPaneId: null,
+            zoomedTermPaneId: null,
+            termTree: hasSavedTree ? saved.termTree : null
+          }
+        ];
+
+    for (const rawTab of rawTabsToRestore) {
+      if (!rawTab || typeof rawTab !== 'object') continue;
+      let tId = String(rawTab.id || '').trim();
+      if (tId) {
+        const m = /^tab-(\d+)$/.exec(tId);
+        if (m) {
+          const n = Number(m[1]);
+          if (Number.isFinite(n) && n >= nextTabSeq) nextTabSeq = n + 1;
+        }
+      } else {
+        tId = `tab-${nextTabSeq++}`;
+      }
+      if (workspaceTabs.some((t) => t.id === tId)) {
+        tId = `tab-${nextTabSeq++}`;
+      }
+      const tabRec = {
+        id: tId,
+        title: String(rawTab.title || '').trim(),
+        customTitle: Boolean(rawTab.customTitle && String(rawTab.title || '').trim()),
+        rootTree: null,
+        focusedTermPaneId: rawTab.focusedTermPaneId || null,
+        focusedMdPaneId: rawTab.focusedMdPaneId || null,
+        zoomedTermPaneId: rawTab.zoomedTermPaneId || null
+      };
+      workspaceTabs.push(tabRec);
+      if (!activeWorkspaceTabId) activeWorkspaceTabId = tabRec.id;
+
+      const restoredRoot = rawTab.termTree ? restoreTermTreeNode(rawTab.termTree, tabRec.id) : null;
+      if (restoredRoot) {
+        restoredRoot.el.style.flex = '1 1 100%';
+        tabRec.rootTree = restoredRoot;
+      }
+    }
+
+    if (workspaceTabs.length === 0) {
+      ensureDefaultWorkspaceTab();
+    }
+
+    const desiredActiveTab =
+      (saved?.activeTabId && getWorkspaceTabById(saved.activeTabId)) ||
+      workspaceTabs.find((t) => t.rootTree) ||
+      workspaceTabs[0];
+    activeWorkspaceTabId = desiredActiveTab.id;
+
+    for (const t of workspaceTabs) {
+      if (!t.rootTree) continue;
+      if (t.id === activeWorkspaceTabId) {
+        termRootTree = t.rootTree;
+        termZoneEl.appendChild(t.rootTree.el);
+      } else {
+        termParkEl?.appendChild(t.rootTree.el);
+      }
     }
 
     if (hasSavedHidden) {
       for (const ht of saved.hiddenTerms) {
         if (!ht?.id || termPanes.has(ht.id)) continue;
+        const hiddenTabId =
+          (ht.tabId && getWorkspaceTabById(ht.tabId)?.id) || activeWorkspaceTabId;
         const hp = createTerminalPane({
           id: ht.id,
+          tabId: hiddenTabId,
           cwd: ht.cwd || '',
           explicitCwd: Boolean(ht.explicitCwd || ht.cwd),
           wslDistro: ht.wslDistro || '',
@@ -17389,6 +18985,7 @@
       const liveTaskMeta = live.taskMeta?.id ? live.taskMeta : null;
       const orphanPane = createTerminalPane({
         id: live.id,
+        tabId: activeWorkspaceTabId,
         cwd: parsedLiveIbx ? '' : live.cwd || '',
         explicitCwd: Boolean(live.cwd),
         wslDistro: live.wslDistro || '',
@@ -17453,6 +19050,25 @@
       }
     }
 
+    // Prune any completely empty non-active tabs from stale state
+    for (let i = workspaceTabs.length - 1; i >= 0; i--) {
+      const t = workspaceTabs[i];
+      const hasAnyPane =
+        Boolean(t.rootTree) ||
+        Array.from(termPanes.values()).some((p) => p.tabId === t.id) ||
+        Array.from(mdPanes.values()).some((m) => m.tabId === t.id);
+      if (!hasAnyPane && workspaceTabs.length > 1) {
+        workspaceTabs.splice(i, 1);
+      }
+    }
+    if (!getWorkspaceTabById(activeWorkspaceTabId) && workspaceTabs.length > 0) {
+      activeWorkspaceTabId = workspaceTabs[0].id;
+      termRootTree = workspaceTabs[0].rootTree || null;
+      if (termRootTree?.el) {
+        termZoneEl.appendChild(termRootTree.el);
+      }
+    }
+
     const restoredTaskIds = new Set();
     for (const tp of termPanes.values()) {
       if (tp.taskMeta?.id) restoredTaskIds.add(tp.taskMeta.id);
@@ -17469,9 +19085,39 @@
         mdPanes.delete(mp.id);
       }
       pendingMdRestore.length = 0;
+      workspaceTabs.length = 0;
+      activeWorkspaceTabId = '';
       termRootTree = null;
       return false;
     }
+
+    for (const t of workspaceTabs) {
+      if (!t.focusedTermPaneId || termPanes.get(t.focusedTermPaneId)?.tabId !== t.id || termPanes.get(t.focusedTermPaneId)?.isHidden) {
+        t.focusedTermPaneId = firstTermLeaf(t.rootTree)?.id || null;
+      }
+      if (!t.focusedMdPaneId || mdPanes.get(t.focusedMdPaneId)?.tabId !== t.id) {
+        const firstMdInTab = Array.from(mdPanes.values()).find((m) => m.tabId === t.id);
+        t.focusedMdPaneId = firstMdInTab ? firstMdInTab.id : null;
+      }
+    }
+
+    const activeTabObj = getActiveWorkspaceTab();
+    termRootTree = activeTabObj?.rootTree || null;
+    focusedMdPaneId = activeTabObj?.focusedMdPaneId || visibleMdPanes()[0]?.id || null;
+    zoomedTermPaneId =
+      activeTabObj?.zoomedTermPaneId &&
+      termPanes.get(activeTabObj.zoomedTermPaneId)?.tabId === activeWorkspaceTabId &&
+      !termPanes.get(activeTabObj.zoomedTermPaneId)?.isHidden
+        ? activeTabObj.zoomedTermPaneId
+        : null;
+
+    const reqFocusId = activeTabObj?.focusedTermPaneId || saved?.focusedTermPaneId || null;
+    const reqFocus = reqFocusId ? termPanes.get(reqFocusId) : null;
+    const initialLeaf =
+      (reqFocus && !isPaneEffectivelyHidden(reqFocus) ? reqFocus : null) ||
+      firstTermLeaf(termRootTree);
+    focusedTermPaneId = initialLeaf ? initialLeaf.id : null;
+    syncActiveTabRecordFromGlobals();
 
     for (const tp of termPanes.values()) {
       tp.boot();
@@ -17479,11 +19125,7 @@
     for (const mp of pendingMdRestore.splice(0)) {
       if (mp.filePath) loadDocumentInPane(mp.id, mp.filePath, { preserveScroll: false }).catch(() => {});
     }
-    if (!focusedMdPaneId) focusedMdPaneId = mdPanes.keys().next().value || null;
-
-    const reqFocus = saved?.focusedTermPaneId ? termPanes.get(saved.focusedTermPaneId) : null;
-    const initialLeaf = (reqFocus && !reqFocus.isHidden ? reqFocus : null) || firstTermLeaf(termRootTree);
-    focusedTermPaneId = initialLeaf ? initialLeaf.id : null;
+    renderWorkspaceTabBar();
     return true;
   }
 
@@ -17507,11 +19149,16 @@
 
   const restoredTerms = restoreWorkspaceTerminals(savedWs);
   if (!restoredTerms) {
-    const rootTermPane = createTerminalPane();
+    const defTab = ensureDefaultWorkspaceTab();
+    const rootTermPane = createTerminalPane({ tabId: defTab.id });
+    rootTermPane.el.style.flex = '1 1 100%';
     termRootTree = rootTermPane;
+    defTab.rootTree = rootTermPane;
+    defTab.focusedTermPaneId = rootTermPane.id;
     termZoneEl.appendChild(rootTermPane.el);
     focusedTermPaneId = rootTermPane.id;
     rootTermPane.boot();
+    renderWorkspaceTabBar();
   }
 
   applyPlatformShortcutLabels();

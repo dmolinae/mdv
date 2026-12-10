@@ -72,6 +72,16 @@ pub struct ClickUpAssigneeSummary {
     pub color: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClickUpTagSummary {
+    pub name: String,
+    #[serde(default)]
+    pub fg_color: Option<String>,
+    #[serde(default)]
+    pub bg_color: Option<String>,
+}
+
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ClickUpTaskSummary {
@@ -83,9 +93,11 @@ pub struct ClickUpTaskSummary {
     pub status_color: String,
     pub priority: Option<String>,
     pub priority_color: Option<String>,
+    pub space_id: Option<String>,
     pub list_name: Option<String>,
     pub folder_name: Option<String>,
     pub areas: Vec<String>,
+    pub tags: Vec<ClickUpTagSummary>,
     pub creator: Option<ClickUpAssigneeSummary>,
     pub assignees: Vec<ClickUpAssigneeSummary>,
     pub url: String,
@@ -98,6 +110,7 @@ pub struct ClickUpRuntime {
     pub cached_user: Mutex<Option<ClickUpUserSummary>>,
     pub cached_teams: Mutex<Vec<ClickUpTeamSummary>>,
     pub cached_pipeline_statuses: Mutex<HashMap<String, Vec<String>>>,
+    pub cached_space_tags: Mutex<HashMap<String, (std::time::Instant, Vec<ClickUpTagSummary>)>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -120,6 +133,35 @@ pub struct TasksQuery {
 pub struct TaskLookupQuery {
     pub q: String,
     pub team_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceTagsQuery {
+    pub space_id: String,
+    pub refresh: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModifyTaskTagPayload {
+    pub task_id: String,
+    #[serde(default)]
+    pub space_id: Option<String>,
+    pub tag_name: String,
+    #[serde(default)]
+    pub bg_color: Option<String>,
+    #[serde(default)]
+    pub fg_color: Option<String>,
+    #[serde(default)]
+    pub create_in_space: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveTaskTagPayload {
+    pub task_id: String,
+    pub tag_name: String,
 }
 
 fn escape_curl_cfg(s: &str) -> String {
@@ -156,10 +198,24 @@ async fn clickup_api_request(
     url: &str,
     api_token: &str,
 ) -> Result<(u16, serde_json::Value), String> {
+    clickup_api_request_with_body(method, url, api_token, None).await
+}
+
+async fn clickup_api_request_with_body(
+    method: &str,
+    url: &str,
+    api_token: &str,
+    json_body: Option<&serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
     let mut cfg = String::new();
     cfg.push_str(&format!("url = \"{}\"\n", escape_curl_cfg(url)));
     cfg.push_str(&format!("request = \"{}\"\n", escape_curl_cfg(method)));
     cfg.push_str("header = \"Accept: application/json\"\n");
+    if let Some(body_val) = json_body {
+        let serialized = serde_json::to_string(body_val).unwrap_or_else(|_| "{}".to_string());
+        cfg.push_str("header = \"Content-Type: application/json\"\n");
+        cfg.push_str(&format!("data-raw = \"{}\"\n", escape_curl_cfg(&serialized)));
+    }
 
     let auth_val = if api_token.starts_with("pk_oauth_") {
         format!("Bearer {}", api_token)
@@ -764,6 +820,48 @@ const AREA_INTERNO: &str = "Producto Interno";
 const AREA_INFRA: &str = "Infraestructura y seguridad";
 const AREA_AUTO_OP: &str = "Automatizaciones Operativas";
 
+fn parse_clickup_tag_item(raw: &serde_json::Value) -> Option<ClickUpTagSummary> {
+    let name = raw
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let fg_color = raw
+        .get("tag_fg")
+        .or_else(|| raw.get("fgColor"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bg_color = raw
+        .get("tag_bg")
+        .or_else(|| raw.get("bgColor"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ClickUpTagSummary {
+        name,
+        fg_color,
+        bg_color,
+    })
+}
+
+fn parse_clickup_tags_array(val: Option<&serde_json::Value>) -> Vec<ClickUpTagSummary> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ClickUpTagSummary> = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(tag) = parse_clickup_tag_item(item) {
+            if !out.iter().any(|e| e.name.eq_ignore_ascii_case(&tag.name)) {
+                out.push(tag);
+            }
+        }
+    }
+    out
+}
 fn push_area_unique(areas: &mut Vec<String>, area: &str) {
     let trimmed = area.trim();
     if !trimmed.is_empty() && !areas.iter().any(|a| a.eq_ignore_ascii_case(trimmed)) {
@@ -1127,6 +1225,19 @@ fn parse_task_item(t: &serde_json::Value) -> Option<ClickUpTaskSummary> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    let space_id = t
+        .get("space")
+        .and_then(|s| s.get("id"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+
+    let tags = parse_clickup_tags_array(t.get("tags"));
+
     let list_name = t
         .get("list")
         .and_then(|l| l.get("name"))
@@ -1248,9 +1359,11 @@ fn parse_task_item(t: &serde_json::Value) -> Option<ClickUpTaskSummary> {
         status_color,
         priority,
         priority_color,
+        space_id,
         list_name,
         folder_name,
         areas,
+        tags,
         creator,
         assignees,
         url,
@@ -1437,6 +1550,8 @@ pub struct PrepareClickUpTaskInput {
     #[serde(default)]
     pub areas: Vec<String>,
     #[serde(default)]
+    pub tags: Vec<ClickUpTagSummary>,
+    #[serde(default)]
     pub creator: Option<PrepareClickUpAssignee>,
     #[serde(default)]
     pub assignees: Vec<PrepareClickUpAssignee>,
@@ -1610,7 +1725,14 @@ fn build_clickup_task_markdown_context(
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| {
+            task.tags
+                .iter()
+                .map(|t| t.name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
 
     let description = detail_json
         .and_then(|d| {
@@ -1926,9 +2048,257 @@ pub async fn api_clickup_prepare_context_handler(
     .into_response()
 }
 
+pub async fn api_clickup_space_tags_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SpaceTagsQuery>,
+) -> Response {
+    let space_id = q.space_id.trim().to_string();
+    if space_id.is_empty() {
+        return Json(serde_json::json!({ "ok": true, "tags": [] })).into_response();
+    }
+    let Some(token) = load_user_config().clickup.effective_token() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "unauthorized": true, "error": "ClickUp no está conectado." })),
+        )
+            .into_response();
+    };
+
+    if q.refresh != Some(true) {
+        if let Ok(cache) = state.clickup.cached_space_tags.lock() {
+            if let Some((at, tags)) = cache.get(&space_id) {
+                if at.elapsed() < std::time::Duration::from_secs(180) {
+                    return Json(serde_json::json!({ "ok": true, "tags": tags })).into_response();
+                }
+            }
+        }
+    }
+
+    let url = format!(
+        "https://api.clickup.com/api/v2/space/{}/tag",
+        urlencoding::encode(&space_id)
+    );
+    match clickup_api_request("GET", &url, &token).await {
+        Ok((st, val)) if (200..300).contains(&st) => {
+            let tags = parse_clickup_tags_array(val.get("tags"));
+            if let Ok(mut cache) = state.clickup.cached_space_tags.lock() {
+                cache.insert(space_id, (std::time::Instant::now(), tags.clone()));
+            }
+            Json(serde_json::json!({ "ok": true, "tags": tags })).into_response()
+        }
+        Ok((401, val)) => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "ok": false,
+                "unauthorized": true,
+                "error": extract_clickup_error(401, &val),
+            })),
+        )
+            .into_response(),
+        Ok((st, val)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": extract_clickup_error(st, &val) })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn api_clickup_add_task_tag_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<ModifyTaskTagPayload>,
+) -> Response {
+    let task_id = payload.task_id.trim().to_string();
+    let tag_name = payload
+        .tag_name
+        .trim()
+        .chars()
+        .take(64)
+        .collect::<String>();
+    if task_id.is_empty() || tag_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Falta el ID de la tarea o el nombre de la etiqueta." })),
+        )
+            .into_response();
+    }
+    let Some(token) = load_user_config().clickup.effective_token() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "unauthorized": true, "error": "ClickUp no está conectado." })),
+        )
+            .into_response();
+    };
+
+    let space_id_opt = payload
+        .space_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bg_opt = payload
+        .bg_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let fg_opt = payload
+        .fg_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some("#ffffff".to_string()));
+
+    // If creating a new tag in the Space with a chosen color, register it in the Space first so its color persists
+    if payload.create_in_space == Some(true) {
+        if let (Some(ref sp_id), Some(ref bg)) = (&space_id_opt, &bg_opt) {
+            let space_tag_url = format!(
+                "https://api.clickup.com/api/v2/space/{}/tag",
+                urlencoding::encode(sp_id)
+            );
+            let create_body = serde_json::json!({
+                "tag": {
+                    "name": tag_name,
+                    "tag_bg": bg,
+                    "tag_fg": fg_opt.as_deref().unwrap_or("#ffffff")
+                }
+            });
+            let _ =
+                clickup_api_request_with_body("POST", &space_tag_url, &token, Some(&create_body))
+                    .await;
+        }
+    }
+
+    let add_url = format!(
+        "https://api.clickup.com/api/v2/task/{}/tag/{}",
+        urlencoding::encode(&task_id),
+        urlencoding::encode(&tag_name)
+    );
+    match clickup_api_request("POST", &add_url, &token).await {
+        Ok((st, _)) if (200..300).contains(&st) => {
+            let tag_summary = ClickUpTagSummary {
+                name: tag_name.clone(),
+                fg_color: fg_opt,
+                bg_color: bg_opt,
+            };
+            if let Some(sp_id) = space_id_opt {
+                if let Ok(mut cache) = state.clickup.cached_space_tags.lock() {
+                    if let Some((at, list)) = cache.get_mut(&sp_id) {
+                        if !list.iter().any(|t| t.name.eq_ignore_ascii_case(&tag_name)) {
+                            list.push(tag_summary.clone());
+                            *at = std::time::Instant::now();
+                        }
+                    }
+                }
+            }
+            Json(serde_json::json!({ "ok": true, "tag": tag_summary })).into_response()
+        }
+        Ok((401, val)) => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "ok": false,
+                "unauthorized": true,
+                "error": extract_clickup_error(401, &val),
+            })),
+        )
+            .into_response(),
+        Ok((st, val)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": extract_clickup_error(st, &val) })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn api_clickup_remove_task_tag_handler(
+    State(_state): State<Arc<AppState>>,
+    Json(payload): Json<RemoveTaskTagPayload>,
+) -> Response {
+    let task_id = payload.task_id.trim().to_string();
+    let tag_name = payload.tag_name.trim().to_string();
+    if task_id.is_empty() || tag_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Falta el ID de la tarea o la etiqueta." })),
+        )
+            .into_response();
+    }
+    let Some(token) = load_user_config().clickup.effective_token() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "unauthorized": true, "error": "ClickUp no está conectado." })),
+        )
+            .into_response();
+    };
+
+    let del_url = format!(
+        "https://api.clickup.com/api/v2/task/{}/tag/{}",
+        urlencoding::encode(&task_id),
+        urlencoding::encode(&tag_name)
+    );
+    match clickup_api_request("DELETE", &del_url, &token).await {
+        Ok((st, _)) if (200..300).contains(&st) => {
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok((401, val)) => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "ok": false,
+                "unauthorized": true,
+                "error": extract_clickup_error(401, &val),
+            })),
+        )
+            .into_response(),
+        Ok((st, val)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": extract_clickup_error(st, &val) })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_task_space_id_and_tags_with_colors() {
+        let raw = serde_json::json!({
+            "id": "86b777",
+            "custom_id": "FIN-99",
+            "name": "Soportar etiquetas en cards",
+            "status": { "status": "in progress", "color": "#3b82f6" },
+            "space": { "id": "90123456" },
+            "tags": [
+                { "name": "urgente", "tag_fg": "#ffffff", "tag_bg": "#ef4444" },
+                { "name": "backend", "tag_fg": "#ffffff", "tag_bg": "#7c3aed" },
+                { "name": "URGENTE", "tag_fg": "#ffffff", "tag_bg": "#ef4444" }
+            ],
+            "assignees": []
+        });
+        let parsed = parse_task_item(&raw).expect("task should parse");
+        assert_eq!(parsed.space_id.as_deref(), Some("90123456"));
+        assert_eq!(parsed.tags.len(), 2, "duplicate case-insensitive tags should dedupe");
+        assert_eq!(parsed.tags[0].name, "urgente");
+        assert_eq!(parsed.tags[0].bg_color.as_deref(), Some("#ef4444"));
+        assert_eq!(parsed.tags[1].name, "backend");
+        assert_eq!(parsed.tags[1].bg_color.as_deref(), Some("#7c3aed"));
+    }
 
     #[test]
     fn builds_clickup_task_markdown_context_with_details_subtasks_and_comments() {
