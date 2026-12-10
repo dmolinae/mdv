@@ -109,7 +109,7 @@ body {
   padding: 0 12px 0 14px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
-  gap: 10px;
+  gap: 16px;
   user-select: none;
   -webkit-app-region: drag;
 }
@@ -2820,35 +2820,24 @@ html, body {
   --mdv-side-width: 46vw;
 }
 
-/* Left / Main Principal Column: Workspace Tabs + WSL Terminals */
-.mdv-term-column {
-  flex: 1 1 0%;
-  min-width: 280px;
-  min-height: 0;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--bg-code);
+/* Header Inline Expandable Terminal Pill Group & Tabs */
+.mdv-term-pill-group {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .mdv-term-tabbar {
-  flex: 0 0 auto;
-  min-height: calc(30px * var(--ui-scale, 1));
-  display: flex;
-  align-items: stretch;
-  gap: 2px;
-  padding: 3px 6px 0;
-  background: var(--bg-app);
-  border-bottom: 1px solid var(--border-subtle);
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
   user-select: none;
-  overflow: hidden;
 }
 
 .mdv-term-tabs {
-  display: flex;
-  align-items: stretch;
-  gap: 3px;
+  display: inline-flex;
+  align-items: center;
   flex: 0 1 auto;
   min-width: 0;
   overflow-x: auto;
@@ -2865,39 +2854,54 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: calc(26px * var(--ui-scale, 1));
-  max-width: 220px;
-  min-width: 78px;
-  padding: 0 6px 0 10px;
-  border-radius: 7px 7px 0 0;
-  border: 1px solid transparent;
-  border-bottom: none;
+  height: calc(30px * var(--ui-scale, 1));
+  max-width: 190px;
+  padding: 0 0.56rem;
+  border: none;
+  border-right: 1px solid var(--border-subtle);
+  border-radius: 0;
   background: transparent;
   color: var(--text-muted);
   font-family: inherit;
-  font-size: 0.75rem;
-  font-weight: 560;
+  font-size: 0.78rem;
+  font-weight: 550;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background 0.13s, color 0.13s, border-color 0.13s;
+  transition: background 0.14s, color 0.14s, box-shadow 0.14s;
+}
+
+.mdv-term-tabbar[data-tab-count="1"] .mdv-term-tab {
+  padding: 0 0.625rem;
+  font-size: 0.8rem;
+  color: var(--text-primary);
+}
+
+.mdv-term-tabs > .mdv-term-tab:first-child {
+  border-top-left-radius: 7px;
+  border-bottom-left-radius: 7px;
 }
 
 .mdv-term-tab:hover {
-  background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
+  background: var(--bg-hover);
   color: var(--text-heading);
 }
 
-.mdv-term-tab.is-active {
-  background: var(--bg-code);
+.mdv-term-tabbar:not([data-tab-count="1"]) .mdv-term-tab.is-active {
+  background: color-mix(in srgb, var(--accent-soft) 52%, transparent);
   color: var(--text-heading);
-  border-color: var(--border-subtle);
-  font-weight: 650;
-  box-shadow: inset 0 2px 0 0 var(--accent);
+  font-weight: 620;
+}
+
+.mdv-term-tabbar.is-zone-active .mdv-term-tab.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 620;
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .mdv-term-tab-ind {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
   flex-shrink: 0;
   display: none;
@@ -2932,59 +2936,61 @@ html, body {
 }
 
 .mdv-term-tab-count {
-  font-size: 0.65rem;
+  font-size: 0.64rem;
   font-weight: 700;
-  padding: 0 5px;
+  padding: 0 4.5px;
   height: 15px;
   line-height: 15px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--bg-elevated) 85%, transparent);
+  background: color-mix(in srgb, var(--bg-surface) 82%, transparent);
   border: 1px solid var(--border-subtle);
-  color: var(--text-muted);
+  color: inherit;
+  opacity: 0.88;
   flex-shrink: 0;
 }
 
 .mdv-term-tab-input {
-  width: 118px;
-  max-width: 165px;
+  width: 112px;
+  max-width: 155px;
   height: 20px;
   padding: 0 5px;
   border-radius: 4px;
   border: 1px solid var(--accent);
-  background: var(--bg-elevated);
+  background: var(--bg-surface);
   color: var(--text-heading);
   font: inherit;
-  font-size: 0.75rem;
+  font-size: 0.76rem;
   outline: none;
 }
 
 .mdv-term-tab-close {
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 16px;
+  margin-right: -2px;
   padding: 0;
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--text-muted);
-  font-size: 0.68rem;
+  color: currentColor;
+  font-size: 0.66rem;
   line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  opacity: 0.58;
+  opacity: 0.55;
   flex-shrink: 0;
   transition: opacity 0.12s, background 0.12s, color 0.12s;
 }
 
 .mdv-term-tab:hover .mdv-term-tab-close,
 .mdv-term-tab.is-active .mdv-term-tab-close {
-  opacity: 0.9;
+  opacity: 0.85;
 }
 
 .mdv-term-tab-close:hover {
   opacity: 1 !important;
-  background: rgba(239, 68, 68, 0.16);
+  background: rgba(239, 68, 68, 0.18);
   color: #ef4444;
 }
 
@@ -2992,39 +2998,28 @@ html, body {
   display: none;
 }
 
-.mdv-term-tab-add {
-  width: calc(24px * var(--ui-scale, 1));
-  height: calc(23px * var(--ui-scale, 1));
-  align-self: center;
-  margin-left: 2px;
-  margin-bottom: 2px;
+.mdv-btn-pill-group .mdv-term-tab-add {
+  width: calc(27px * var(--ui-scale, 1));
   padding: 0;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 0.96rem;
+  justify-content: center;
+  font-size: 0.94rem;
   font-weight: 600;
   line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
+  color: var(--text-muted);
   flex-shrink: 0;
-  transition: background 0.13s, color 0.13s, border-color 0.13s;
 }
 
-.mdv-term-tab-add:hover {
-  background: var(--bg-elevated);
-  border-color: var(--border-subtle);
-  color: var(--text-heading);
+.mdv-btn-pill-group .mdv-term-tab-add:hover {
+  color: var(--accent);
+  background: var(--bg-hover);
 }
 
+/* Left / Main Principal Zone: WSL Terminals */
 .mdv-term-zone {
   flex: 1 1 0%;
-  min-width: 0;
+  min-width: 280px;
   min-height: 0;
-  width: 100%;
+  height: 100%;
   display: flex;
   overflow: hidden;
   background: var(--bg-code);
@@ -4943,10 +4938,14 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
 }
 
 .mdv-ibx-popover {
+  right: 0;
+  left: auto;
   width: 268px;
 }
 
 .mdv-term-more-popover {
+  right: 0;
+  left: auto;
   width: 256px;
 }
 

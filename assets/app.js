@@ -818,8 +818,11 @@
   }
 
   function deriveWorkspaceTabDisplayTitle(tab, index = 0) {
-    if (!tab) return `Pestaña ${index + 1}`;
+    const defaultLabel = index === 0 ? 'Terminales' : `Term ${index + 1}`;
+    if (!tab) return defaultLabel;
     if (tab.customTitle && tab.title) return tab.title;
+    if (workspaceTabs.length <= 1) return 'Terminales';
+
     const isAct = tab.id === activeWorkspaceTabId;
     const tabTerms = Array.from(termPanes.values()).filter(
       (p) => (p.tabId || activeWorkspaceTabId) === tab.id && !p.isHidden
@@ -830,7 +833,7 @@
 
     if (primaryTerm) {
       if (primaryTerm.taskMeta) {
-        return primaryTerm.taskMeta.code || primaryTerm.taskMeta.name || `Pestaña ${index + 1}`;
+        return primaryTerm.taskMeta.code || primaryTerm.taskMeta.name || defaultLabel;
       }
       if (primaryTerm.worktreeMeta) {
         return `⎇ ${primaryTerm.worktreeMeta.code || primaryTerm.worktreeMeta.repo || 'worktree'}`;
@@ -839,14 +842,21 @@
         return `☁ ${primaryTerm.instabox}`;
       }
       const rawDir = primaryTerm.liveCwd || primaryTerm.cwd || '';
-      const shortDir = rawDir.split(/[/\\]/).filter(Boolean).pop() || '';
-      if (shortDir) return shortDir;
+      if (rawDir) {
+        const homeDir = initCfg.workspaceDir || initCfg.localLaunchDir || '';
+        const normRaw = normalizeComparablePath(rawDir);
+        const normHome = homeDir ? normalizeComparablePath(homeDir) : '';
+        if (!normHome || normRaw !== normHome) {
+          const shortDir = rawDir.split(/[/\\]/).filter(Boolean).pop() || '';
+          if (shortDir) return shortDir;
+        }
+      }
     }
 
     const tabMds = Array.from(mdPanes.values()).filter(
       (m) => (m.tabId || activeWorkspaceTabId) === tab.id
     );
-    if (tabMds.length > 0) {
+    if (tabMds.length > 0 && tabTerms.length === 0) {
       const prefMdId = isAct ? focusedMdPaneId : tab.focusedMdPaneId;
       const primaryMd =
         (prefMdId && tabMds.find((m) => m.id === prefMdId)) || tabMds[0];
@@ -858,15 +868,19 @@
       (p) => (p.tabId || activeWorkspaceTabId) === tab.id && p.isHidden && p.taskMeta
     );
     if (hiddenTaskTerm?.taskMeta) {
-      return hiddenTaskTerm.taskMeta.code || hiddenTaskTerm.taskMeta.name || `Pestaña ${index + 1}`;
+      return hiddenTaskTerm.taskMeta.code || hiddenTaskTerm.taskMeta.name || defaultLabel;
     }
 
-    return tab.title || `Pestaña ${index + 1}`;
+    return tab.title || defaultLabel;
   }
 
   function renderWorkspaceTabBar() {
     if (!termTabsEl || !termTabBarEl) return;
     termTabBarEl.setAttribute('data-tab-count', String(Math.max(1, workspaceTabs.length)));
+    termTabBarEl.classList.toggle(
+      'is-zone-active',
+      focusZone === 'terminal' || focusZone === 'markdown'
+    );
     if (editingWorkspaceTabId) return;
 
     const html = workspaceTabs
@@ -904,6 +918,8 @@
               ? ' · Proceso finalizado en 2° plano'
               : '';
         const tip = `${label}${visPanesCount > 1 ? ` (${visPanesCount} paneles)` : ''}${stateTip} — Doble clic para renombrar`;
+        const glyphHtml =
+          idx === 0 ? '<span class="mdv-term-glyph" aria-hidden="true">&gt;_</span>' : '';
         const countBadge =
           visPanesCount > 1
             ? `<span class="mdv-term-tab-count" title="${visPanesCount} paneles abiertos">${visPanesCount}</span>`
@@ -911,7 +927,7 @@
 
         return `
           <div class="mdv-term-tab${isAct ? ' is-active' : ''}${stateCls}" role="tab" aria-selected="${isAct ? 'true' : 'false'}" tabindex="${isAct ? '0' : '-1'}" data-ws-tab="${escapeHtmlAttr(tab.id)}" title="${escapeHtmlAttr(tip)}">
-            <span class="mdv-term-tab-ind" aria-hidden="true"></span>
+            ${glyphHtml}<span class="mdv-term-tab-ind" aria-hidden="true"></span>
             <span class="mdv-term-tab-title" data-ws-tab-title="${escapeHtmlAttr(tab.id)}">${escapeHtmlText(label)}</span>
             ${countBadge}
             <button type="button" class="mdv-term-tab-close" data-ws-tab-close="${escapeHtmlAttr(tab.id)}" title="Cerrar pestaña" aria-label="Cerrar pestaña">✕</button>
@@ -8855,6 +8871,11 @@
 
       if (switchTo) {
         switchWorkspaceTab(tab.id, { focus: true, announce: false });
+        requestAnimationFrame(() => {
+          termTabsEl
+            ?.querySelector(`[data-ws-tab="${CSS.escape(tab.id)}"]`)
+            ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        });
       } else {
         termParkEl?.appendChild(tp.el);
         tp.boot();
@@ -9337,6 +9358,7 @@
     tabCalendarPanelEl?.classList.remove('is-zone-focused');
     tabMailPanelEl?.classList.remove('is-zone-focused');
     btnFocusTermZone?.classList.toggle('is-active', zone === 'terminal');
+    termTabBarEl?.classList.toggle('is-zone-active', zone === 'terminal' || zone === 'markdown');
     if (zone !== 'files' && treeCursorEl) treeCursorEl.classList.remove('is-tree-cursor');
     for (const mp of mdPanes.values()) {
       mp.section.classList.remove('is-zone-focused');

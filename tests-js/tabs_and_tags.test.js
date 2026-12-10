@@ -32,6 +32,10 @@ test('workspace tabs helpers scope panes and derive titles accurately', () => {
     let zoomedTermPaneId = null;
     const termPanes = new Map();
     const mdPanes = new Map();
+    const initCfg = { workspaceDir: '/home/dev/workspace' };
+    function normalizeComparablePath(raw) {
+      return String(raw || '').trim().replace(/\\\\/g, '/').replace(/\\/+$/, '').toLowerCase();
+    }
     ${blockA}
     ${blockB}
     return {
@@ -56,6 +60,9 @@ test('workspace tabs helpers scope panes and derive titles accurately', () => {
   const h = factory();
   const tab1 = h.ensureDefaultWorkspaceTab();
   assert.strictEqual(tab1.id, 'tab-1');
+  // With a single tab, header button keeps classic "Terminales" label
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(tab1, 0), 'Terminales');
+
   h.workspaceTabs.push({
     id: 'tab-2',
     title: 'Backend Release',
@@ -103,10 +110,12 @@ test('workspace tabs helpers scope panes and derive titles accurately', () => {
   assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(tab1, 0), 'FIN-42');
   assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'Backend Release');
 
-  // Removing customTitle falls back to directory basename on tab-2
+  // Removing customTitle falls back to directory basename when different from Home, or "Term 2" when in Home
   h.workspaceTabs[1].customTitle = false;
   h.workspaceTabs[1].title = '';
   assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'mdv');
+  p2.liveCwd = '/home/dev/workspace';
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'Term 2');
 });
 
 test('ClickUp card tag chips and Space tag merging', () => {

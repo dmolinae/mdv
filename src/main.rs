@@ -1056,7 +1056,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.42.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.42.1" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1088,11 +1088,16 @@ fn build_html_shell(
         <div id="mdv-home-popover" class="mdv-home-popover" hidden></div>
       </div>
 
-      <div class="mdv-btn-pill-group" role="group" aria-label="Splits de Terminales">
-        <button type="button" id="mdv-focus-term-zone" class="mdv-tool-btn is-active" title="Enfocar vista principal de Terminales">
-          <span class="mdv-term-glyph">&gt;_</span>
-          <span>Terminales</span>
-        </button>
+      <div class="mdv-btn-pill-group mdv-term-pill-group" role="group" aria-label="Pestañas y Splits de Terminales">
+        <div id="mdv-term-tabbar" class="mdv-term-tabbar is-zone-active" data-tab-count="1" role="tablist" aria-label="Pestañas de espacio de trabajo">
+          <div id="mdv-term-tabs" class="mdv-term-tabs">
+            <div class="mdv-term-tab is-active" role="tab" aria-selected="true" tabindex="0">
+              <span class="mdv-term-glyph">&gt;_</span>
+              <span class="mdv-term-tab-title">Terminales</span>
+            </div>
+          </div>
+          <button type="button" id="mdv-term-tab-add" class="mdv-tool-btn mdv-term-tab-add" title="Nueva pestaña (Ctrl+Shift+T / ⌘N)" aria-label="Nueva pestaña">+</button>
+        </div>
         <div id="mdv-term-wsl-wrap" class="mdv-term-wsl-wrap"{wsl_wrap_hidden}>
           <button type="button" id="mdv-term-wsl-btn" class="mdv-tool-btn mdv-term-btn mdv-term-wsl-btn" aria-haspopup="true" aria-expanded="false" title="Seleccionar instancia de WSL para la terminal">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2"/><path d="m4.75 6.25 2.25 1.75-2.25 1.75M8.5 9.75h2.75"/></svg>
@@ -1282,21 +1287,15 @@ fn build_html_shell(
   </header>
 
   <div class="mdv-workspace">
-    <div id="mdv-term-column" class="mdv-term-column">
-      <div id="mdv-term-tabbar" class="mdv-term-tabbar" data-tab-count="1" role="tablist" aria-label="Pestañas de espacio de trabajo">
-        <div id="mdv-term-tabs" class="mdv-term-tabs"></div>
-        <button type="button" id="mdv-term-tab-add" class="mdv-term-tab-add" title="Nueva pestaña (Ctrl+Shift+T / ⌘N)" aria-label="Nueva pestaña">+</button>
-      </div>
-      <main id="mdv-term-zone" class="mdv-term-zone" data-term-count="1" data-total-terms="1" aria-label="Vista Principal de Terminales">
-        <div id="mdv-term-empty" class="mdv-term-empty" hidden>
-          <div class="mdv-term-empty-box">
-            <div class="mdv-term-glyph" style="font-size:1.35rem">&gt;_</div>
-            <p id="mdv-term-empty-msg">Terminales en segundo plano</p>
-            <button type="button" id="mdv-term-new-default" class="mdv-pane-btn">+ Abrir nueva terminal</button>
-          </div>
+    <main id="mdv-term-zone" class="mdv-term-zone" data-term-count="1" data-total-terms="1" aria-label="Vista Principal de Terminales">
+      <div id="mdv-term-empty" class="mdv-term-empty" hidden>
+        <div class="mdv-term-empty-box">
+          <div class="mdv-term-glyph" style="font-size:1.35rem">&gt;_</div>
+          <p id="mdv-term-empty-msg">Terminales en segundo plano</p>
+          <button type="button" id="mdv-term-new-default" class="mdv-pane-btn">+ Abrir nueva terminal</button>
         </div>
-      </main>
-    </div>
+      </div>
+    </main>
 
     <div id="mdv-zone-resizer" class="mdv-zone-resizer" title="Arrastra para redimensionar · Doble clic restablecer"></div>
 
@@ -1599,7 +1598,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.42.0"></script>
+  <script src="/assets/app.js?v=2.42.1"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
