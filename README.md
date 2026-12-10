@@ -97,7 +97,7 @@ mdv --update
 - **Buscar dentro de la terminal (`Ctrl+Shift+F`):** resalta coincidencias en todo el historial con contador, `Enter` / `Shift+Enter`, mayúsculas y regex; cada panel tiene su propia búsqueda.
 - **Google Calendar y Gmail:** conecta tu cuenta una vez (Calendar en solo lectura; Gmail para leer y marcar como leído, nunca borra ni envía). Al presionar un **evento** se abre un diálogo con un calendario mensual y el detalle (Meet, asistentes, descripción); al presionar un **correo**, el hilo completo con adjuntos descargables y vista HTML aislada. Ambos tienen el botón *✦ Abrir con Claude* para abrir una terminal sobre ese tema. Avisos 15 y 2 minutos antes de cada evento y de correos nuevos (últimos 2 días), abajo a la derecha.
 - **Sugerencia de Home:** si existe `~/Fintree` (o `~/fintree`) y todavía no tienes un Home guardado, al abrir mdv aparece un diálogo para configurarlo (con *Ahora no* y *No volver a preguntar*).
-- **Integración con ClickUp, Etiquetas y GitHub PRs:** conecta tu Personal API Token (`pk_...`), filtra tareas por responsable, área o etiqueta, visualiza y edita etiquetas (`tags`) del Space directamente desde cada card (quitar con un clic, buscar existentes o crear etiquetas nuevas con selector de color), consulta el estado de los PRs vinculados mediante `gh`, detecta `git worktrees` locales asociados al código de la tarea y abre terminales con las variables `CLICKUP_TASK_ID`, `CLICKUP_TASK_CODE`, `CLICKUP_TASK_NAME` y `CLICKUP_TASK_URL` preconfiguradas.
+- **Integración con ClickUp, Etiquetas y GitHub PRs:** conecta tu Personal API Token (`pk_...`), filtra tareas por responsable, área o etiqueta, agrupa por estado, asignado o creador (con cabeceras de grupo colapsables en 1 clic), visualiza y edita etiquetas (`tags`) del Space directamente desde cada card (quitar con un clic, buscar existentes o crear etiquetas nuevas con selector de color), consulta el estado de los PRs vinculados mediante `gh`, detecta `git worktrees` locales asociados al código de la tarea y abre terminales con las variables `CLICKUP_TASK_ID`, `CLICKUP_TASK_CODE`, `CLICKUP_TASK_NAME` y `CLICKUP_TASK_URL` preconfiguradas.
 
 ---
 
@@ -175,7 +175,7 @@ mdv --update
 | :--- | :--- |
 | Moverse entre tareas | `j` / `k` |
 | Cambiar sub-pestaña de responsable | `h` / `l` |
-| Agrupar por estado / creador | `g` |
+| Agrupar por estado / asignado / creador | `g` |
 | Abrir o alternar terminal asociada a la tarea | `Enter` o `Clic` |
 | Abrir tarea en el navegador (ClickUp) | `o` |
 | Buscar / filtrar por ID o URL · Actualizar tareas | `/` · `r` |

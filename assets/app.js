@@ -579,7 +579,18 @@
     currentUserId: null,
     areaFilter: localStorage.getItem('mdv-cu-area') || 'all',
     assigneeFilter: localStorage.getItem('mdv-cu-assignee') || 'all', // 'all' | 'unassigned' | String(userId)
-    groupBy: localStorage.getItem('mdv-cu-group-by') === 'creator' ? 'creator' : 'status', // 'status' | 'creator'
+    groupBy: (() => {
+      const saved = localStorage.getItem('mdv-cu-group-by');
+      return saved === 'assignee' || saved === 'creator' ? saved : 'status';
+    })(), // 'status' | 'assignee' | 'creator'
+    collapsedGroups: (() => {
+      try {
+        const parsed = JSON.parse(localStorage.getItem('mdv-cu-collapsed-groups') || '[]');
+        return new Set(Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : []);
+      } catch {
+        return new Set();
+      }
+    })(),
     page: 0,
     hasMore: false,
     tasks: [],
@@ -9751,6 +9762,11 @@
     searchable: false,
     getDynamicHint(val) {
       if (val === 'status') return 'Defecto';
+      if (val === 'assignee') {
+        const scoped = getScopedPipelineTasks();
+        const assignees = new Set(scoped.map((t) => getClickUpTaskAssigneeInfo(t).key));
+        return assignees.size > 0 ? String(assignees.size) : '';
+      }
       if (val === 'creator') {
         const scoped = getScopedPipelineTasks();
         const creators = new Set(scoped.map((t) => getClickUpTaskCreatorInfo(t).key));
@@ -13410,15 +13426,71 @@
     return [...list].sort(compareClickUpTasksByCreator);
   }
 
+  function getClickUpTaskAssigneeInfo(task) {
+    const list = Array.isArray(task?.assignees) ? task.assignees : [];
+    const af = cuState.assigneeFilter || 'all';
+    const primary =
+      (af !== 'all' && af !== 'unassigned'
+        ? list.find((item) => String(item?.id) === af)
+        : null) || list[0];
+    const rawName = String(primary?.name || '').trim();
+    if (!primary || !rawName) {
+      return {
+        key: '__unassigned__',
+        id: null,
+        name: 'Sin asignar',
+        initials: '—',
+        color: '',
+        isCurrentUser: false,
+        isUnknown: true
+      };
+    }
+    const idStr = primary.id != null && primary.id !== 0 ? String(primary.id) : '';
+    const key = idStr ? `id:${idStr}` : `name:${rawName.toLowerCase()}`;
+    const isCurrentUser =
+      cuState.currentUserId != null && idStr !== '' && idStr === String(cuState.currentUserId);
+    const initials =
+      String(primary.initials || '').trim() ||
+      rawName
+        .split(/\s+/)
+        .slice(0, 2)
+        .map((p) => p[0] || '')
+        .join('')
+        .toUpperCase() ||
+      '?';
+    return {
+      key,
+      id: primary.id ?? null,
+      name: rawName,
+      initials,
+      color: sanitizeCssColor(primary.color),
+      isCurrentUser,
+      isUnknown: false
+    };
+  }
+
+  function compareClickUpTasksByAssignee(a, b) {
+    const aa = getClickUpTaskAssigneeInfo(a);
+    const ab = getClickUpTaskAssigneeInfo(b);
+    if (aa.key !== ab.key) {
+      if (aa.isUnknown !== ab.isUnknown) return aa.isUnknown ? 1 : -1;
+      if (aa.isCurrentUser !== ab.isCurrentUser) return aa.isCurrentUser ? -1 : 1;
+      const nameCmp = aa.name.localeCompare(ab.name, 'es', { sensitivity: 'base' });
+      if (nameCmp !== 0) return nameCmp;
+      return aa.key.localeCompare(ab.key);
+    }
+    return compareClickUpTasksByStatus(a, b);
+  }
+
   function sortClickUpTasksForView(list) {
-    const byCreator = cuState.groupBy === 'creator';
+    const mode = cuState.groupBy;
     return [...list].sort((a, b) => {
       const termA = taskHasOpenTerminal(a);
       const termB = taskHasOpenTerminal(b);
       if (termA !== termB) return termA ? -1 : 1;
-      return byCreator
-        ? compareClickUpTasksByCreator(a, b)
-        : compareClickUpTasksByStatus(a, b);
+      if (mode === 'assignee') return compareClickUpTasksByAssignee(a, b);
+      if (mode === 'creator') return compareClickUpTasksByCreator(a, b);
+      return compareClickUpTasksByStatus(a, b);
     });
   }
 
@@ -15296,6 +15368,54 @@
     }
   }
 
+  const OPEN_CU_TERMS_GROUP_KEY = '__open_terms__';
+
+  function getClickUpTaskRenderGroupKey(task) {
+    if (taskHasOpenTerminal(task)) return OPEN_CU_TERMS_GROUP_KEY;
+    if (cuState.groupBy === 'assignee') {
+      return `assignee:${getClickUpTaskAssigneeInfo(task).key}`;
+    }
+    if (cuState.groupBy === 'creator') {
+      return `creator:${getClickUpTaskCreatorInfo(task).key}`;
+    }
+    return `status:${cleanStatusCore(task?.status)}`;
+  }
+
+  function persistCollapsedClickUpGroups() {
+    try {
+      localStorage.setItem(
+        'mdv-cu-collapsed-groups',
+        JSON.stringify(Array.from(cuState.collapsedGroups))
+      );
+    } catch {}
+  }
+
+  function toggleClickUpGroupCollapsed(groupKey) {
+    if (!groupKey) return false;
+    const prevSelectedId =
+      cuTaskListEl?.querySelector('.mdv-cu-task-item.is-selected')?.getAttribute('data-cu-task-id') ||
+      null;
+    let nowCollapsed = false;
+    if (cuState.collapsedGroups.has(groupKey)) {
+      cuState.collapsedGroups.delete(groupKey);
+      nowCollapsed = false;
+    } else {
+      cuState.collapsedGroups.add(groupKey);
+      nowCollapsed = true;
+    }
+    persistCollapsedClickUpGroups();
+    if (prevSelectedId) {
+      const nextVisible = getFilteredClickUpTasks().filter(
+        (t) => !cuState.collapsedGroups.has(getClickUpTaskRenderGroupKey(t))
+      );
+      cuState.selectedIdx = nextVisible.findIndex((t) => t.id === prevSelectedId);
+    } else {
+      cuState.selectedIdx = -1;
+    }
+    renderClickUpTasksList();
+    return nowCollapsed;
+  }
+
   function renderClickUpTasksList() {
     syncClickUpSearchClearBtn();
     syncAllTerminalTaskStatusColors();
@@ -15325,61 +15445,76 @@
       cuMoreWrapEl.hidden = !cuState.hasMore || Boolean(cuSearchInput?.value?.trim());
     }
 
-    if (cuState.selectedIdx >= filtered.length) {
-      cuState.selectedIdx = filtered.length - 1;
+    // Count tasks per active grouping (open terminals always pinned to top, regardless of grouping!)
+    const groupMode = cuState.groupBy;
+    const groupCounts = new Map();
+    let visibleCount = 0;
+    for (const t of filtered) {
+      const gk = getClickUpTaskRenderGroupKey(t);
+      groupCounts.set(gk, (groupCounts.get(gk) || 0) + 1);
+      if (!cuState.collapsedGroups.has(gk)) {
+        visibleCount++;
+      }
     }
 
-    // Count tasks per active grouping (open terminals always pinned to top, regardless of grouping!)
-    const OPEN_TERMS_GROUP_KEY = '__open_terms__';
-    const groupByCreator = cuState.groupBy === 'creator';
-    const getTaskRenderGroupKey = (t) => {
-      if (taskHasOpenTerminal(t)) return OPEN_TERMS_GROUP_KEY;
-      return groupByCreator
-        ? `creator:${getClickUpTaskCreatorInfo(t).key}`
-        : `status:${cleanStatusCore(t.status)}`;
-    };
-    const groupCounts = new Map();
-    for (const t of filtered) {
-      const gk = getTaskRenderGroupKey(t);
-      groupCounts.set(gk, (groupCounts.get(gk) || 0) + 1);
+    if (cuState.selectedIdx >= visibleCount) {
+      cuState.selectedIdx = visibleCount - 1;
     }
 
     let lastGroupKey = null;
+    let visibleIdx = 0;
     const focusedTaskId = getActiveTerminalTaskId();
     const zoneIsTerm = focusZone === 'terminal';
     const htmlParts = [];
+    const chevronSvg = `<svg class="mdv-cu-group-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.25 6 7.75l3.5-3.5"/></svg>`;
 
-    filtered.forEach((t, idx) => {
-      const gKey = getTaskRenderGroupKey(t);
+    filtered.forEach((t) => {
+      const gKey = getClickUpTaskRenderGroupKey(t);
+      const isCollapsed = cuState.collapsedGroups.has(gKey);
       if (gKey !== lastGroupKey) {
         lastGroupKey = gKey;
-        if (gKey === OPEN_TERMS_GROUP_KEY) {
+        const collapsedCls = isCollapsed ? ' is-collapsed' : '';
+        const toggleTitle = isCollapsed
+          ? 'Clic para mostrar tareas del grupo'
+          : 'Clic para colapsar tareas del grupo';
+        const commonAttrs = `data-cu-toggle-group="${escapeHtmlAttr(gKey)}" role="button" tabindex="0" aria-expanded="${isCollapsed ? 'false' : 'true'}" title="${toggleTitle}"`;
+        if (gKey === OPEN_CU_TERMS_GROUP_KEY) {
           htmlParts.push(`
-          <li class="mdv-cu-status-group is-open-terms-group" aria-hidden="true">
+          <li class="mdv-cu-status-group is-open-terms-group${collapsedCls}" ${commonAttrs}>
+            ${chevronSvg}
             <span class="mdv-cu-term-group-glyph">&gt;_</span>
-            <span>Terminales abiertas</span>
+            <span class="mdv-cu-status-group-label">Terminales abiertas</span>
             <span class="mdv-cu-status-group-count">${groupCounts.get(gKey) || 0}</span>
           </li>`);
-        } else if (groupByCreator) {
-          const cInfo = getClickUpTaskCreatorInfo(t);
-          const avatarStyle = cInfo.color
-            ? ` style="--creator-color:${escapeHtmlAttr(cInfo.color)}" data-has-creator-color="1"`
+        } else if (groupMode === 'assignee' || groupMode === 'creator') {
+          const uInfo =
+            groupMode === 'assignee'
+              ? getClickUpTaskAssigneeInfo(t)
+              : getClickUpTaskCreatorInfo(t);
+          const avatarStyle = uInfo.color
+            ? ` style="--creator-color:${escapeHtmlAttr(uInfo.color)}" data-has-creator-color="1"`
             : '';
+          const kindCls = groupMode === 'assignee' ? 'is-assignee-group' : 'is-creator-group';
           htmlParts.push(`
-          <li class="mdv-cu-status-group is-creator-group" aria-hidden="true">
-            <span class="mdv-cu-creator-group-avatar"${avatarStyle}>${escapeHtmlText(cInfo.initials)}</span>
-            <span>${escapeHtmlText(cInfo.name)}</span>
+          <li class="mdv-cu-status-group ${kindCls}${collapsedCls}" ${commonAttrs}>
+            ${chevronSvg}
+            <span class="mdv-cu-creator-group-avatar"${avatarStyle}>${escapeHtmlText(uInfo.initials)}</span>
+            <span class="mdv-cu-status-group-label">${escapeHtmlText(uInfo.name)}</span>
             <span class="mdv-cu-status-group-count">${groupCounts.get(gKey) || 0}</span>
           </li>`);
         } else {
           htmlParts.push(`
-          <li class="mdv-cu-status-group" aria-hidden="true">
+          <li class="mdv-cu-status-group${collapsedCls}" ${commonAttrs}>
+            ${chevronSvg}
             <span class="mdv-cu-status-dot" style="background:${escapeHtmlText(t.statusColor || '#64748b')}"></span>
-            <span>${escapeHtmlText(t.status)}</span>
+            <span class="mdv-cu-status-group-label">${escapeHtmlText(t.status)}</span>
             <span class="mdv-cu-status-group-count">${groupCounts.get(gKey) || 0}</span>
           </li>`);
         }
       }
+
+      if (isCollapsed) return;
+      const cardIdx = visibleIdx++;
 
       const badgeCode = t.customId || `#${t.id}`;
       const crumb = [t.folderName, t.listName].filter(Boolean).join(' / ');
@@ -15422,13 +15557,13 @@
       const closeCode = resolveTaskCloseCode(t);
       const sessionsBtnHtml = renderTaskClaudeSessionsBtnHtml(t.id);
       const prRowsHtml = renderTaskPrsHtml(t.id);
-      const isSel = idx === cuState.selectedIdx;
+      const isSel = cardIdx === cuState.selectedIdx;
       const isTermFocused = Boolean(focusedTaskId && t.id === focusedTaskId);
       const focusCardCls = isTermFocused
         ? ` is-term-focused${zoneIsTerm ? ' is-term-zone-live' : ''}`
         : '';
       htmlParts.push(`
-        <li class="mdv-cu-task-item${isSel ? ' is-selected' : ''}${termCardCls}${focusCardCls}" data-cu-idx="${idx}" data-cu-task-id="${escapeHtmlText(t.id)}" data-cu-has-term="${hasTerm ? '1' : '0'}" data-cu-url="${escapeHtmlText(t.url)}">
+        <li class="mdv-cu-task-item${isSel ? ' is-selected' : ''}${termCardCls}${focusCardCls}" data-cu-idx="${cardIdx}" data-cu-task-id="${escapeHtmlText(t.id)}" data-cu-has-term="${hasTerm ? '1' : '0'}" data-cu-url="${escapeHtmlText(t.url)}">
           <div class="mdv-cu-task-top">
             <span class="mdv-cu-status-pill">
               <span class="mdv-cu-status-dot" style="background:${escapeHtmlText(t.statusColor || '#64748b')}"></span>
@@ -15529,11 +15664,11 @@
     cuState.loading = true;
     if (!silent && cuTasksErrorEl) cuTasksErrorEl.hidden = true;
 
-    const prevFiltered = silent ? getFilteredClickUpTasks() : [];
-    const prevSelectedTaskId =
-      silent && cuState.selectedIdx >= 0 && cuState.selectedIdx < prevFiltered.length
-        ? prevFiltered[cuState.selectedIdx]?.id || null
-        : null;
+    const prevSelectedTaskId = silent
+      ? cuTaskListEl
+          ?.querySelector('.mdv-cu-task-item.is-selected')
+          ?.getAttribute('data-cu-task-id') || null
+      : null;
 
     if (reset && !silent) {
       cuState.tasks = [];
@@ -15602,8 +15737,10 @@
       }
 
       if (silent && prevSelectedTaskId) {
-        const nextFiltered = getFilteredClickUpTasks();
-        cuState.selectedIdx = nextFiltered.findIndex((t) => t.id === prevSelectedTaskId);
+        const nextVisible = getFilteredClickUpTasks().filter(
+          (t) => !cuState.collapsedGroups.has(getClickUpTaskRenderGroupKey(t))
+        );
+        cuState.selectedIdx = nextVisible.findIndex((t) => t.id === prevSelectedTaskId);
       }
     } catch {
       if (!silent && cuTasksErrorEl) {
@@ -15769,7 +15906,8 @@
   });
 
   function setClickUpGroupBy(mode, { announce = false } = {}) {
-    const normalized = mode === 'creator' ? 'creator' : 'status';
+    const normalized =
+      mode === 'assignee' || mode === 'creator' ? mode : 'status';
     if (cuState.groupBy === normalized) {
       if (cuGroupSelect) cuGroupSelect.value = normalized;
       cuGroupCombobox?.syncFromSelect();
@@ -15782,12 +15920,23 @@
     cuState.selectedIdx = -1;
     renderClickUpTasksList();
     if (announce) {
-      showToast(normalized === 'creator' ? 'Agrupado por: Creador' : 'Agrupado por: Estado');
+      const label =
+        normalized === 'assignee'
+          ? 'Asignado'
+          : normalized === 'creator'
+            ? 'Creador'
+            : 'Estado';
+      showToast(`Agrupado por: ${label}`);
     }
   }
 
   function toggleClickUpGroupBy() {
-    const next = cuState.groupBy === 'creator' ? 'status' : 'creator';
+    const next =
+      cuState.groupBy === 'status'
+        ? 'assignee'
+        : cuState.groupBy === 'assignee'
+          ? 'creator'
+          : 'status';
     setClickUpGroupBy(next, { announce: true });
   }
 
@@ -15836,6 +15985,10 @@
     );
     if (existing) {
       cuState.pinnedTasks.set(existing.id, existing);
+      const existingGroup = getClickUpTaskRenderGroupKey(existing);
+      if (cuState.collapsedGroups.delete(existingGroup)) {
+        persistCollapsedClickUpGroups();
+      }
       cuState.selectedIdx = 0;
       renderClickUpTasksList();
       return;
@@ -15853,6 +16006,10 @@
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.found && data.task?.id) {
         cuState.pinnedTasks.set(data.task.id, data.task);
+        const foundGroup = getClickUpTaskRenderGroupKey(data.task);
+        if (cuState.collapsedGroups.delete(foundGroup)) {
+          persistCollapsedClickUpGroups();
+        }
         cuState.selectedIdx = 0;
         fetchGitHubPrsForTasks([data.task], { refresh: false });
         fetchTaskClaudeSessions([data.task]);
@@ -15926,7 +16083,25 @@
     loadClickUpTasks({ reset: false });
   });
 
+  cuTaskListEl?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const groupHeader = e.target.closest('[data-cu-toggle-group]');
+    if (!groupHeader) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const gKey = groupHeader.getAttribute('data-cu-toggle-group');
+    toggleClickUpGroupCollapsed(gKey);
+  });
+
   cuTaskListEl?.addEventListener('click', async (e) => {
+    const groupHeader = e.target.closest('[data-cu-toggle-group]');
+    if (groupHeader) {
+      e.preventDefault();
+      e.stopPropagation();
+      const gKey = groupHeader.getAttribute('data-cu-toggle-group');
+      toggleClickUpGroupCollapsed(gKey);
+      return;
+    }
     const removeTagBtn = e.target.closest('[data-cu-remove-tag]');
     if (removeTagBtn) {
       e.preventDefault();

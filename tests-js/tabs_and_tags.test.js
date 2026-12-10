@@ -193,3 +193,90 @@ test('ClickUp card tag chips and Space tag merging', () => {
   ]);
   assert.strictEqual(task.tags.length, 2);
 });
+
+test('ClickUp grouping supports status, assignee, creator, and collapsible groups', () => {
+  const creatorAndAssigneeBlock = extractBlock(
+    'function getClickUpTaskCreatorInfo(task)',
+    'function getMergedAllKnownTasks()'
+  );
+  const groupCollapseBlock = extractBlock(
+    'const OPEN_CU_TERMS_GROUP_KEY = \'__open_terms__\';',
+    'function renderClickUpTasksList()'
+  );
+
+  const factory = new Function(`
+    const storage = new Map();
+    const localStorage = {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v))
+    };
+    const cuState = {
+      currentUserId: 99,
+      assigneeFilter: 'all',
+      groupBy: 'status',
+      collapsedGroups: new Set(),
+      selectedIdx: -1
+    };
+    const openTerms = new Set();
+    let renderCalls = 0;
+    const cuTaskListEl = null;
+    function sanitizeCssColor(c) { return c || ''; }
+    function cleanStatusCore(s) { return String(s || '').trim().toLowerCase(); }
+    function taskHasOpenTerminal(t) { return openTerms.has(t.id); }
+    function compareClickUpTasksByStatus(a, b) {
+      return String(a.status || '').localeCompare(String(b.status || ''));
+    }
+    function getFilteredClickUpTasks() { return []; }
+    function renderClickUpTasksList() { renderCalls++; }
+    ${creatorAndAssigneeBlock}
+    ${groupCollapseBlock}
+    return {
+      cuState,
+      storage,
+      openTerms,
+      getRenderCalls: () => renderCalls,
+      getClickUpTaskAssigneeInfo,
+      getClickUpTaskRenderGroupKey,
+      toggleClickUpGroupCollapsed,
+      sortClickUpTasksForView
+    };
+  `);
+
+  const h = factory();
+  const tAssigned = {
+    id: 't1',
+    status: 'IN PROGRESS',
+    assignees: [{ id: 99, name: 'Diego Molina', initials: 'DM', color: '#3b82f6' }],
+    creator: { id: 10, name: 'Ana Rojas', initials: 'AR', color: '#10b981' }
+  };
+  const tUnassigned = {
+    id: 't2',
+    status: 'REVIEW',
+    assignees: [],
+    creator: { id: 99, name: 'Diego Molina', initials: 'DM', color: '#3b82f6' }
+  };
+
+  // Status group key
+  assert.strictEqual(h.getClickUpTaskRenderGroupKey(tAssigned), 'status:in progress');
+
+  // Assignee group key & sorting (current user first, unassigned last)
+  h.cuState.groupBy = 'assignee';
+  assert.strictEqual(h.getClickUpTaskRenderGroupKey(tAssigned), 'assignee:id:99');
+  assert.strictEqual(h.getClickUpTaskRenderGroupKey(tUnassigned), 'assignee:__unassigned__');
+  const sortedByAssignee = h.sortClickUpTasksForView([tUnassigned, tAssigned]);
+  assert.deepStrictEqual(sortedByAssignee.map((t) => t.id), ['t1', 't2']);
+
+  // Open terminal overrides group key to pinned top group
+  h.openTerms.add('t2');
+  assert.strictEqual(h.getClickUpTaskRenderGroupKey(tUnassigned), '__open_terms__');
+
+  // Collapsing & re-expanding persists in localStorage
+  assert.strictEqual(h.toggleClickUpGroupCollapsed('assignee:id:99'), true);
+  assert.strictEqual(h.cuState.collapsedGroups.has('assignee:id:99'), true);
+  assert.deepStrictEqual(JSON.parse(h.storage.get('mdv-cu-collapsed-groups')), ['assignee:id:99']);
+
+  assert.strictEqual(h.toggleClickUpGroupCollapsed('assignee:id:99'), false);
+  assert.strictEqual(h.cuState.collapsedGroups.has('assignee:id:99'), false);
+  assert.deepStrictEqual(JSON.parse(h.storage.get('mdv-cu-collapsed-groups')), []);
+  assert.strictEqual(h.getRenderCalls(), 2);
+});

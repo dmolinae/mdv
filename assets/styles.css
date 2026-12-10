@@ -3822,24 +3822,67 @@ body.has-music-widget .mdv-cu-task-list {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 8px 4px 2px;
+  padding: 6px 6px 5px;
+  margin-top: 3px;
+  border-radius: 6px;
   font-size: 0.7rem;
   font-weight: 750;
   text-transform: uppercase;
   letter-spacing: 0.07em;
   color: var(--text-muted);
   user-select: none;
+  cursor: pointer;
+  transition: background 0.13s ease, color 0.13s ease, opacity 0.13s ease;
 }
 
 .mdv-cu-status-group:first-child {
-  padding-top: 2px;
+  margin-top: 0;
 }
 
-.mdv-cu-status-group.is-open-terms-group {
+.mdv-cu-status-group:hover {
+  background: var(--bg-hover);
+  color: var(--text-heading);
+}
+
+.mdv-cu-status-group:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mdv-cu-status-group.is-collapsed {
+  opacity: 0.82;
+}
+
+.mdv-cu-group-chevron {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: transform 0.15s ease, opacity 0.13s ease;
+}
+
+.mdv-cu-status-group:hover .mdv-cu-group-chevron {
+  opacity: 1;
+}
+
+.mdv-cu-status-group.is-collapsed .mdv-cu-group-chevron {
+  transform: rotate(-90deg);
+}
+
+.mdv-cu-status-group-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mdv-cu-status-group.is-open-terms-group,
+.mdv-cu-status-group.is-open-terms-group:hover {
   color: #10b981;
 }
 
-[data-theme="light"] .mdv-cu-status-group.is-open-terms-group {
+[data-theme="light"] .mdv-cu-status-group.is-open-terms-group,
+[data-theme="light"] .mdv-cu-status-group.is-open-terms-group:hover {
   color: #059669;
 }
 
