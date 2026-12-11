@@ -10802,8 +10802,8 @@
 
   function isMiniBrowserOccludedByOverlay(stageRect) {
     if (modalEl && !modalEl.hidden) return true;
-    if (settingsPopover && !settingsPopover.hidden) {
-      if (rectsIntersect(settingsPopover.getBoundingClientRect(), stageRect)) return true;
+    if (settingsPopoverEl && !settingsPopoverEl.hidden) {
+      if (rectsIntersect(settingsPopoverEl.getBoundingClientRect(), stageRect)) return true;
     }
     const openMenu = document.querySelector(
       '.mdv-pane-more-menu:not([hidden]), .mdv-combobox-menu:not([hidden]), .mdv-cu-tag-popover:not([hidden])'
@@ -10972,8 +10972,12 @@
   function applyMiniBrowserGeometry() {
     if (!miniBrowserEl) return;
     const docked = isMiniBrowserEffectivelyDocked();
-    document.body.classList.toggle('has-docked-mini-browser', docked);
-    miniBrowserEl.classList.toggle('is-docked', docked);
+    if (document.body.classList.contains('has-docked-mini-browser') !== docked) {
+      document.body.classList.toggle('has-docked-mini-browser', docked);
+    }
+    if (miniBrowserEl.classList.contains('is-docked') !== docked) {
+      miniBrowserEl.classList.toggle('is-docked', docked);
+    }
 
     if (docked && sideZoneEl && mbSideDockSlotEl) {
       const sideRect = sideZoneEl.getBoundingClientRect();
@@ -11606,50 +11610,64 @@
     }
   });
 
-  if (typeof ResizeObserver !== 'undefined' && sideZoneEl) {
-    const sideDockRo = new ResizeObserver(() => {
-      if (mbState.enabled && mbState.docked && !mbState.fullscreen && !mbState.minimized) {
-        applyMiniBrowserGeometry();
-      }
-    });
-    sideDockRo.observe(sideZoneEl);
-  }
-
-  if (typeof MutationObserver !== 'undefined' && document.body) {
-    const bodySideClassObserver = new MutationObserver(() => {
-      if (mbState.enabled && mbState.docked) {
-        applyMiniBrowserGeometry();
-      }
-    });
-    bodySideClassObserver.observe(document.body, {
-      attributes: true,
-      attributeFilter: ['class']
-    });
-  }
-
-  if (hasNativeMiniWebview && typeof MutationObserver !== 'undefined') {
-    const overlayObserver = new MutationObserver(() => {
-      if (mbState.enabled) syncNativeMiniBrowserBounds();
-    });
-    if (modalEl) {
-      overlayObserver.observe(modalEl, { attributes: true, attributeFilter: ['hidden', 'class'] });
+  try {
+    if (typeof ResizeObserver !== 'undefined' && sideZoneEl) {
+      let lastSideW = 0;
+      let lastSideH = 0;
+      const sideDockRo = new ResizeObserver((entries) => {
+        const cr = entries?.[0]?.contentRect;
+        const nw = cr ? Math.round(cr.width) : 0;
+        const nh = cr ? Math.round(cr.height) : 0;
+        if (nw === lastSideW && nh === lastSideH) return;
+        lastSideW = nw;
+        lastSideH = nh;
+        if (mbState.enabled && mbState.docked && !mbState.fullscreen && !mbState.minimized) {
+          applyMiniBrowserGeometry();
+        }
+      });
+      sideDockRo.observe(sideZoneEl);
     }
-    if (settingsPopover) {
-      overlayObserver.observe(settingsPopover, {
+
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      let lastSideHidden = document.body.classList.contains('hide-side-zone');
+      const bodySideClassObserver = new MutationObserver(() => {
+        const nowHidden = document.body.classList.contains('hide-side-zone');
+        if (nowHidden === lastSideHidden) return;
+        lastSideHidden = nowHidden;
+        if (mbState.enabled && mbState.docked) {
+          applyMiniBrowserGeometry();
+        }
+      });
+      bodySideClassObserver.observe(document.body, {
         attributes: true,
-        attributeFilter: ['hidden', 'class']
+        attributeFilter: ['class']
       });
     }
-    document.addEventListener(
-      'click',
-      () => {
-        if (mbState.enabled) {
-          requestAnimationFrame(() => syncNativeMiniBrowserBounds());
-        }
-      },
-      true
-    );
-  }
+
+    if (hasNativeMiniWebview && typeof MutationObserver !== 'undefined') {
+      const overlayObserver = new MutationObserver(() => {
+        if (mbState.enabled) syncNativeMiniBrowserBounds();
+      });
+      if (modalEl) {
+        overlayObserver.observe(modalEl, { attributes: true, attributeFilter: ['hidden', 'class'] });
+      }
+      if (settingsPopoverEl) {
+        overlayObserver.observe(settingsPopoverEl, {
+          attributes: true,
+          attributeFilter: ['hidden', 'class']
+        });
+      }
+      document.addEventListener(
+        'click',
+        () => {
+          if (mbState.enabled) {
+            requestAnimationFrame(() => syncNativeMiniBrowserBounds());
+          }
+        },
+        true
+      );
+    }
+  } catch {}
 
   document.addEventListener(
     'keydown',

@@ -658,3 +658,383 @@ test('macOS Option+Enter sends a single ESC+CR newline without keypress CR doubl
   const optAt = mkEv('keydown', { code: 'Digit2', key: '@', keyCode: 50 });
   assert.strictEqual(h.fireKey(optAt), true);
 });
+
+test('full app.js boots end-to-end in native WebView mode and spawns root terminal without ReferenceError', () => {
+  const vm = require('node:vm');
+
+  function makeMockElement(tag = 'div', id = '') {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id,
+      hidden: id === 'mdv-modal' || id === 'mdv-settings-popover' || id === 'mdv-mini-browser' || id === 'mdv-side-dock-slot',
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      disabled: false,
+      checked: false,
+      options: [],
+      selectedIndex: 0,
+      clientWidth: 720,
+      clientHeight: 820,
+      offsetWidth: 720,
+      offsetHeight: 820,
+      children,
+      firstElementChild: null,
+      lastElementChild: null,
+      parentNode: null,
+      parentElement: null,
+      dataset: {},
+      style: {
+        setProperty(k, v) { this[k] = v; },
+        removeProperty(k) { delete this[k]; },
+        getPropertyValue(k) { return this[k] || ''; }
+      },
+      classList: {
+        add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, force) {
+          const next = force === undefined ? !classes.has(c) : Boolean(force);
+          if (next) classes.add(c);
+          else classes.delete(c);
+          return next;
+        },
+        contains(c) { return classes.has(c); }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentElement = el;
+          child.parentNode = el;
+          children.push(child);
+          el.firstElementChild = children[0] || null;
+          el.lastElementChild = children[children.length - 1] || null;
+        }
+        return child;
+      },
+      append(...nodes) { nodes.forEach((n) => this.appendChild(n)); },
+      prepend(...nodes) { nodes.forEach((n) => this.appendChild(n)); },
+      after() {},
+      before() {},
+      insertAdjacentElement(_pos, node) { return node; },
+      insertAdjacentHTML() {},
+      insertBefore(child) { return this.appendChild(child); },
+      replaceWith() {},
+      remove() {},
+      focus() {},
+      blur() {},
+      select() {},
+      click() {
+        const list = listeners.get('click') || [];
+        list.forEach((fn) => fn({
+          preventDefault() {},
+          stopPropagation() {},
+          target: el
+        }));
+      },
+      matches() { return false; },
+      closest() { return null; },
+      querySelector(sel) {
+        if (sel === '.mdv-mb-topbar') return makeMockElement('div');
+        return makeMockElement('div');
+      },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() {
+        return { left: 980, top: 600, right: 1400, bottom: 870, width: 420, height: 270 };
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener() {},
+      scrollIntoView() {},
+      setPointerCapture() {},
+      releasePointerCapture() {},
+      contains() { return false; }
+    };
+    return el;
+  }
+
+  const elementsById = new Map();
+  const getEl = (id) => {
+    if (!elementsById.has(id)) {
+      elementsById.set(id, makeMockElement('div', id));
+    }
+    return elementsById.get(id);
+  };
+
+  const ipcMessages = [];
+  const wsUrls = [];
+  const storage = new Map([
+    ['mdv-mini-browser', '1'],
+    ['mdv-mb-docked', '1'],
+    ['mdv-mb-last-input', 'https://youtu.be/jfKfPfyJRdk']
+  ]);
+
+  const docObj = {
+    title: 'mdv',
+    visibilityState: 'visible',
+    activeElement: null,
+    fullscreenElement: null,
+    documentElement: makeMockElement('html'),
+    head: makeMockElement('head'),
+    body: makeMockElement('body'),
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeMockElement(tag); },
+    createDocumentFragment() { return makeMockElement('fragment'); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  class MockTerminal {
+    constructor() {
+      this.textarea = makeMockElement('textarea');
+      this.element = null;
+      this.cols = 90;
+      this.rows = 26;
+      this.options = {};
+      this.unicode = { activeVersion: '11' };
+      this.buffer = {
+        active: {
+          type: 'normal',
+          viewportY: 0,
+          baseY: 0,
+          cursorY: 0,
+          cursorX: 0,
+          length: 26,
+          getLine: () => ({ isWrapped: false, translateToString: () => '' })
+        }
+      };
+    }
+    loadAddon() {}
+    open() { this.element = makeMockElement('div'); }
+    focus() {}
+    blur() {}
+    write(_d, cb) { if (typeof cb === 'function') cb(); }
+    clear() {}
+    reset() {}
+    refresh() {}
+    resize(c, r) { this.cols = c; this.rows = r; }
+    hasSelection() { return false; }
+    getSelection() { return ''; }
+    clearSelection() {}
+    select() {}
+    scrollLines() {}
+    scrollToBottom() {}
+    scrollToLine() {}
+    attachCustomKeyEventHandler() {}
+    onData() { return { dispose() {} }; }
+    onResize() { return { dispose() {} }; }
+    onTitleChange() { return { dispose() {} }; }
+    onScroll() { return { dispose() {} }; }
+    onSelectionChange() { return { dispose() {} }; }
+    registerDecoration() { return { onRender() {}, dispose() {} }; }
+    dispose() {}
+  }
+
+  class MockFitAddon {
+    fit() {}
+    proposeDimensions() { return { cols: 90, rows: 26 }; }
+  }
+
+  class MockWebSocket {
+    constructor(url) {
+      wsUrls.push(url);
+      this.url = url;
+      this.readyState = 1;
+    }
+    send() {}
+    close() {}
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  MockWebSocket.OPEN = 1;
+  MockWebSocket.CONNECTING = 0;
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    Set,
+    Map,
+    WeakMap,
+    WeakSet,
+    Promise,
+    JSON,
+    Math,
+    Date,
+    RegExp,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Error,
+    TypeError,
+    ReferenceError,
+    SyntaxError,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => { fn(0); return 1; },
+    cancelAnimationFrame: () => {},
+    queueMicrotask: () => {},
+    performance: { now: () => 100 },
+    navigator: {
+      platform: 'Win32',
+      userAgent: 'Mozilla/5.0 Chrome/131.0.0.0',
+      clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve('') }
+    },
+    location: {
+      protocol: 'http:',
+      host: '127.0.0.1:41234',
+      hostname: '127.0.0.1',
+      origin: 'http://127.0.0.1:41234',
+      href: 'http://127.0.0.1:41234/',
+      reload() {}
+    },
+    screen: { availWidth: 1920, availHeight: 1080, availLeft: 0, availTop: 0 },
+    innerWidth: 1440,
+    innerHeight: 900,
+    outerWidth: 1440,
+    outerHeight: 900,
+    devicePixelRatio: 1.25,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k)
+    },
+    sessionStorage: {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {}
+    },
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ ok: true, results: [] }),
+      text: () => Promise.resolve('')
+    }),
+    WebSocket: MockWebSocket,
+    EventSource: class { close() {} addEventListener() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    AbortController: class { constructor() { this.signal = {}; } abort() {} },
+    CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+    Event: class { constructor(t) { this.type = t; } },
+    AudioContext: class {},
+    Notification: { permission: 'denied' },
+    CSS: { escape: (s) => String(s) },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    moveTo() {},
+    resizeTo() {},
+    open() {},
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    focus() {},
+    blur() {},
+    Terminal: MockTerminal,
+    FitAddon: { FitAddon: MockFitAddon },
+    OverlayScrollbarsGlobal: null,
+    hljs: null,
+    mermaid: null,
+    fzf: null,
+    document: docObj,
+    __MDV_NATIVE_WIN__: true,
+    __MDV_NATIVE_MINI_WEBVIEW__: true,
+    __MDV_CLIPBOARD_READY__: true,
+    __MDV_INITIAL__: {
+      platform: 'windows',
+      appVersion: '2.11.2',
+      defaultTheme: 'tokyo',
+      defaultUiScale: 100,
+      defaultFontPt: 11,
+      defaultTermFont: 'cascadia',
+      defaultMusicWidget: false,
+      defaultMiniBrowser: true,
+      dirMode: true,
+      currentFile: '',
+      splitFile: '',
+      livePtySessions: [],
+      savedWorkspaceState: null
+    },
+    ipc: {
+      postMessage(msg) {
+        ipcMessages.push(String(msg));
+      }
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+
+  // Execute the entire 22,000+ line app.js IIFE end-to-end!
+  vm.runInNewContext(src, sandbox, { filename: 'assets/app.js' });
+
+  // 1) Root terminal PTY WebSocket MUST have booted!
+  assert.ok(
+    wsUrls.some((u) => u.includes('/ws/pty')),
+    `Expected root terminal PTY WebSocket to boot, got: ${JSON.stringify(wsUrls)}`
+  );
+
+  // 2) Native Mini Browser MUST have sent initial bounds & YouTube direct watch navigation!
+  assert.ok(
+    ipcMessages.some((m) => m.startsWith('mb:bounds:1,0,')),
+    `Expected mb:bounds IPC, got: ${JSON.stringify(ipcMessages)}`
+  );
+  assert.ok(
+    ipcMessages.some((m) => m === 'mb:nav:1:https://www.youtube.com/watch?v=jfKfPfyJRdk'),
+    `Expected mb:nav direct YouTube watch IPC, got: ${JSON.stringify(ipcMessages)}`
+  );
+
+  // 3) Exercise native child callbacks & dock/borderless/minimize buttons without throwing!
+  sandbox.__mdvOnMiniChildTopHover();
+  sandbox.__mdvOnMiniChildMeta({
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    title: 'Never Gonna Give You Up - YouTube'
+  });
+  sandbox.__mdvOnMiniChildFullscreen(true);
+  sandbox.__mdvOnMiniChildEscape();
+  getEl('mdv-mb-dock-btn').click();
+  getEl('mdv-mb-borderless-btn').click();
+  getEl('mdv-mb-min-btn').click();
+  getEl('mdv-mb-restore-pill').click();
+
+  // 4) Also verify clean default cold boot (empty localStorage, defaultMiniBrowser: false)
+  storage.clear();
+  wsUrls.length = 0;
+  ipcMessages.length = 0;
+  sandbox.__MDV_INITIAL__.defaultMiniBrowser = false;
+  vm.runInNewContext(src, sandbox, { filename: 'assets/app.js' });
+  assert.ok(
+    wsUrls.some((u) => u.includes('/ws/pty')),
+    'Expected root terminal PTY WebSocket to boot on cold default startup'
+  );
+  // Toggle Mini Browser ON from settings button, dock, undock, and close
+  getEl('mdv-toggle-mini-browser').click();
+  getEl('mdv-mb-dock-btn').click();
+  getEl('mdv-mb-close-btn').click();
+});
