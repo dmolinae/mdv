@@ -3267,7 +3267,7 @@ body.hide-side-zone .mdv-zone-resizer {
 
 .mdv-side-tab {
   height: 100%;
-  padding: 0 9px;
+  padding: 0 7px;
   border: none;
   border-bottom: 2px solid transparent;
   background: transparent;
@@ -7590,4 +7590,200 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   text-align: center;
   font-size: 0.76rem;
   color: var(--text-muted);
+}
+
+/* ============================================================================
+   GITHUB SIDEBAR TAB (Projects, Open Branches, PR Status & Team Filter)
+   ============================================================================ */
+.mdv-gh-account-status {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.78rem;
+  color: var(--text-body);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mdv-gh-account-status[hidden] {
+  display: none !important;
+}
+
+.mdv-gh-account-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #10b981;
+  flex-shrink: 0;
+}
+
+.mdv-gh-repo-group-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.mdv-gh-repo-local-pill {
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.34);
+  color: #60a5fa;
+  flex-shrink: 0;
+}
+
+[data-theme="light"] .mdv-gh-repo-local-pill {
+  color: #1d4ed8;
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.mdv-gh-branch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-elevated));
+  color: var(--text-heading);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.73rem;
+  font-weight: 650;
+  cursor: pointer;
+  transition: border-color 0.13s, background 0.13s;
+}
+
+.mdv-gh-branch-pill:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 85%, var(--bg-elevated));
+}
+
+.mdv-gh-branch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.mdv-gh-flag-pill {
+  font-size: 0.64rem;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.mdv-gh-flag-pill.is-local {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+[data-theme="light"] .mdv-gh-flag-pill.is-local {
+  color: #b45309;
+}
+
+.mdv-gh-flag-pill.is-wt {
+  color: #10b981;
+  border-color: rgba(16, 185, 129, 0.36);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+[data-theme="light"] .mdv-gh-flag-pill.is-wt {
+  color: #047857;
+}
+
+.mdv-gh-commit-msg {
+  font-size: 0.79rem;
+  color: var(--text-body);
+  line-height: 1.35;
+  margin-top: 4px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.mdv-gh-pr-box {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mdv-gh-pr-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-heading);
+  line-height: 1.32;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.mdv-gh-no-pr-row {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mdv-gh-no-pr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.7rem;
+  font-weight: 650;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.mdv-gh-create-pr-btn {
+  font-size: 0.69rem;
+  font-weight: 650;
+  padding: 1px 8px;
+  height: 22px;
+  border-radius: 6px;
+}
+
+.mdv-gh-sha {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.69rem;
+  color: var(--text-muted);
+}
+
+.mdv-gh-author-chip {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.mdv-gh-author-name {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

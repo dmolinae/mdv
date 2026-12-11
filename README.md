@@ -67,7 +67,7 @@ mdv --update
 ```text
 ┌───────────────────────────────────────────┬──────────────────────────────────────────────┐
 │  Barra superior nativa (WebView2 / App)   │  Home · Terminales · [Markdown] [Clickup |   │
-│                                           │  Calendar | Mail] · Tema · Fuente            │
+│                                           │  Calendar | Mail | GitHub] · Tema · Fuente   │
 ├───────────────────────────────────────────┼──────────────────────────────────────────────┤
 │                                           │  Pestaña 1: ClickUp + GitHub PRs (Alt+1)     │
 │   ZONA PRINCIPAL (splits de paneles)      │   • Filtro por responsable, área o ID / URL  │
@@ -79,6 +79,10 @@ mdv --update
 │   • Buscar en la terminal (Ctrl+Shift+F)  ├──────────────────────────────────────────────┤
 │   • Buscador fuzzy de .md (Alt+M)         │  Pestaña 3: Gmail (Alt+3)                    │
 │                                           │   • Clic en un correo: hilo, adjuntos, leído │
+│                                           ├──────────────────────────────────────────────┤
+│                                           │  Pestaña 4: GitHub (Alt+4)                   │
+│                                           │   • Ramas abiertas por proyecto y estado PR  │
+│                                           │   • Filtro Mías / Equipo + crear PR / Claude │
 └───────────────────────────────────────────┴──────────────────────────────────────────────┘
 ```
 
@@ -97,7 +101,8 @@ mdv --update
 - **Buscar dentro de la terminal (`Ctrl+Shift+F`):** resalta coincidencias en todo el historial con contador, `Enter` / `Shift+Enter`, mayúsculas y regex; cada panel tiene su propia búsqueda.
 - **Google Calendar y Gmail:** conecta tu cuenta una vez (Calendar en solo lectura; Gmail para leer y marcar como leído, nunca borra ni envía). Al presionar un **evento** se abre un diálogo con un calendario mensual y el detalle (Meet, asistentes, descripción); al presionar un **correo**, el hilo completo con adjuntos descargables y vista HTML aislada. Ambos tienen el botón *✦ Abrir con Claude* para abrir una terminal sobre ese tema. Avisos 15 y 2 minutos antes de cada evento y de correos nuevos (últimos 2 días), abajo a la derecha.
 - **Sugerencia de Home:** si existe `~/Fintree` (o `~/fintree`) y todavía no tienes un Home guardado, al abrir mdv aparece un diálogo para configurarlo (con *Ahora no* y *No volver a preguntar*).
-- **Integración con ClickUp, Etiquetas y GitHub PRs:** conecta tu Personal API Token (`pk_...`), filtra tareas por responsable, área o etiqueta, agrupa por estado, asignado o creador (con cabeceras de grupo colapsables en 1 clic), visualiza y edita etiquetas (`tags`) del Space directamente desde cada card (quitar con un clic, buscar existentes o crear etiquetas nuevas con selector de color), consulta el estado de los PRs vinculados mediante `gh`, detecta `git worktrees` locales asociados al código de la tarea y abre terminales con las variables `CLICKUP_TASK_ID`, `CLICKUP_TASK_CODE`, `CLICKUP_TASK_NAME` y `CLICKUP_TASK_URL` preconfiguradas.
+- **Pestaña GitHub unificada con ClickUp (`Alt+4` / `⌘4`):** muestra todas las ramas abiertas agrupadas por proyecto (combinando repositorios locales del workspace, ramas locales aún no subidas, `git worktrees` activos y repositorios remotos en GitHub), con cabeceras de proyecto colapsables, estado completo del PR asociado (`PR Abierto`, `Draft`, `Aprobado`, `Cambios`, `Conflicto`, `Mergeado`, checks de CI y `+líneas/−líneas`) o acceso directo `+ Crear PR ↗` cuando aún no tiene PR. Incluye sub-pestañas para filtrar por **`Equipo`**, **`Mías`** o cualquier integrante, apertura de terminal con Claude sobre la rama y caché/autenticación unificada con los PRs mostrados en las tarjetas de ClickUp.
+- **Integración con ClickUp, Etiquetas y GitHub PRs:** conecta tu Personal API Token (`pk_...`), filtra tareas por responsable, área o etiqueta, agrupa por estado, asignado o creador (con cabeceras de grupo colapsables en 1 clic), visualiza y edita etiquetas (`tags`) del Space directamente desde cada card (quitar con un clic, buscar existentes o crear etiquetas nuevas con selector de color), consulta el estado de los PRs vinculados mediante la integración unificada de GitHub, detecta `git worktrees` locales asociados al código de la tarea y abre terminales con las variables `CLICKUP_TASK_ID`, `CLICKUP_TASK_CODE`, `CLICKUP_TASK_NAME` y `CLICKUP_TASK_URL` preconfiguradas.
 
 ---
 
@@ -133,7 +138,7 @@ mdv --update
 
 ## Atajos de teclado (`?` dentro de la app)
 
-> En macOS: `Alt+M` → `⌘O`, `Alt+1/2/3` → `⌘1/2/3`, `Ctrl+Shift+F` → `⌘⇧F`, mover panel → `⌘⌥⇧ + Flechas`.
+> En macOS: `Alt+M` → `⌘O`, `Alt+1..4` → `⌘1..4`, `Ctrl+Shift+F` → `⌘⇧F`, mover panel → `⌘⌥⇧ + Flechas`.
 
 ### Terminales, Pestañas y Paneles
 | Acción | Atajo |
@@ -141,7 +146,7 @@ mdv --update
 | Nueva pestaña de espacio de trabajo | `Ctrl + Shift + T` (macOS `⌘N`) |
 | Siguiente / anterior pestaña de espacio de trabajo | `Ctrl + Tab` / `Ctrl + Shift + Tab` o `Alt + ]` / `Alt + [` (macOS `⌃Tab` o `⌘⇧]` / `⌘⇧[`) |
 | Mover foco entre paneles y zonas | `Alt + ← / ↓ / ↑ / →` (o `Alt + h / j / k / l`) |
-| Cambiar pestaña lateral **ClickUp / Calendar / Mail** | `Alt + 1` / `Alt + 2` / `Alt + 3` (o `Alt + Shift + ← / →`) |
+| Cambiar pestaña lateral **ClickUp / Calendar / Mail / GitHub** | `Alt + 1` / `Alt + 2` / `Alt + 3` / `Alt + 4` (o `Alt + Shift + ← / →`) |
 | Buscador rápido de Markdown (abre en un split nuevo; `Tab` = Explorar) | `Alt + M` (`Ctrl + P` fuera de la terminal; en la terminal pasa a Neovim) |
 | Buscar dentro de la terminal | `Ctrl + Shift + F` |
 | Mover el panel enfocado (intercambia con el vecino o se acopla al borde) | `Alt + Shift + H / J / K / L` (izq / abajo / arriba / der) · macOS `⌘⌥⇧ + Flechas` · o el botón `⋯` del panel |
@@ -179,6 +184,16 @@ mdv --update
 | Abrir o alternar terminal asociada a la tarea | `Enter` o `Clic` |
 | Abrir tarea en el navegador (ClickUp) | `o` |
 | Buscar / filtrar por ID o URL · Actualizar tareas | `/` · `r` |
+
+### Pestaña GitHub
+| Acción | Atajo |
+| :--- | :--- |
+| Moverse entre ramas | `j` / `k` |
+| Filtrar entre **Equipo**, **Mías** o integrante del equipo | `h` / `l` |
+| Alternar filtro de estado de PR (*Ramas abiertas* / *Con PR* / *Sin PR* / *Todas*) | `g` |
+| Abrir o alternar terminal con Claude en el repo/worktree de la rama | `Enter` o `Clic` |
+| Abrir PR o rama en GitHub | `o` |
+| Buscar / filtrar por rama, proyecto, `#PR` o código `DEV-...` · Actualizar | `/` · `r` |
 
 ### Pestañas Calendar y Mail
 | Acción | Atajo |

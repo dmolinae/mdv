@@ -26,10 +26,10 @@ pub struct EnsureTaskWorktreeOutcome {
 }
 
 #[derive(Clone, Debug)]
-struct DiscoveredWorkspaceRepo {
-    name: String,
-    repo_dir: PathBuf,
-    tasks_base_root: PathBuf,
+pub struct DiscoveredWorkspaceRepo {
+    pub name: String,
+    pub repo_dir: PathBuf,
+    pub tasks_base_root: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -1306,7 +1306,7 @@ fn scan_main_repos_at_root(root: &Path) -> Vec<DiscoveredWorkspaceRepo> {
     repos
 }
 
-fn discover_workspace_git_repos(
+pub fn discover_workspace_git_repos(
     workspace_dir: &Path,
     hint_cwd: Option<&Path>,
 ) -> Vec<DiscoveredWorkspaceRepo> {

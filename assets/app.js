@@ -259,10 +259,12 @@
   const tabClickupPanelEl = document.getElementById('mdv-tab-clickup');
   const tabCalendarPanelEl = document.getElementById('mdv-tab-calendar');
   const tabMailPanelEl = document.getElementById('mdv-tab-mail');
+  const tabGithubPanelEl = document.getElementById('mdv-tab-github');
   const mdToolbarEl = document.getElementById('mdv-md-toolbar');
   const cuToolbarEl = document.getElementById('mdv-cu-toolbar');
   const gcalToolbarEl = document.getElementById('mdv-gcal-toolbar');
   const gmailToolbarEl = document.getElementById('mdv-gmail-toolbar');
+  const ghToolbarEl = document.getElementById('mdv-gh-toolbar');
 
   // Google Calendar & Gmail elements
   const gcalCountChipEl = document.getElementById('mdv-gcal-count-chip');
@@ -295,6 +297,31 @@
   const gmailListEl = document.getElementById('mdv-gmail-list');
   const gmailMoreWrapEl = document.getElementById('mdv-gmail-more-wrap');
   const gmailLoadMoreBtn = document.getElementById('mdv-gmail-load-more');
+
+  // GitHub Projects, Branches & PRs elements
+  const ghCountChipEl = document.getElementById('mdv-gh-count-chip');
+  const ghRefreshBtn = document.getElementById('mdv-gh-refresh');
+  const ghSettingsBtn = document.getElementById('mdv-gh-settings-btn');
+  const ghAuthViewEl = document.getElementById('mdv-gh-auth-view');
+  const ghBranchesViewEl = document.getElementById('mdv-gh-branches-view');
+  const ghAccountStatusEl = document.getElementById('mdv-gh-account-status');
+  const ghOpenTokensBtn = document.getElementById('mdv-gh-open-tokens-btn');
+  const ghTokenInput = document.getElementById('mdv-gh-token');
+  const ghAuthErrorEl = document.getElementById('mdv-gh-auth-error');
+  const ghConnectBtn = document.getElementById('mdv-gh-connect-btn');
+  const ghBackBtn = document.getElementById('mdv-gh-back-btn');
+  const ghDisconnectBtn = document.getElementById('mdv-gh-disconnect-btn');
+  const ghProjectSelect = document.getElementById('mdv-gh-project-select');
+  const ghPrFilterSelect = document.getElementById('mdv-gh-pr-filter-select');
+  const ghUserBadgeEl = document.getElementById('mdv-gh-user-badge');
+  const ghAuthorScrollEl = document.getElementById('mdv-gh-author-scroll');
+  const ghAuthorTabsEl = document.getElementById('mdv-gh-author-tabs');
+  const ghSearchInput = document.getElementById('mdv-gh-search');
+  const ghSearchClearBtn = document.getElementById('mdv-gh-search-clear');
+  const ghErrorEl = document.getElementById('mdv-gh-error');
+  const ghLoadingEl = document.getElementById('mdv-gh-loading');
+  const ghEmptyEl = document.getElementById('mdv-gh-empty');
+  const ghListEl = document.getElementById('mdv-gh-list');
 
   // ClickUp & Task Terminal elements
   const termParkEl = document.getElementById('mdv-term-park');
@@ -391,6 +418,9 @@
     document.querySelectorAll('[data-top-tab="mail"]').forEach((el) => {
       el.title = 'Abrir tab Gmail (⌘3)';
     });
+    document.querySelectorAll('[data-top-tab="github"]').forEach((el) => {
+      el.title = 'Abrir tab GitHub (⌘4)';
+    });
     if (btnToggleSideZone) {
       btnToggleSideZone.title = 'Mostrar/ocultar panel lateral (⌘B)';
     }
@@ -466,19 +496,36 @@
   const filesScrollEl = document.getElementById('mdv-files-scroll');
   const tocScrollEl = document.getElementById('mdv-toc-scroll');
   const cuScrollEl = document.getElementById('mdv-cu-scroll');
+  const gcalScrollEl = document.getElementById('mdv-gcal-scroll');
+  const gmailScrollEl = document.getElementById('mdv-gmail-scroll');
+  const ghScrollEl = document.getElementById('mdv-gh-scroll');
   const modalScrollEl = document.getElementById('mdv-modal-scroll');
   let cuAssigneeOs = null;
+  let ghAuthorOs = null;
   if (OverlayScrollbars) {
     if (filesScrollEl) OverlayScrollbars(filesScrollEl, OS_SIDE_OPTS);
     if (tocScrollEl) OverlayScrollbars(tocScrollEl, OS_SIDE_OPTS);
     if (cuScrollEl) OverlayScrollbars(cuScrollEl, OS_MAIN_OPTS);
     if (cuAuthViewEl) OverlayScrollbars(cuAuthViewEl, OS_MAIN_OPTS);
+    if (gcalScrollEl) OverlayScrollbars(gcalScrollEl, OS_MAIN_OPTS);
+    if (gcalAuthViewEl) OverlayScrollbars(gcalAuthViewEl, OS_MAIN_OPTS);
+    if (gmailScrollEl) OverlayScrollbars(gmailScrollEl, OS_MAIN_OPTS);
+    if (gmailAuthViewEl) OverlayScrollbars(gmailAuthViewEl, OS_MAIN_OPTS);
+    if (ghScrollEl) OverlayScrollbars(ghScrollEl, OS_MAIN_OPTS);
+    if (ghAuthViewEl) OverlayScrollbars(ghAuthViewEl, OS_MAIN_OPTS);
     if (cuAssigneeScrollEl) {
       cuAssigneeOs = OverlayScrollbars(cuAssigneeScrollEl, OS_BLOCK_OPTS);
       bindHorizontalWheel(cuAssigneeOs);
     }
+    if (ghAuthorScrollEl) {
+      ghAuthorOs = OverlayScrollbars(ghAuthorScrollEl, OS_BLOCK_OPTS);
+      bindHorizontalWheel(ghAuthorOs);
+    }
     if (mdToolbarEl) bindHorizontalWheel(OverlayScrollbars(mdToolbarEl, OS_BLOCK_OPTS));
     if (cuToolbarEl) bindHorizontalWheel(OverlayScrollbars(cuToolbarEl, OS_BLOCK_OPTS));
+    if (gcalToolbarEl) bindHorizontalWheel(OverlayScrollbars(gcalToolbarEl, OS_BLOCK_OPTS));
+    if (gmailToolbarEl) bindHorizontalWheel(OverlayScrollbars(gmailToolbarEl, OS_BLOCK_OPTS));
+    if (ghToolbarEl) bindHorizontalWheel(OverlayScrollbars(ghToolbarEl, OS_BLOCK_OPTS));
     if (modalScrollEl) {
       OverlayScrollbars(modalScrollEl, {
         overflow: { x: 'scroll', y: 'scroll' },
@@ -612,9 +659,44 @@
   function isGmailItemKey(id) {
     return String(id || '').startsWith('gmail:');
   }
+  function isGitHubItemKey(id) {
+    return String(id || '').startsWith('gh:');
+  }
   function isGoogleItemKey(id) {
     return isGoogleCalendarItemKey(id) || isGmailItemKey(id);
   }
+  function isNonClickUpItemKey(id) {
+    return isGoogleItemKey(id) || isGitHubItemKey(id);
+  }
+
+  const ghState = {
+    connected: Boolean(initCfg.github?.connected),
+    hasSavedToken: Boolean(initCfg.github?.hasSavedToken),
+    tokenSource: '',
+    viewer: { login: '', name: '' },
+    projectFilter: localStorage.getItem('mdv-gh-project') || 'all',
+    prFilter: (() => {
+      const saved = localStorage.getItem('mdv-gh-pr-filter');
+      return ['active', 'with_pr', 'without_pr', 'all'].includes(saved) ? saved : 'active';
+    })(),
+    authorFilter: localStorage.getItem('mdv-gh-author') || 'team', // 'team' | 'mine' | authorKey
+    collapsedGroups: (() => {
+      try {
+        const parsed = JSON.parse(localStorage.getItem('mdv-gh-collapsed-groups') || '[]');
+        return new Set(Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : []);
+      } catch {
+        return new Set();
+      }
+    })(),
+    projects: [],
+    branches: [],
+    authors: [],
+    pinnedBranches: new Map(), // itemKey -> branchObj
+    selectedIdx: -1,
+    showingSettings: false,
+    loadedOnce: false,
+    loading: false
+  };
 
   const googleState = {
     connected: Boolean(initCfg.google?.connected),
@@ -1063,7 +1145,7 @@
     }
     const pinnedTasks = [];
     for (const [taskId, taskObj] of cuState.pinnedTasks.entries()) {
-      if (openTaskIds.has(taskId) && !isGoogleItemKey(taskId)) {
+      if (openTaskIds.has(taskId) && !isNonClickUpItemKey(taskId)) {
         pinnedTasks.push(taskObj);
       }
     }
@@ -1079,6 +1161,12 @@
         pinnedGmailMessages.push(msgObj);
       }
     }
+    const pinnedGitHubBranches = [];
+    for (const [itemKey, brObj] of ghState.pinnedBranches.entries()) {
+      if (openTaskIds.has(itemKey)) {
+        pinnedGitHubBranches.push(brObj);
+      }
+    }
     return {
       version: 2,
       nextNodeSeq,
@@ -1092,7 +1180,8 @@
       hiddenTerms,
       pinnedTasks,
       pinnedGoogleEvents,
-      pinnedGmailMessages
+      pinnedGmailMessages,
+      pinnedGitHubBranches
     };
   }
 
@@ -3037,6 +3126,8 @@
   let cuGroupCombobox = null;
   let gcalRangeCombobox = null;
   let gmailFilterCombobox = null;
+  let ghProjectCombobox = null;
+  let ghPrFilterCombobox = null;
 
   function applyTermFont(fontKey, persist = true) {
     const validKey = TERM_FONTS[fontKey] ? fontKey : 'iosevka';
@@ -3211,12 +3302,13 @@
     if (announce) showToast(hidden ? 'Panel lateral oculto' : 'Panel lateral visible');
   }
 
-  const SIDE_TABS = ['clickup', 'calendar', 'mail'];
+  const SIDE_TABS = ['clickup', 'calendar', 'mail', 'github'];
   const SIDE_TAB_LABELS = {
     markdown: 'Markdown',
     clickup: 'Clickup',
     calendar: 'Calendar',
-    mail: 'Mail'
+    mail: 'Mail',
+    github: 'GitHub'
   };
 
   function normalizeSideTabName(tabName) {
@@ -3238,13 +3330,15 @@
     if (tabClickupPanelEl) tabClickupPanelEl.hidden = nextTab !== 'clickup';
     if (tabCalendarPanelEl) tabCalendarPanelEl.hidden = nextTab !== 'calendar';
     if (tabMailPanelEl) tabMailPanelEl.hidden = nextTab !== 'mail';
+    if (tabGithubPanelEl) tabGithubPanelEl.hidden = nextTab !== 'github';
     if (mdToolbarEl) mdToolbarEl.hidden = nextTab !== 'markdown';
     if (cuToolbarEl) cuToolbarEl.hidden = nextTab !== 'clickup';
     if (gcalToolbarEl) gcalToolbarEl.hidden = nextTab !== 'calendar';
     if (gmailToolbarEl) gmailToolbarEl.hidden = nextTab !== 'mail';
+    if (ghToolbarEl) ghToolbarEl.hidden = nextTab !== 'github';
     syncTabButtonsUi();
 
-    const wasSideZoneFocused = ['markdown', 'files', 'clickup', 'calendar', 'mail'].includes(focusZone);
+    const wasSideZoneFocused = ['markdown', 'files', 'clickup', 'calendar', 'mail', 'github'].includes(focusZone);
     if (nextTab === 'clickup') {
       ensureClickUpBootstrapped();
       if (focusTab || wasSideZoneFocused) {
@@ -3259,6 +3353,11 @@
       ensureGmailBootstrapped();
       if (focusTab || wasSideZoneFocused) {
         setFocusZone('mail', null, false);
+      }
+    } else if (nextTab === 'github') {
+      ensureGitHubBootstrapped();
+      if (focusTab || wasSideZoneFocused) {
+        setFocusZone('github', null, false);
       }
     }
 
@@ -5688,7 +5787,7 @@
         const paneWsl =
           (!pane.instabox && pane.wslDistro) || resolveCurrentWslDistro() || undefined;
         const knownTasks =
-          pane.taskMeta?.id && !isGoogleItemKey(pane.taskMeta.id)
+          pane.taskMeta?.id && !isNonClickUpItemKey(pane.taskMeta.id)
             ? [{ id: pane.taskMeta.id, code: String(pane.taskMeta.code || '').replace(/^#+/, '') }]
             : [];
         const res = await fetch('/api/clickup/resolve-claude-session', {
@@ -7932,7 +8031,7 @@
 
   function extractCleanTaskCodeForPane(pane) {
     if (!pane?.taskMeta) return '';
-    if (isGoogleItemKey(pane.taskMeta.id)) return '';
+    if (isNonClickUpItemKey(pane.taskMeta.id)) return '';
     const rawCode = String(pane.taskMeta.code || '').trim().replace(/^#/, '');
     if (/^[A-Za-z]{2,12}-\d+$/.test(rawCode)) return rawCode.toUpperCase();
     const m = String(pane.taskMeta.name || '').match(/\b([A-Za-z]{2,12}-\d+)\b/);
@@ -9357,6 +9456,24 @@
         }
       });
     }
+    if (ghListEl) {
+      ghListEl.querySelectorAll('.mdv-gh-item').forEach((li) => {
+        const key = li.getAttribute('data-gh-item-key');
+        const isMatch = Boolean(activeTaskId && key === activeTaskId);
+        li.classList.toggle('is-term-focused', isMatch);
+        li.classList.toggle('is-term-zone-live', isMatch && zoneIsTerm);
+        const pill = li.querySelector('[data-cu-focus-pill]');
+        if (pill) pill.hidden = !isMatch;
+        if (
+          isMatch &&
+          scrollCard &&
+          activeSideTab === 'github' &&
+          !document.body.classList.contains('hide-side-zone')
+        ) {
+          li.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      });
+    }
   }
 
   function setFocusZone(zone, targetPaneId = null, announce = true) {
@@ -9368,6 +9485,7 @@
     tabClickupPanelEl?.classList.remove('is-zone-focused');
     tabCalendarPanelEl?.classList.remove('is-zone-focused');
     tabMailPanelEl?.classList.remove('is-zone-focused');
+    tabGithubPanelEl?.classList.remove('is-zone-focused');
     btnFocusTermZone?.classList.toggle('is-active', zone === 'terminal');
     termTabBarEl?.classList.toggle('is-zone-active', zone === 'terminal' || zone === 'markdown');
     if (zone !== 'files' && treeCursorEl) treeCursorEl.classList.remove('is-tree-cursor');
@@ -9456,6 +9574,15 @@
       tabMailPanelEl?.classList.add('is-zone-focused');
       if (vimPosEl) vimPosEl.textContent = 'MAIL';
       if (announce) showToast('Foco: Gmail');
+      return;
+    }
+
+    if (zone === 'github') {
+      if (activeSideTab !== 'github') switchSideTab('github', { announce: false });
+      if (document.activeElement?.closest('.xterm')) document.activeElement.blur();
+      tabGithubPanelEl?.classList.add('is-zone-focused');
+      if (vimPosEl) vimPosEl.textContent = 'GITHUB';
+      if (announce) showToast('Foco: GitHub');
       return;
     }
 
@@ -9597,7 +9724,12 @@
       return;
     }
 
-    if (focusZone === 'clickup' || focusZone === 'calendar' || focusZone === 'mail') {
+    if (
+      focusZone === 'clickup' ||
+      focusZone === 'calendar' ||
+      focusZone === 'mail' ||
+      focusZone === 'github'
+    ) {
       if (dir === 'left') {
         const targetEdge = pickEdgePane(treePaneMap(), 'rightmost') || activeTermPane();
         if (targetEdge) {
@@ -9611,11 +9743,13 @@
       } else if (dir === 'down') {
         if (focusZone === 'clickup') moveClickUpSelection(1);
         else if (focusZone === 'calendar') moveGoogleCalendarSelection(1);
-        else moveGmailSelection(1);
+        else if (focusZone === 'mail') moveGmailSelection(1);
+        else moveGitHubSelection(1);
       } else if (dir === 'up') {
         if (focusZone === 'clickup') moveClickUpSelection(-1);
         else if (focusZone === 'calendar') moveGoogleCalendarSelection(-1);
-        else moveGmailSelection(-1);
+        else if (focusZone === 'mail') moveGmailSelection(-1);
+        else moveGitHubSelection(-1);
       }
       return;
     }
@@ -9675,6 +9809,12 @@
   tabMailPanelEl?.addEventListener('pointerdown', (e) => {
     if (focusZone !== 'mail' && !e.target.closest('button, a')) {
       setFocusZone('mail', null, false);
+    }
+  });
+
+  tabGithubPanelEl?.addEventListener('pointerdown', (e) => {
+    if (focusZone !== 'github' && !e.target.closest('button, a')) {
+      setFocusZone('github', null, false);
     }
   });
 
@@ -9787,6 +9927,37 @@
     gmailFilterCombobox = createMdvCombobox(gmailFilterSelect, {
       kind: 'gmailfilter',
       searchable: false
+    });
+  }
+  if (ghProjectSelect) {
+    ghProjectCombobox = createMdvCombobox(ghProjectSelect, {
+      kind: 'ghproject',
+      filterPlaceholder: 'Filtrar proyecto...',
+      getDynamicHint(val) {
+        const base = getGitHubPrFilteredBranches();
+        if (val === 'all') return String(base.length);
+        return String(base.filter((b) => b.repoFullName === val).length);
+      }
+    });
+  }
+  if (ghPrFilterSelect) {
+    ghPrFilterSelect.value = ghState.prFilter || 'active';
+    ghPrFilterCombobox = createMdvCombobox(ghPrFilterSelect, {
+      kind: 'ghprfilter',
+      searchable: false,
+      getDynamicHint(val) {
+        const allBr = getMergedAllGitHubBranches().filter(
+          (b) => ghState.projectFilter === 'all' || b.repoFullName === ghState.projectFilter
+        );
+        if (val === 'active') return String(allBr.filter((b) => !b.isDefault).length);
+        if (val === 'with_pr') {
+          return String(allBr.filter((b) => !b.isDefault && b.pr && b.pr.state === 'OPEN').length);
+        }
+        if (val === 'without_pr') {
+          return String(allBr.filter((b) => !b.isDefault && !b.pr).length);
+        }
+        return String(allBr.length);
+      }
     });
   }
   uiScaleSelect?.addEventListener('change', (e) => applyUiScale(Number(e.target.value), true));
@@ -10614,7 +10785,7 @@
             <div class="mdv-help-row"><span>Inicio / fin de línea en terminal</span><span><kbd class="mdv-kbd">⌘←</kbd> / <kbd class="mdv-kbd">⌘→</kbd></span></div>
             <div class="mdv-help-row"><span>Palabra ant./sig. · Borrar línea/pal.</span><span><kbd class="mdv-kbd">⌥←/→</kbd> · <kbd class="mdv-kbd">⌘⌫</kbd>/<kbd class="mdv-kbd">⌥⌫</kbd></span></div>
             <div class="mdv-help-row"><span>Moverse entre paneles y zonas</span><span><kbd class="mdv-kbd">⌘[</kbd>/<kbd class="mdv-kbd">⌘]</kbd> o <kbd class="mdv-kbd">⌘⌥ + Flechas</kbd></span></div>
-            <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">⌘1</kbd> · <kbd class="mdv-kbd">⌘2</kbd> · <kbd class="mdv-kbd">⌘3</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail / GitHub</span><span><kbd class="mdv-kbd">⌘1</kbd> · <kbd class="mdv-kbd">⌘2</kbd> · <kbd class="mdv-kbd">⌘3</kbd> · <kbd class="mdv-kbd">⌘4</kbd></span></div>
             <div class="mdv-help-row"><span>Abrir un .md junto a la terminal</span><span><kbd class="mdv-kbd">⌘O</kbd></span></div>
             <div class="mdv-help-row"><span>En el buscador: navegar resultados</span><span><kbd class="mdv-kbd">↑ ↓</kbd> · <kbd class="mdv-kbd">Ctrl+N / P</kbd> · <kbd class="mdv-kbd">Ctrl+J / K</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">⌘B</kbd></span></div>
@@ -10630,7 +10801,7 @@
             <h4>Terminales y Pestañas</h4>
             <div class="mdv-help-row"><span>Nueva pestaña · Cambiar pestaña</span><span><kbd class="mdv-kbd">Ctrl+Shift+T</kbd> · <kbd class="mdv-kbd">Ctrl+Tab</kbd> / <kbd class="mdv-kbd">Alt+[ ]</kbd></span></div>
             <div class="mdv-help-row"><span>Moverse entre paneles y zonas</span><span><kbd class="mdv-kbd">Alt + ← / ↓ / ↑ / →</kbd></span></div>
-            <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail</span><span><kbd class="mdv-kbd">Alt+1..3</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail / GitHub</span><span><kbd class="mdv-kbd">Alt+1..4</kbd> o <kbd class="mdv-kbd">Alt+Shift+←/→</kbd></span></div>
             <div class="mdv-help-row"><span>Abrir un .md junto a la terminal</span><span><kbd class="mdv-kbd">Alt+M</kbd> (<kbd class="mdv-kbd">Ctrl+P</kbd> fuera de la terminal)</span></div>
             <div class="mdv-help-row"><span>En el buscador: navegar resultados</span><span><kbd class="mdv-kbd">↑ ↓</kbd> · <kbd class="mdv-kbd">Ctrl+N / P</kbd> · <kbd class="mdv-kbd">Ctrl+J / K</kbd></span></div>
             <div class="mdv-help-row"><span>Mostrar / ocultar panel lateral</span><span><kbd class="mdv-kbd">Alt+B</kbd></span></div>
@@ -10647,7 +10818,7 @@
     modalBodyEl.innerHTML = `
       <div data-help-sheet>
         <h3 class="mdv-help-title">
-          <span>Atajos: Terminales y Markdown (Principal) | Panel Lateral [Clickup · Calendar · Mail]</span>
+          <span>Atajos: Terminales y Markdown (Principal) | Panel Lateral [Clickup · Calendar · Mail · GitHub]</span>
           <span class="mdv-kbd">Esc / ${sc('?', '⌘/ o ?')}</span>
         </h3>
         <div class="mdv-help-grid">
@@ -10661,13 +10832,13 @@
             <div class="mdv-help-row"><span>Letra A+ / A− / 100%</span><span><kbd class="mdv-kbd">${sc('+', '⌘+')}</kbd> · <kbd class="mdv-kbd">${sc('-', '⌘-')}</kbd> · <kbd class="mdv-kbd">${sc('0', '⌘0')}</kbd></span></div>
           </div>
           <div class="mdv-help-section">
-            <h4>Tab Clickup</h4>
-            <div class="mdv-help-row"><span>Subir / bajar entre tareas</span><span><kbd class="mdv-kbd">j</kbd> / <kbd class="mdv-kbd">k</kbd></span></div>
-            <div class="mdv-help-row"><span>Cambiar sub-tab de responsable</span><span><kbd class="mdv-kbd">h</kbd> / <kbd class="mdv-kbd">l</kbd></span></div>
-            <div class="mdv-help-row"><span>Agrupar por estado / creador</span><span><kbd class="mdv-kbd">g</kbd></span></div>
-            <div class="mdv-help-row"><span>Abrir / Toggle terminal de tarea</span><span><kbd class="mdv-kbd">Clic</kbd> o <kbd class="mdv-kbd">Enter</kbd></span></div>
-            <div class="mdv-help-row"><span>Abrir tarea en navegador ClickUp</span><span><kbd class="mdv-kbd">o</kbd> o <kbd class="mdv-kbd">↗</kbd></span></div>
-            <div class="mdv-help-row"><span>Filtrar tareas / Recargar</span><span><kbd class="mdv-kbd">${sc('/', '⌘F o /')}</kbd> · <kbd class="mdv-kbd">r</kbd></span></div>
+            <h4>Tabs Clickup y GitHub</h4>
+            <div class="mdv-help-row"><span>Subir / bajar entre tareas o ramas</span><span><kbd class="mdv-kbd">j</kbd> / <kbd class="mdv-kbd">k</kbd></span></div>
+            <div class="mdv-help-row"><span>Cambiar filtro de responsable / Mías · Equipo</span><span><kbd class="mdv-kbd">h</kbd> / <kbd class="mdv-kbd">l</kbd></span></div>
+            <div class="mdv-help-row"><span>Agrupar (ClickUp) / Filtro PR (GitHub)</span><span><kbd class="mdv-kbd">g</kbd></span></div>
+            <div class="mdv-help-row"><span>Abrir / Toggle terminal asociada</span><span><kbd class="mdv-kbd">Clic</kbd> o <kbd class="mdv-kbd">Enter</kbd></span></div>
+            <div class="mdv-help-row"><span>Abrir en ClickUp / PR o rama en GitHub</span><span><kbd class="mdv-kbd">o</kbd> o <kbd class="mdv-kbd">↗</kbd></span></div>
+            <div class="mdv-help-row"><span>Filtrar / Recargar</span><span><kbd class="mdv-kbd">${sc('/', '⌘F o /')}</kbd> · <kbd class="mdv-kbd">r</kbd></span></div>
           </div>
         </div>
       </div>`;
@@ -11452,6 +11623,12 @@
             switchSideTab('mail', { focusTab: true });
             return;
           }
+          if (!e.shiftKey && e.code === 'Digit4') {
+            e.preventDefault();
+            e.stopPropagation();
+            switchSideTab('github', { focusTab: true });
+            return;
+          }
           // ⌘O => buscador rápido de Markdown
           if (!e.shiftKey && (e.code === 'KeyO' || kLow === 'o')) {
             e.preventDefault();
@@ -11497,6 +11674,9 @@
             } else if (activeSideTab === 'mail' && !document.body.classList.contains('hide-side-zone')) {
               gmailSearchInput?.focus();
               gmailSearchInput?.select();
+            } else if (activeSideTab === 'github' && !document.body.classList.contains('hide-side-zone')) {
+              ghSearchInput?.focus();
+              ghSearchInput?.select();
             } else {
               if (document.body.classList.contains('hide-side-zone')) toggleSideZone(false);
               openSearchBar();
@@ -11768,6 +11948,12 @@
           switchSideTab('mail', { focusTab: true });
           return;
         }
+        if (e.code === 'Digit4') {
+          e.preventDefault();
+          e.stopPropagation();
+          switchSideTab('github', { focusTab: true });
+          return;
+        }
         if (e.code === 'KeyB') {
           e.preventDefault();
           e.stopPropagation();
@@ -11859,6 +12045,71 @@
           case 'r':
             e.preventDefault();
             loadClickUpTasks({ reset: true, refreshMeta: true });
+            return;
+          case '?':
+            e.preventDefault();
+            toggleHelpModal();
+            return;
+          case 'q':
+            e.preventDefault();
+            setFocusZone('terminal', focusedTermPaneId);
+            return;
+        }
+        return;
+      }
+
+      if (focusZone === 'github') {
+        if (e.key === 'Escape') {
+          if (modalEl && !modalEl.hidden) {
+            modalEl.hidden = true;
+          } else {
+            setFocusZone('terminal', focusedTermPaneId);
+          }
+          return;
+        }
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        switch (e.key) {
+          case 'j':
+          case 'ArrowDown':
+            e.preventDefault();
+            moveGitHubSelection(1);
+            return;
+          case 'k':
+          case 'ArrowUp':
+            e.preventDefault();
+            moveGitHubSelection(-1);
+            return;
+          case 'h':
+          case 'ArrowLeft':
+            e.preventDefault();
+            cycleGitHubAuthorTab(-1);
+            return;
+          case 'l':
+          case 'ArrowRight':
+            e.preventDefault();
+            cycleGitHubAuthorTab(1);
+            return;
+          case 'g':
+            e.preventDefault();
+            cycleGitHubPrFilter();
+            return;
+          case 'Enter':
+          case ' ':
+            e.preventDefault();
+            toggleSelectedGitHubBranchTerminal();
+            return;
+          case 'o':
+            e.preventDefault();
+            openSelectedGitHubBranchExternal();
+            return;
+          case '/':
+            e.preventDefault();
+            ghSearchInput?.focus();
+            ghSearchInput?.select();
+            return;
+          case 'r':
+            e.preventDefault();
+            loadGitHubOverview({ refresh: true, silent: false });
             return;
           case '?':
             e.preventDefault();
@@ -13873,6 +14124,12 @@
       );
       return applyTermVisualSpecToCardEl(cardEl, taskId, 'data-gmail-kill-term');
     }
+    if (isGitHubItemKey(taskId)) {
+      const cardEl = ghListEl?.querySelector(
+        `.mdv-gh-item[data-gh-item-key="${CSS.escape(taskId)}"]`
+      );
+      return applyTermVisualSpecToCardEl(cardEl, taskId, 'data-gh-kill-term');
+    }
     if (!cuTaskListEl) return false;
     const cardEl = cuTaskListEl.querySelector(`.mdv-cu-task-item[data-cu-task-id="${CSS.escape(taskId)}"]`);
     return applyTermVisualSpecToCardEl(cardEl, taskId, 'data-cu-kill-term');
@@ -13903,6 +14160,19 @@
       const wasInOpenGroup = cardEl?.getAttribute('data-cu-has-term') === '1';
       if (!cardEl || nowHasTerm !== wasInOpenGroup) {
         renderGmailMessagesList();
+        return;
+      }
+      syncSingleTaskCardTermBadge(taskId);
+      return;
+    }
+
+    if (isGitHubItemKey(taskId)) {
+      const cardEl = ghListEl?.querySelector(
+        `.mdv-gh-item[data-gh-item-key="${CSS.escape(taskId)}"]`
+      );
+      const wasInOpenGroup = cardEl?.getAttribute('data-cu-has-term') === '1';
+      if (!cardEl || nowHasTerm !== wasInOpenGroup) {
+        renderGitHubBranchesList();
         return;
       }
       syncSingleTaskCardTermBadge(taskId);
@@ -15634,7 +15904,7 @@
       ...taskTerminals.keys()
     ]);
     const idsToLookup = Array.from(candidateIds)
-      .filter((tid) => tid && !isGoogleItemKey(tid) && !alreadyFreshIds.has(tid))
+      .filter((tid) => tid && !isNonClickUpItemKey(tid) && !alreadyFreshIds.has(tid))
       .slice(0, 8);
     if (!idsToLookup.length) return;
     await Promise.allSettled(
@@ -18546,6 +18816,1061 @@
   }, GOOGLE_LIVE_RELOAD_MS);
 
   // =========================================================================
+  // GITHUB SIDEBAR TAB (PROJECTS, OPEN BRANCHES, PR STATUS & TEAM FILTER)
+  // =========================================================================
+  function githubItemHasOpenTerminal(itemKey) {
+    if (!itemKey) return false;
+    const pid = taskTerminals.get(itemKey);
+    return Boolean(pid && termPanes.has(pid));
+  }
+
+  function formatGitHubTokenSourceLabel(src) {
+    if (src === 'saved') return 'Token guardado en mdv';
+    if (src === 'gh_cli') return 'GitHub CLI (gh auth)';
+    if (src === 'env') return 'Variable GH_TOKEN / GITHUB_TOKEN';
+    if (src === 'mcp') return 'Configuración MCP local';
+    return 'Sesión detectada';
+  }
+
+  function renderGitHubViewMode() {
+    const showAuth = !ghState.connected || ghState.showingSettings;
+    if (ghAuthViewEl) ghAuthViewEl.hidden = !showAuth;
+    if (ghBranchesViewEl) ghBranchesViewEl.hidden = showAuth;
+
+    if (ghBackBtn) ghBackBtn.hidden = !ghState.connected;
+    if (ghDisconnectBtn) ghDisconnectBtn.hidden = !ghState.hasSavedToken;
+    if (ghConnectBtn) {
+      ghConnectBtn.textContent = ghState.hasSavedToken
+        ? 'Actualizar token guardado'
+        : ghState.connected
+          ? 'Guardar token personalizado'
+          : 'Conectar cuenta';
+    }
+
+    if (ghAccountStatusEl) {
+      if (ghState.connected) {
+        const loginTxt = ghState.viewer?.login ? `@${ghState.viewer.login}` : 'Cuenta activa';
+        const nameTxt = ghState.viewer?.name ? ` (${ghState.viewer.name})` : '';
+        const srcTxt = formatGitHubTokenSourceLabel(ghState.tokenSource);
+        ghAccountStatusEl.innerHTML = `<span class="mdv-gh-account-dot"></span><span>Conectado como <strong>${escapeHtmlText(loginTxt)}${escapeHtmlText(nameTxt)}</strong> · ${escapeHtmlText(srcTxt)}</span>`;
+        ghAccountStatusEl.hidden = false;
+      } else {
+        ghAccountStatusEl.hidden = true;
+      }
+    }
+
+    if (ghUserBadgeEl) {
+      const badge = ghState.viewer?.login ? `@${ghState.viewer.login}` : '';
+      ghUserBadgeEl.textContent = badge;
+      ghUserBadgeEl.title = badge
+        ? `${badge} · ${formatGitHubTokenSourceLabel(ghState.tokenSource)}`
+        : 'Usuario de GitHub conectado';
+      ghUserBadgeEl.hidden = !badge;
+    }
+  }
+
+  function getMergedAllGitHubBranches() {
+    const byKey = new Map();
+    for (const br of ghState.branches) {
+      if (br?.itemKey) byKey.set(br.itemKey, br);
+    }
+    for (const [k, br] of ghState.pinnedBranches.entries()) {
+      if (!byKey.has(k)) byKey.set(k, br);
+    }
+    return Array.from(byKey.values());
+  }
+
+  function findGitHubBranchByKey(itemKey) {
+    if (!itemKey) return null;
+    return (
+      ghState.branches.find((b) => b.itemKey === itemKey) ||
+      ghState.pinnedBranches.get(itemKey) ||
+      null
+    );
+  }
+
+  function branchMatchesGitHubPrFilter(br, filterMode = ghState.prFilter) {
+    if (githubItemHasOpenTerminal(br.itemKey)) return true;
+    if (filterMode === 'all') return true;
+    if (br.isDefault) return false;
+    if (filterMode === 'with_pr') {
+      return Boolean(br.pr && br.pr.state === 'OPEN');
+    }
+    if (filterMode === 'without_pr') {
+      return !br.pr;
+    }
+    return true; // 'active': all non-default open branches
+  }
+
+  function getGitHubPrFilteredBranches() {
+    return getMergedAllGitHubBranches().filter((b) =>
+      branchMatchesGitHubPrFilter(b, ghState.prFilter)
+    );
+  }
+
+  function getGitHubProjectScopedBranches() {
+    const pf = ghState.projectFilter || 'all';
+    return getGitHubPrFilteredBranches().filter(
+      (b) => githubItemHasOpenTerminal(b.itemKey) || pf === 'all' || b.repoFullName === pf
+    );
+  }
+
+  function buildGitHubAuthorSubTabs() {
+    const scoped = getGitHubProjectScopedBranches();
+    let mineCount = 0;
+    const teammatesMap = new Map(); // authorKey -> { key, login, name, initials, count }
+
+    for (const b of scoped) {
+      if (b.isMine) {
+        mineCount++;
+        continue;
+      }
+      const key = b.authorKey || '__unknown__';
+      const existing = teammatesMap.get(key);
+      if (existing) {
+        existing.count++;
+      } else {
+        teammatesMap.set(key, {
+          key,
+          login: b.authorLogin || '',
+          name: b.authorName || 'Sin autor',
+          initials: b.authorInitials || '?',
+          count: 1
+        });
+      }
+    }
+
+    const entries = Array.from(teammatesMap.values());
+    entries.sort((a, b) => {
+      if ((a.key === '__unknown__') !== (b.key === '__unknown__')) {
+        return a.key === '__unknown__' ? 1 : -1;
+      }
+      return a.name.localeCompare(b.name, 'es', { sensitivity: 'base' });
+    });
+
+    const firstNamesCount = new Map();
+    for (const e of entries) {
+      const fn = e.name.split(/\s+/)[0].toLowerCase();
+      firstNamesCount.set(fn, (firstNamesCount.get(fn) || 0) + 1);
+    }
+    for (const e of entries) {
+      if (e.key === '__unknown__') {
+        e.shortName = 'Sin autor';
+        continue;
+      }
+      const parts = e.name.split(/\s+/).filter(Boolean);
+      const fn = parts[0] || e.name;
+      if ((firstNamesCount.get(fn.toLowerCase()) || 0) > 1 && parts.length > 1) {
+        e.shortName = `${fn} ${parts[1][0].toUpperCase()}.`;
+      } else {
+        e.shortName = fn;
+      }
+    }
+
+    const viewerTitle = ghState.viewer?.login
+      ? `Tus ramas propias (@${ghState.viewer.login})`
+      : 'Tus ramas propias';
+    const tabs = [
+      {
+        id: 'team',
+        label: 'Equipo',
+        title: 'Todas las ramas abiertas del equipo',
+        count: scoped.length
+      },
+      {
+        id: 'mine',
+        label: 'Mías',
+        title: viewerTitle,
+        count: mineCount
+      }
+    ];
+    for (const e of entries) {
+      const fullTitle = e.login ? `${e.name} (@${e.login})` : e.name;
+      tabs.push({
+        id: e.key,
+        label: e.shortName,
+        title: fullTitle,
+        count: e.count
+      });
+    }
+    return tabs;
+  }
+
+  function renderGitHubAuthorTabs() {
+    if (!ghAuthorTabsEl) return;
+    const scoped = getGitHubProjectScopedBranches();
+    const tabs = buildGitHubAuthorSubTabs();
+    if (!tabs.some((t) => t.id === ghState.authorFilter)) {
+      ghState.authorFilter = 'team';
+      localStorage.setItem('mdv-gh-author', 'team');
+    }
+    if (ghAuthorScrollEl) {
+      ghAuthorScrollEl.hidden = !ghState.connected || (scoped.length === 0 && ghState.branches.length === 0);
+    }
+    ghAuthorTabsEl.innerHTML = tabs
+      .map((tab) => {
+        const isAct = tab.id === ghState.authorFilter;
+        return `
+          <button type="button" class="mdv-cu-subtab${isAct ? ' is-active' : ''}" role="tab" aria-selected="${isAct ? 'true' : 'false'}" data-gh-author="${escapeHtmlAttr(tab.id)}" title="${escapeHtmlAttr(tab.title)}">
+            <span>${escapeHtmlText(tab.label)}</span>
+            <span class="mdv-cu-subtab-count">${tab.count}</span>
+          </button>`;
+      })
+      .join('');
+    ghAuthorOs?.update?.(true);
+  }
+
+  function cycleGitHubAuthorTab(delta) {
+    const tabs = buildGitHubAuthorSubTabs();
+    if (tabs.length <= 1) return;
+    const curIdx = Math.max(0, tabs.findIndex((t) => t.id === ghState.authorFilter));
+    const nextTab = tabs[(curIdx + delta + tabs.length) % tabs.length];
+    ghState.authorFilter = nextTab.id;
+    localStorage.setItem('mdv-gh-author', nextTab.id);
+    ghState.selectedIdx = -1;
+    renderGitHubAuthorTabs();
+    renderGitHubBranchesList();
+    ghAuthorTabsEl
+      ?.querySelector('.mdv-cu-subtab.is-active')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function syncGitHubProjectSelectOptions() {
+    if (!ghProjectSelect) return;
+    const projects = Array.isArray(ghState.projects) ? ghState.projects : [];
+    const distinctOwners = new Set(projects.map((p) => (p.owner || '').toLowerCase())).size;
+    const validValues = new Set(['all', ...projects.map((p) => p.fullName)]);
+    if (!validValues.has(ghState.projectFilter)) {
+      ghState.projectFilter = 'all';
+      localStorage.setItem('mdv-gh-project', 'all');
+    }
+
+    const optionsHtml = [
+      `<option value="all"${ghState.projectFilter === 'all' ? ' selected' : ''}>Todos los proyectos</option>`,
+      ...projects.map((p) => {
+        const label = distinctOwners > 1 ? p.fullName : p.name;
+        const sel = p.fullName === ghState.projectFilter ? ' selected' : '';
+        return `<option value="${escapeHtmlAttr(p.fullName)}"${sel}>${escapeHtmlText(label)}</option>`;
+      })
+    ].join('');
+
+    if (ghProjectSelect.innerHTML !== optionsHtml) {
+      ghProjectSelect.innerHTML = optionsHtml;
+    }
+    ghProjectSelect.value = ghState.projectFilter;
+    ghProjectCombobox?.syncFromSelect();
+  }
+
+  function getFilteredGitHubBranches() {
+    const af = ghState.authorFilter || 'team';
+    const q = (ghSearchInput?.value || '').trim().toLowerCase();
+    const scoped = getGitHubProjectScopedBranches();
+
+    return scoped.filter((b) => {
+      if (!githubItemHasOpenTerminal(b.itemKey)) {
+        if (af === 'mine' && !b.isMine) return false;
+        if (af !== 'team' && af !== 'mine' && b.authorKey !== af) return false;
+      }
+      if (!q) return true;
+      const prTxt = b.pr
+        ? `#${b.pr.number} ${b.pr.title || ''} ${b.pr.statusLabel || ''}`
+        : 'sin pr';
+      const hay = [
+        b.name || '',
+        b.repo || '',
+        b.repoFullName || '',
+        b.authorName || '',
+        b.authorLogin || '',
+        b.commitMessage || '',
+        b.commitOid || '',
+        ...(Array.isArray(b.taskCodes) ? b.taskCodes : []),
+        prTxt
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  const OPEN_GH_TERMS_GROUP_KEY = '__gh_open_terms__';
+
+  function getGitHubBranchRenderGroupKey(br) {
+    if (githubItemHasOpenTerminal(br.itemKey)) return OPEN_GH_TERMS_GROUP_KEY;
+    return `project:${br.repoFullName}`;
+  }
+
+  function persistCollapsedGitHubGroups() {
+    try {
+      localStorage.setItem(
+        'mdv-gh-collapsed-groups',
+        JSON.stringify(Array.from(ghState.collapsedGroups))
+      );
+    } catch {}
+  }
+
+  function toggleGitHubGroupCollapsed(groupKey) {
+    if (!groupKey) return false;
+    const prevSelectedKey =
+      ghListEl?.querySelector('.mdv-gh-item.is-selected')?.getAttribute('data-gh-item-key') || null;
+    let nowCollapsed = false;
+    if (ghState.collapsedGroups.has(groupKey)) {
+      ghState.collapsedGroups.delete(groupKey);
+    } else {
+      ghState.collapsedGroups.add(groupKey);
+      nowCollapsed = true;
+    }
+    persistCollapsedGitHubGroups();
+    if (prevSelectedKey) {
+      const nextVisible = getFilteredGitHubBranches().filter(
+        (b) => !ghState.collapsedGroups.has(getGitHubBranchRenderGroupKey(b))
+      );
+      ghState.selectedIdx = nextVisible.findIndex((b) => b.itemKey === prevSelectedKey);
+    } else {
+      ghState.selectedIdx = -1;
+    }
+    renderGitHubBranchesList();
+    return nowCollapsed;
+  }
+
+  function renderGitHubPrPillHtml(pr) {
+    if (!pr) return '';
+    const sKey = escapeHtmlText(pr.statusKey || 'open');
+    const sLabel = escapeHtmlText(pr.statusLabel || 'PR');
+    const filesNum = Number(pr.changedFiles || 0);
+    const filesTxt = `${filesNum} ${filesNum === 1 ? 'archivo' : 'archivos'}`;
+    const addNum = Number(pr.additions || 0);
+    const delNum = Number(pr.deletions || 0);
+    let ciHtml = '';
+    if (pr.ciState === 'SUCCESS') {
+      ciHtml = `<span class="mdv-cu-pr-ci is-ok" title="Checks en verde (SUCCESS)">✓</span>`;
+    } else if (pr.ciState === 'FAILURE' || pr.ciState === 'ERROR') {
+      ciHtml = `<span class="mdv-cu-pr-ci is-fail" title="Checks fallando (${escapeHtmlText(pr.ciState)})">✕</span>`;
+    } else if (pr.ciState === 'PENDING' || pr.ciState === 'EXPECTED') {
+      ciHtml = `<span class="mdv-cu-pr-ci is-pending" title="Checks en ejecución">●</span>`;
+    }
+    const tip = `PR #${pr.number} — ${pr.title || sLabel}`;
+    return `
+      <div class="mdv-gh-pr-box">
+        <div class="mdv-cu-pr-row">
+          <button type="button" class="mdv-cu-pr-pill is-pr-${sKey}" data-gh-open-url="${escapeHtmlAttr(pr.url)}" title="${escapeHtmlAttr(tip)}">
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></svg>
+            <span class="mdv-cu-pr-repo">#${pr.number}</span>
+            <span class="mdv-cu-pr-sep">·</span>
+            <span class="mdv-cu-pr-state">${sLabel}</span>
+            ${ciHtml}
+          </button>
+          <span class="mdv-cu-pr-stats" title="${filesNum} archivos modificados (+${addNum} / -${delNum} líneas)">
+            <span class="mdv-cu-pr-files">${filesTxt}</span>
+            <span class="mdv-cu-pr-add">+${addNum}</span>
+            <span class="mdv-cu-pr-del">−${delNum}</span>
+          </span>
+        </div>
+        ${pr.title ? `<div class="mdv-gh-pr-title">${escapeHtmlText(pr.title)}</div>` : ''}
+      </div>`;
+  }
+
+  function renderGitHubBranchesList() {
+    if (ghSearchClearBtn) {
+      ghSearchClearBtn.hidden = !Boolean(ghSearchInput?.value?.length);
+    }
+    if (!ghListEl) return;
+    syncGitHubProjectSelectOptions();
+    if (ghPrFilterSelect) ghPrFilterSelect.value = ghState.prFilter || 'active';
+    ghPrFilterCombobox?.syncFromSelect();
+    renderGitHubAuthorTabs();
+
+    const activeOpenTotal = ghState.branches.filter((b) => !b.isDefault).length;
+    if (ghCountChipEl) {
+      ghCountChipEl.textContent = String(activeOpenTotal);
+      ghCountChipEl.hidden = !ghState.connected;
+    }
+
+    // Order so open terminals appear pinned at top, preserving project grouping beneath
+    const rawFiltered = getFilteredGitHubBranches();
+    const filtered = [...rawFiltered].sort((a, b) => {
+      const ta = githubItemHasOpenTerminal(a.itemKey);
+      const tb = githubItemHasOpenTerminal(b.itemKey);
+      if (ta !== tb) return ta ? -1 : 1;
+      return 0;
+    });
+
+    if (ghEmptyEl) {
+      ghEmptyEl.hidden = ghState.loading || filtered.length > 0;
+    }
+
+    const projectMetaByFull = new Map(
+      (ghState.projects || []).map((p) => [p.fullName, p])
+    );
+    const distinctOwners = new Set(
+      (ghState.projects || []).map((p) => (p.owner || '').toLowerCase())
+    ).size;
+
+    const groupCounts = new Map();
+    let visibleCount = 0;
+    for (const br of filtered) {
+      const gk = getGitHubBranchRenderGroupKey(br);
+      groupCounts.set(gk, (groupCounts.get(gk) || 0) + 1);
+      if (!ghState.collapsedGroups.has(gk)) {
+        visibleCount++;
+      }
+    }
+
+    if (ghState.selectedIdx >= visibleCount) {
+      ghState.selectedIdx = visibleCount - 1;
+    }
+
+    let lastGroupKey = null;
+    let visibleIdx = 0;
+    const focusedTaskId = getActiveTerminalTaskId();
+    const zoneIsTerm = focusZone === 'terminal';
+    const htmlParts = [];
+    const chevronSvg = `<svg class="mdv-cu-group-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.25 6 7.75l3.5-3.5"/></svg>`;
+    const repoSvg = `<svg class="mdv-gh-repo-group-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M2 2.5A2.5 2.5 0 0 1 4.5 0h8.75a.75.75 0 0 1 .75.75v12.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1 0-1.5h1.75v-2h-8a1 1 0 0 0-.714 1.7.75.75 0 1 1-1.072 1.05A2.495 2.495 0 0 1 2 11.5Zm10.5-1h-8a1 1 0 0 0-1 1v6.708A2.486 2.486 0 0 1 4.5 9h8ZM5 12.25a.25.25 0 0 1 .25-.25h3.5a.25.25 0 0 1 .25.25v3.25a.25.25 0 0 1-.4.2l-1.45-1.087a.249.249 0 0 0-.3 0L5.4 15.7a.25.25 0 0 1-.4-.2Z"/></svg>`;
+
+    filtered.forEach((br) => {
+      const gKey = getGitHubBranchRenderGroupKey(br);
+      const isCollapsed = ghState.collapsedGroups.has(gKey);
+      if (gKey !== lastGroupKey) {
+        lastGroupKey = gKey;
+        const collapsedCls = isCollapsed ? ' is-collapsed' : '';
+        const toggleTitle = isCollapsed
+          ? 'Clic para mostrar ramas del proyecto'
+          : 'Clic para colapsar ramas del proyecto';
+        const commonAttrs = `data-gh-toggle-group="${escapeHtmlAttr(gKey)}" role="button" tabindex="0" aria-expanded="${isCollapsed ? 'false' : 'true'}" title="${toggleTitle}"`;
+
+        if (gKey === OPEN_GH_TERMS_GROUP_KEY) {
+          htmlParts.push(`
+          <li class="mdv-cu-status-group is-open-terms-group${collapsedCls}" ${commonAttrs}>
+            ${chevronSvg}
+            <span class="mdv-cu-term-group-glyph">&gt;_</span>
+            <span class="mdv-cu-status-group-label">Terminales abiertas</span>
+            <span class="mdv-cu-status-group-count">${groupCounts.get(gKey) || 0}</span>
+          </li>`);
+        } else {
+          const pMeta = projectMetaByFull.get(br.repoFullName);
+          const groupTitle = distinctOwners > 1 ? br.repoFullName : br.repo;
+          const localPill = pMeta?.isLocalWorkspace
+            ? `<span class="mdv-gh-repo-local-pill" title="Clonado localmente en tu workspace (${escapeHtmlAttr(pMeta.localPath || '')})">Local</span>`
+            : '';
+          htmlParts.push(`
+          <li class="mdv-cu-status-group is-gh-project-group${collapsedCls}" ${commonAttrs}>
+            ${chevronSvg}
+            ${repoSvg}
+            <span class="mdv-cu-status-group-label">${escapeHtmlText(groupTitle)}</span>
+            ${localPill}
+            <span class="mdv-cu-status-group-count">${groupCounts.get(gKey) || 0}</span>
+          </li>`);
+        }
+      }
+
+      if (isCollapsed) return;
+      const cardIdx = visibleIdx++;
+
+      const paneId = taskTerminals.get(br.itemKey);
+      const termPane = paneId ? termPanes.get(paneId) : null;
+      const hasTerm = Boolean(termPane);
+      const spec = getTaskTermVisualSpec(termPane);
+      const termCardCls = spec.cardCls ? ` ${spec.cardCls}` : '';
+      let termBadgeHtml = `<span class="mdv-cu-term-badge ${spec.badgeCls}" title="Haz clic en la rama para abrir un terminal con Claude">${escapeHtmlText(spec.label)}</span>`;
+      if (hasTerm) {
+        termBadgeHtml = `
+          <span class="mdv-cu-term-badge ${spec.badgeCls}" title="${escapeHtmlAttr(spec.title)}">
+            <span class="mdv-cu-term-dot"></span>
+            <span>${escapeHtmlText(spec.label)}</span>
+          </span>
+          <button type="button" class="mdv-cu-term-kill" data-gh-kill-term="${escapeHtmlAttr(br.itemKey)}" title="Cerrar y terminar proceso del terminal">✕</button>`;
+      }
+
+      const primaryUrl = br.pr?.url || br.branchUrl || br.repoUrl;
+      const openBtnTitle = br.pr
+        ? `Abrir PR #${br.pr.number} en GitHub`
+        : 'Abrir rama en GitHub';
+
+      const flagsHtml = [
+        br.isDefault ? `<span class="mdv-gh-flag-pill">default</span>` : '',
+        !br.isRemote && br.isLocal
+          ? `<span class="mdv-gh-flag-pill is-local" title="Rama local aún no subida a origin">Solo local</span>`
+          : '',
+        br.localWorktreePath
+          ? `<span class="mdv-gh-flag-pill is-wt" title="Checked out localmente en: ${escapeHtmlAttr(br.localWorktreePath)}">Worktree</span>`
+          : ''
+      ]
+        .filter(Boolean)
+        .join('');
+
+      const taskCodesHtml = (Array.isArray(br.taskCodes) ? br.taskCodes : [])
+        .slice(0, 2)
+        .map(
+          (code) =>
+            `<button type="button" class="mdv-cu-task-id" data-gh-copy-text="${escapeHtmlAttr(code)}" title="Código de tarea detectado — clic para copiar">${escapeHtmlText(code)}</button>`
+        )
+        .join('');
+
+      let prBodyHtml = '';
+      if (br.pr) {
+        prBodyHtml = renderGitHubPrPillHtml(br.pr);
+      } else {
+        const createPrBtn =
+          br.isRemote && !br.isDefault && br.createPrUrl
+            ? `<button type="button" class="mdv-pane-btn mdv-gh-create-pr-btn" data-gh-open-url="${escapeHtmlAttr(br.createPrUrl)}" title="Abrir comparación en GitHub para crear Pull Request">+ Crear PR ↗</button>`
+            : '';
+        prBodyHtml = `
+          <div class="mdv-gh-no-pr-row">
+            <span class="mdv-gh-no-pr-pill">○ Sin PR</span>
+            ${createPrBtn}
+          </div>
+          ${br.commitMessage ? `<div class="mdv-gh-commit-msg">${escapeHtmlText(br.commitMessage)}</div>` : ''}`;
+      }
+
+      const shortSha = br.commitOid ? br.commitOid.slice(0, 7) : '';
+      const updatedRel = formatRelativeUpdated(br.pr?.updatedAt || br.committedDate);
+      const isSel = cardIdx === ghState.selectedIdx;
+      const isTermFocused = Boolean(focusedTaskId && br.itemKey === focusedTaskId);
+      const focusCardCls = isTermFocused
+        ? ` is-term-focused${zoneIsTerm ? ' is-term-zone-live' : ''}`
+        : '';
+
+      htmlParts.push(`
+        <li class="mdv-cu-task-item mdv-gh-item${isSel ? ' is-selected' : ''}${termCardCls}${focusCardCls}" data-gh-idx="${cardIdx}" data-gh-item-key="${escapeHtmlAttr(br.itemKey)}" data-cu-has-term="${hasTerm ? '1' : '0'}" data-gh-url="${escapeHtmlAttr(primaryUrl)}">
+          <div class="mdv-cu-task-top">
+            <button type="button" class="mdv-gh-branch-pill" data-gh-copy-text="${escapeHtmlAttr(br.name)}" title="Clic para copiar nombre de rama: ${escapeHtmlAttr(br.name)}">
+              <span>⎇</span>
+              <span class="mdv-gh-branch-name">${escapeHtmlText(br.name)}</span>
+            </button>
+            ${flagsHtml}
+            ${taskCodesHtml}
+            <span class="mdv-cu-focus-pill" data-cu-focus-pill${isTermFocused ? '' : ' hidden'} title="El terminal de esta rama está actualmente en foco">◉ En foco</span>
+            <div class="mdv-cu-term-wrap">
+              ${termBadgeHtml}
+              <button type="button" class="mdv-pane-btn mdv-cu-open-btn" data-gh-open-url="${escapeHtmlAttr(primaryUrl)}" title="${escapeHtmlAttr(openBtnTitle)}">↗</button>
+            </div>
+          </div>
+          ${prBodyHtml}
+          <div class="mdv-cu-task-meta">
+            <span class="mdv-cu-list-crumb" title="${escapeHtmlAttr(br.repoFullName)}">${escapeHtmlText(br.repo)}</span>
+            ${shortSha ? `<span class="mdv-gh-sha">${escapeHtmlText(shortSha)}</span>` : ''}
+            ${updatedRel ? `<span>${escapeHtmlText(updatedRel)}</span>` : ''}
+            <span class="mdv-gh-author-chip" title="${escapeHtmlAttr(br.authorLogin ? `${br.authorName} (@${br.authorLogin})` : br.authorName)}">
+              <span class="mdv-cu-avatar">${escapeHtmlText(br.authorInitials || '?')}</span>
+              <span class="mdv-gh-author-name">${escapeHtmlText(br.authorName)}</span>
+            </span>
+          </div>
+        </li>`);
+    });
+
+    ghListEl.innerHTML = htmlParts.join('');
+  }
+
+  async function loadGitHubOverview({ refresh = false, silent = false } = {}) {
+    if (ghState.loading) return;
+    ghState.loading = true;
+    if (!silent && ghErrorEl) ghErrorEl.hidden = true;
+
+    const prevSelectedKey = silent
+      ? ghListEl?.querySelector('.mdv-gh-item.is-selected')?.getAttribute('data-gh-item-key') || null
+      : null;
+
+    if (!silent && ghState.branches.length === 0) {
+      if (ghLoadingEl) ghLoadingEl.hidden = false;
+      if (ghEmptyEl) ghEmptyEl.hidden = true;
+    }
+
+    let fetchOk = false;
+    try {
+      const qs = refresh ? '?refresh=true' : '';
+      const res = await fetch(`/api/github/overview${qs}`, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        if (data.unauthorized || res.status === 401) {
+          ghState.connected = false;
+          ghState.hasSavedToken = Boolean(data.hasSavedToken);
+          ghState.showingSettings = false;
+          renderGitHubViewMode();
+          if (ghAuthErrorEl && data.error) {
+            ghAuthErrorEl.textContent = data.error;
+            ghAuthErrorEl.hidden = false;
+          }
+          return;
+        }
+        if (!silent && ghErrorEl) {
+          ghErrorEl.textContent =
+            data.error || 'No se pudieron consultar los repositorios y ramas de GitHub.';
+          ghErrorEl.hidden = false;
+        }
+        return;
+      }
+
+      fetchOk = true;
+      if (ghErrorEl) ghErrorEl.hidden = true;
+      ghState.connected = true;
+      ghState.hasSavedToken = Boolean(data.hasSavedToken);
+      ghState.tokenSource = data.tokenSource || 'auto';
+      ghState.viewer = data.viewer || { login: '', name: '' };
+      ghState.projects = Array.isArray(data.projects) ? data.projects : [];
+      ghState.branches = Array.isArray(data.branches) ? data.branches : [];
+      ghState.authors = Array.isArray(data.authors) ? data.authors : [];
+
+      for (const br of ghState.branches) {
+        if (br?.itemKey && ghState.pinnedBranches.has(br.itemKey)) {
+          ghState.pinnedBranches.set(br.itemKey, br);
+        }
+      }
+
+      if (silent && prevSelectedKey) {
+        const nextVisible = getFilteredGitHubBranches().filter(
+          (b) => !ghState.collapsedGroups.has(getGitHubBranchRenderGroupKey(b))
+        );
+        ghState.selectedIdx = nextVisible.findIndex((b) => b.itemKey === prevSelectedKey);
+      }
+
+      // Unified integration: keep ClickUp task PR slots in sync using the freshly warmed backend PR index!
+      if (cuState.connected && cuState.loadedOnce && cuState.tasks.length > 0) {
+        fetchGitHubPrsForTasks(getActivePipelineTasks(), { refresh: false });
+      }
+    } catch {
+      if (!silent && ghErrorEl) {
+        ghErrorEl.textContent = 'Error de conexión al consultar GitHub.';
+        ghErrorEl.hidden = false;
+      }
+    } finally {
+      ghState.loading = false;
+      if (ghLoadingEl) ghLoadingEl.hidden = true;
+      if (!silent || fetchOk) {
+        renderGitHubViewMode();
+        renderGitHubBranchesList();
+      }
+    }
+  }
+
+  async function ensureGitHubBootstrapped() {
+    renderGitHubViewMode();
+    if (ghState.loadedOnce) return;
+    ghState.loadedOnce = true;
+
+    try {
+      const res = await fetch('/api/github/status', { cache: 'no-store' });
+      if (res.ok) {
+        const st = await res.json();
+        ghState.connected = Boolean(st.connected);
+        ghState.hasSavedToken = Boolean(st.hasSavedToken);
+        ghState.tokenSource = st.tokenSource || '';
+        if (st.viewer) ghState.viewer = st.viewer;
+      }
+    } catch {}
+
+    renderGitHubViewMode();
+    if (ghState.connected) {
+      await loadGitHubOverview({ refresh: false });
+    }
+  }
+
+  async function submitGitHubToken() {
+    if (ghAuthErrorEl) ghAuthErrorEl.hidden = true;
+    const apiToken = (ghTokenInput?.value || '').trim();
+    if (!apiToken && !ghState.connected && !ghState.hasSavedToken) {
+      if (ghAuthErrorEl) {
+        ghAuthErrorEl.textContent =
+          'Pega tu Personal Access Token de GitHub (ghp_... o github_pat_...) o ejecuta `gh auth login`.';
+        ghAuthErrorEl.hidden = false;
+      }
+      ghTokenInput?.focus();
+      return;
+    }
+
+    if (ghConnectBtn) {
+      ghConnectBtn.disabled = true;
+      ghConnectBtn.textContent = 'Verificando...';
+    }
+    try {
+      const res = await fetch('/api/github/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiToken })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        if (ghAuthErrorEl) {
+          ghAuthErrorEl.textContent =
+            data.error || 'No se pudo validar el token en GitHub.';
+          ghAuthErrorEl.hidden = false;
+        }
+        return;
+      }
+      ghState.connected = true;
+      ghState.hasSavedToken = Boolean(data.hasSavedToken);
+      ghState.tokenSource = data.tokenSource || 'saved';
+      if (data.viewer) ghState.viewer = data.viewer;
+      ghState.showingSettings = false;
+      if (ghTokenInput) ghTokenInput.value = '';
+      renderGitHubViewMode();
+      showToast(
+        ghState.viewer?.login
+          ? `¡GitHub conectado (@${ghState.viewer.login})!`
+          : '¡GitHub conectado!'
+      );
+      await loadGitHubOverview({ refresh: true });
+    } catch {
+      if (ghAuthErrorEl) {
+        ghAuthErrorEl.textContent = 'Error local al conectar con GitHub.';
+        ghAuthErrorEl.hidden = false;
+      }
+    } finally {
+      if (ghConnectBtn) {
+        ghConnectBtn.disabled = false;
+      }
+      renderGitHubViewMode();
+    }
+  }
+
+  function findExistingPaneForGitHubBranch(itemKey) {
+    if (!itemKey) return null;
+    const mappedId = taskTerminals.get(itemKey);
+    const mapped = mappedId ? termPanes.get(mappedId) : null;
+    if (mapped) return mapped;
+    for (const p of termPanes.values()) {
+      if (p.taskMeta?.id === itemKey) {
+        taskTerminals.set(itemKey, p.id);
+        return p;
+      }
+    }
+    return null;
+  }
+
+  async function toggleGitHubBranchTerminal(branch) {
+    if (!branch?.itemKey) return;
+    const itemKey = branch.itemKey;
+    const existingPane = findExistingPaneForGitHubBranch(itemKey);
+
+    if (!existingPane) {
+      const spec = resolveTaskTerminalSpawnSpec();
+      const preferredLocalCwd = branch.localWorktreePath || branch.localRepoPath || '';
+      const targetCwd = preferredLocalCwd || spec.cwd;
+      const codeLabel = `${branch.repo}:${branch.name}`;
+      const taskMetaObj = {
+        id: itemKey,
+        code: codeLabel,
+        name: branch.pr ? `PR #${branch.pr.number} · ${branch.pr.title}` : branch.name,
+        url: branch.pr?.url || branch.branchUrl || branch.repoUrl || '',
+        status: branch.pr?.statusLabel || 'Rama Git',
+        statusColor: branch.pr?.state === 'OPEN' ? '#10b981' : '#60a5fa'
+      };
+
+      const pristinePane = !preferredLocalCwd
+        ? findPristineIdleDefaultPane(spec.wslDistro)
+        : null;
+      let targetPane = pristinePane;
+
+      if (pristinePane) {
+        pristinePane.taskMeta = taskMetaObj;
+        const badgeEl = pristinePane.section?.querySelector('[data-pane-task-badge]');
+        if (badgeEl) {
+          badgeEl.textContent = codeLabel;
+          badgeEl.hidden = false;
+        }
+        applyPaneTaskBadgeColor(pristinePane);
+        taskTerminals.set(itemKey, pristinePane.id);
+        ghState.pinnedBranches.set(itemKey, branch);
+        setFocusZone('terminal', pristinePane.id, false);
+        syncTaskCardAfterTermChange(itemKey);
+        scheduleSaveWorkspaceState();
+      } else {
+        targetPane = createTerminalPane({
+          cwd: targetCwd,
+          explicitCwd: Boolean(preferredLocalCwd),
+          wslDistro: spec.wslDistro,
+          taskMeta: taskMetaObj
+        });
+        taskTerminals.set(itemKey, targetPane.id);
+        ghState.pinnedBranches.set(itemKey, branch);
+        mountAndBootTaskPane(targetPane, '');
+        syncTaskCardAfterTermChange(itemKey);
+        scheduleSaveWorkspaceState();
+      }
+
+      targetPane._preparingContext = true;
+      showToast(`Claude · ${codeLabel}`);
+      try {
+        const prepRes = await fetch('/api/github/prepare-context', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            branch,
+            wslDistro: targetPane.wslDistro || '',
+            isInstabox: Boolean(targetPane.instabox)
+          })
+        });
+        const prepData = await prepRes.json().catch(() => ({}));
+        if (prepRes.ok && prepData?.shellCommand) {
+          targetPane.runShellCommand(prepData.shellCommand);
+        } else {
+          targetPane.runShellCommand('claude');
+        }
+      } catch {
+        targetPane.runShellCommand('claude');
+      } finally {
+        targetPane._preparingContext = false;
+      }
+      return;
+    }
+
+    if (existingPane._preparingContext) {
+      if (existingPane.tabId && existingPane.tabId !== activeWorkspaceTabId) {
+        switchWorkspaceTab(existingPane.tabId, { focus: false, announce: false });
+      }
+      setFocusZone('terminal', existingPane.id, false);
+      return;
+    }
+
+    if (existingPane.tabId && existingPane.tabId !== activeWorkspaceTabId) {
+      switchWorkspaceTab(existingPane.tabId, { focus: false, announce: false });
+      if (existingPane.isHidden) {
+        showTerminalPane(existingPane.id);
+      } else {
+        clearZoomedTerminalPane({ fit: false });
+        existingPane.ensureHealthyConnection?.({ afterWake: false });
+        setFocusZone('terminal', existingPane.id, false);
+        requestAnimationFrame(() => {
+          fitAllTerminals(false, { repaint: true });
+        });
+      }
+      return;
+    }
+
+    if (existingPane.isHidden) {
+      showTerminalPane(existingPane.id);
+    } else if (zoomedTermPaneId && zoomedTermPaneId !== existingPane.id) {
+      clearZoomedTerminalPane({ fit: false });
+      existingPane.ensureHealthyConnection?.({ afterWake: false });
+      setFocusZone('terminal', existingPane.id, false);
+      requestAnimationFrame(() => {
+        fitAllTerminals(false, { repaint: true });
+      });
+    } else {
+      hideTerminalPane(existingPane.id);
+    }
+  }
+
+  function moveGitHubSelection(delta) {
+    if (!ghListEl) return;
+    const items = Array.from(ghListEl.querySelectorAll('.mdv-gh-item'));
+    if (!items.length) return;
+    if (ghState.selectedIdx < 0) {
+      ghState.selectedIdx = 0;
+    } else {
+      ghState.selectedIdx = Math.min(
+        items.length - 1,
+        Math.max(0, ghState.selectedIdx + delta)
+      );
+    }
+    items.forEach((li, i) => li.classList.toggle('is-selected', i === ghState.selectedIdx));
+    items[ghState.selectedIdx]?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function toggleSelectedGitHubBranchTerminal() {
+    let sel = ghListEl?.querySelector('.mdv-gh-item.is-selected');
+    if (!sel) {
+      moveGitHubSelection(0);
+      sel = ghListEl?.querySelector('.mdv-gh-item.is-selected');
+    }
+    const key = sel?.getAttribute('data-gh-item-key');
+    const br = findGitHubBranchByKey(key);
+    if (br) toggleGitHubBranchTerminal(br);
+  }
+
+  function openSelectedGitHubBranchExternal() {
+    let sel = ghListEl?.querySelector('.mdv-gh-item.is-selected');
+    if (!sel) {
+      moveGitHubSelection(0);
+      sel = ghListEl?.querySelector('.mdv-gh-item.is-selected');
+    }
+    const url = sel?.getAttribute('data-gh-url');
+    if (url) openExternalUrl(url);
+  }
+
+  function setGitHubPrFilter(mode, { announce = false } = {}) {
+    const valid = ['active', 'with_pr', 'without_pr', 'all'];
+    const next = valid.includes(mode) ? mode : 'active';
+    ghState.prFilter = next;
+    localStorage.setItem('mdv-gh-pr-filter', next);
+    if (ghPrFilterSelect) ghPrFilterSelect.value = next;
+    ghPrFilterCombobox?.syncFromSelect();
+    ghState.selectedIdx = -1;
+    renderGitHubBranchesList();
+    if (announce) {
+      const labels = {
+        active: 'Ramas abiertas',
+        with_pr: 'Con PR abierto',
+        without_pr: 'Sin PR',
+        all: 'Todas las ramas (incl. default)'
+      };
+      showToast(`Filtro GitHub: ${labels[next]}`);
+    }
+  }
+
+  function cycleGitHubPrFilter() {
+    const order = ['active', 'with_pr', 'without_pr', 'all'];
+    const idx = Math.max(0, order.indexOf(ghState.prFilter));
+    setGitHubPrFilter(order[(idx + 1) % order.length], { announce: true });
+  }
+
+  ghOpenTokensBtn?.addEventListener('click', () => {
+    openExternalUrl('https://github.com/settings/tokens');
+  });
+
+  ghConnectBtn?.addEventListener('click', submitGitHubToken);
+  ghTokenInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitGitHubToken();
+    }
+  });
+
+  ghSettingsBtn?.addEventListener('click', () => {
+    ghState.showingSettings = !ghState.showingSettings;
+    renderGitHubViewMode();
+  });
+
+  ghBackBtn?.addEventListener('click', () => {
+    ghState.showingSettings = false;
+    renderGitHubViewMode();
+  });
+
+  ghDisconnectBtn?.addEventListener('click', async () => {
+    const res = await fetch('/api/github/disconnect', { method: 'POST' }).catch(() => null);
+    const data = res ? await res.json().catch(() => ({})) : {};
+    ghState.hasSavedToken = false;
+    ghState.connected = Boolean(data.connected);
+    ghState.tokenSource = data.tokenSource || '';
+    ghState.viewer = data.viewer || { login: '', name: '' };
+    if (!ghState.connected) {
+      ghState.showingSettings = false;
+      ghState.projects = [];
+      ghState.branches = [];
+      if (ghCountChipEl) ghCountChipEl.hidden = true;
+    }
+    renderGitHubViewMode();
+    renderGitHubBranchesList();
+    showToast(
+      ghState.connected
+        ? `Token borrado · Activo vía ${formatGitHubTokenSourceLabel(ghState.tokenSource)}`
+        : 'Token de GitHub desconectado'
+    );
+  });
+
+  ghRefreshBtn?.addEventListener('click', () => {
+    if (ghState.connected) {
+      ghState.showingSettings = false;
+      renderGitHubViewMode();
+      loadGitHubOverview({ refresh: true, silent: false });
+    } else {
+      ensureGitHubBootstrapped();
+    }
+  });
+
+  ghProjectSelect?.addEventListener('change', () => {
+    ghState.projectFilter = ghProjectSelect.value || 'all';
+    localStorage.setItem('mdv-gh-project', ghState.projectFilter);
+    ghState.selectedIdx = -1;
+    renderGitHubAuthorTabs();
+    renderGitHubBranchesList();
+  });
+
+  ghPrFilterSelect?.addEventListener('change', () => {
+    setGitHubPrFilter(ghPrFilterSelect.value, { announce: true });
+  });
+
+  ghAuthorTabsEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-gh-author]');
+    if (!btn) return;
+    const nextAuthor = btn.getAttribute('data-gh-author') || 'team';
+    if (ghState.authorFilter === nextAuthor) return;
+    ghState.authorFilter = nextAuthor;
+    localStorage.setItem('mdv-gh-author', nextAuthor);
+    ghState.selectedIdx = -1;
+    renderGitHubAuthorTabs();
+    renderGitHubBranchesList();
+  });
+
+  ghSearchInput?.addEventListener('input', () => {
+    ghState.selectedIdx = -1;
+    if (ghSearchClearBtn) {
+      ghSearchClearBtn.hidden = !Boolean(ghSearchInput.value.length);
+    }
+    renderGitHubBranchesList();
+  });
+
+  ghSearchClearBtn?.addEventListener('mousedown', (e) => e.preventDefault());
+  ghSearchClearBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (ghSearchInput) {
+      ghSearchInput.value = '';
+      ghSearchInput.focus();
+    }
+    if (ghSearchClearBtn) ghSearchClearBtn.hidden = true;
+    ghState.selectedIdx = -1;
+    renderGitHubBranchesList();
+  });
+
+  ghListEl?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const groupHeader = e.target.closest('[data-gh-toggle-group]');
+    if (!groupHeader) return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleGitHubGroupCollapsed(groupHeader.getAttribute('data-gh-toggle-group'));
+  });
+
+  ghListEl?.addEventListener('click', async (e) => {
+    const groupHeader = e.target.closest('[data-gh-toggle-group]');
+    if (groupHeader) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleGitHubGroupCollapsed(groupHeader.getAttribute('data-gh-toggle-group'));
+      return;
+    }
+    const killBtn = e.target.closest('[data-gh-kill-term]');
+    if (killBtn) {
+      e.stopPropagation();
+      const key = killBtn.getAttribute('data-gh-kill-term');
+      const pid = key ? taskTerminals.get(key) : null;
+      if (pid) closeTerminalPane(pid);
+      return;
+    }
+    const copyBtn = e.target.closest('[data-gh-copy-text]');
+    if (copyBtn) {
+      e.stopPropagation();
+      const txt = copyBtn.getAttribute('data-gh-copy-text') || '';
+      if (txt) {
+        await navigator.clipboard.writeText(txt);
+        showToast(`Copiado: ${txt}`);
+      }
+      return;
+    }
+    const openBtn = e.target.closest('[data-gh-open-url]');
+    if (openBtn) {
+      e.stopPropagation();
+      const url = openBtn.getAttribute('data-gh-open-url');
+      if (url) openExternalUrl(url);
+      return;
+    }
+    const cardEl = e.target.closest('.mdv-gh-item[data-gh-item-key]');
+    if (cardEl) {
+      const idx = Number(cardEl.getAttribute('data-gh-idx') ?? -1);
+      if (idx >= 0) ghState.selectedIdx = idx;
+      const key = cardEl.getAttribute('data-gh-item-key');
+      const br = findGitHubBranchByKey(key);
+      if (br) toggleGitHubBranchTerminal(br);
+    }
+  });
+
+  const GITHUB_LIVE_RELOAD_MS = 45000;
+  setInterval(() => {
+    if (!ghState.connected || !ghState.loadedOnce || ghState.loading) return;
+    if (document.visibilityState === 'hidden') return;
+    loadGitHubOverview({ refresh: true, silent: true });
+  }, GITHUB_LIVE_RELOAD_MS);
+
+  // =========================================================================
   // IN-APP AUTO-UPDATER (PERIODIC RELEASE CHECK + 1-CLICK INSTALL & HOT RESTART)
   // =========================================================================
   const UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000; // Check every 30 minutes
@@ -19056,7 +20381,7 @@
 
     if (saved && Array.isArray(saved.pinnedTasks)) {
       for (const pt of saved.pinnedTasks) {
-        if (pt?.id && !isGoogleItemKey(pt.id)) {
+        if (pt?.id && !isNonClickUpItemKey(pt.id)) {
           cuState.pinnedTasks.set(pt.id, pt);
         }
       }
@@ -19072,6 +20397,13 @@
       for (const pm of saved.pinnedGmailMessages) {
         if (pm?.itemKey) {
           googleState.gmail.pinnedMessages.set(pm.itemKey, pm);
+        }
+      }
+    }
+    if (saved && Array.isArray(saved.pinnedGitHubBranches)) {
+      for (const pbr of saved.pinnedGitHubBranches) {
+        if (pbr?.itemKey) {
+          ghState.pinnedBranches.set(pbr.itemKey, pbr);
         }
       }
     }
@@ -19233,6 +20565,37 @@
               webUrl: liveTaskMeta.url || 'https://mail.google.com'
             });
           }
+        } else if (isGitHubItemKey(liveTaskMeta.id)) {
+          if (!ghState.pinnedBranches.has(liveTaskMeta.id)) {
+            const rawSpec = liveTaskMeta.id.replace(/^gh:/, '');
+            const [fullRepo = 'owner/repo', branchName = 'branch'] = rawSpec.split('#');
+            const [ow = 'owner', rp = fullRepo] = fullRepo.split('/');
+            ghState.pinnedBranches.set(liveTaskMeta.id, {
+              itemKey: liveTaskMeta.id,
+              owner: ow,
+              repo: rp,
+              repoFullName: fullRepo,
+              repoUrl: `https://github.com/${fullRepo}`,
+              name: branchName,
+              branchUrl: liveTaskMeta.url || `https://github.com/${fullRepo}`,
+              createPrUrl: `https://github.com/${fullRepo}`,
+              isDefault: false,
+              isRemote: true,
+              isLocal: false,
+              localRepoPath: null,
+              localWorktreePath: null,
+              commitOid: '',
+              committedDate: null,
+              commitMessage: liveTaskMeta.name || branchName,
+              authorKey: '__unknown__',
+              authorLogin: null,
+              authorName: 'GitHub',
+              authorInitials: 'GH',
+              isMine: false,
+              taskCodes: [],
+              pr: null
+            });
+          }
         } else if (!cuState.pinnedTasks.has(liveTaskMeta.id)) {
           cuState.pinnedTasks.set(liveTaskMeta.id, {
             id: liveTaskMeta.id,
@@ -19374,14 +20737,17 @@
     if (tabClickupPanelEl) tabClickupPanelEl.hidden = initialTab !== 'clickup';
     if (tabCalendarPanelEl) tabCalendarPanelEl.hidden = initialTab !== 'calendar';
     if (tabMailPanelEl) tabMailPanelEl.hidden = initialTab !== 'mail';
+    if (tabGithubPanelEl) tabGithubPanelEl.hidden = initialTab !== 'github';
     if (mdToolbarEl) mdToolbarEl.hidden = true;
     if (cuToolbarEl) cuToolbarEl.hidden = initialTab !== 'clickup';
     if (gcalToolbarEl) gcalToolbarEl.hidden = initialTab !== 'calendar';
     if (gmailToolbarEl) gmailToolbarEl.hidden = initialTab !== 'mail';
+    if (ghToolbarEl) ghToolbarEl.hidden = initialTab !== 'github';
     syncTabButtonsUi();
     if (initialTab === 'clickup') ensureClickUpBootstrapped();
     else if (initialTab === 'calendar') ensureGoogleCalendarBootstrapped();
     else if (initialTab === 'mail') ensureGmailBootstrapped();
+    else if (initialTab === 'github') ensureGitHubBootstrapped();
   } else {
     switchSideTab(initialTab, { focusTab: false, announce: false });
   }

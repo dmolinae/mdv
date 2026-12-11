@@ -168,6 +168,8 @@ pub(crate) struct UserConfig {
     #[serde(default)]
     pub google: google::GoogleConfig,
     #[serde(default)]
+    pub github: github::GitHubConfig,
+    #[serde(default)]
     pub recent_homes: Vec<RecentHomeEntry>,
 }
 
@@ -206,6 +208,7 @@ impl Default for UserConfig {
             home_suggestion_dismissed: false,
             clickup: clickup::ClickUpConfig::default(),
             google: google::GoogleConfig::default(),
+            github: github::GitHubConfig::default(),
             recent_homes: Vec::new(),
         }
     }
@@ -285,7 +288,12 @@ fn save_user_config(patch: serde_json::Value) -> UserConfig {
     let mut current = serde_json::to_value(&existing).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(cur_map), Some(patch_map)) = (current.as_object_mut(), patch.as_object()) {
         for (k, v) in patch_map {
-            if k != "clickup" && k != "google" && k != "recent_homes" && k != "last_home" {
+            if k != "clickup"
+                && k != "google"
+                && k != "github"
+                && k != "recent_homes"
+                && k != "last_home"
+            {
                 cur_map.insert(k.clone(), v.clone());
             }
         }
@@ -293,6 +301,7 @@ fn save_user_config(patch: serde_json::Value) -> UserConfig {
     let mut next: UserConfig = serde_json::from_value(current).unwrap_or(existing.clone());
     next.clickup = existing.clickup;
     next.google = existing.google;
+    next.github = existing.github;
     next.recent_homes = existing.recent_homes;
     next.last_home = existing.last_home;
     write_user_config_disk(&next);
@@ -1011,6 +1020,10 @@ fn build_html_shell(
             "credentialsSource": g_creds.map(|c| c.source),
             "email": g_cfg.user_email,
             "name": g_cfg.user_name,
+        },
+        "github": {
+            "connected": github::has_instant_github_token_hint(&user_cfg.github),
+            "hasSavedToken": user_cfg.github.has_saved_token(),
         }
     });
 
@@ -1056,7 +1069,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.42.2" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.43.0" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1266,6 +1279,9 @@ fn build_html_shell(
         <button type="button" class="mdv-tool-btn" data-top-tab="mail" title="Abrir tab Gmail (Alt+3)">
           <span>Mail</span>
         </button>
+        <button type="button" class="mdv-tool-btn" data-top-tab="github" title="Abrir tab GitHub (Alt+4)">
+          <span>GitHub</span>
+        </button>
         <button type="button" id="mdv-toggle-side-zone" class="mdv-tool-btn is-active" title="Mostrar/ocultar panel lateral (Alt+B)">
           <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25H9.5v-11H1.75a.25.25 0 0 0-.25.25Zm9.5 10.75h3.25a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25H11Z"/></svg>
         </button>
@@ -1317,6 +1333,11 @@ fn build_html_shell(
             <span>Mail</span>
             <span id="mdv-gmail-count-chip" class="mdv-count-chip" hidden>0</span>
           </button>
+          <button type="button" class="mdv-side-tab" role="tab" aria-selected="false" data-side-tab="github">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+            <span>GitHub</span>
+            <span id="mdv-gh-count-chip" class="mdv-count-chip" hidden>0</span>
+          </button>
         </div>
 
         <div id="mdv-md-toolbar" class="mdv-side-toolbar" data-overlayscrollbars-initialize hidden style="display:none">
@@ -1352,6 +1373,13 @@ fn build_html_shell(
           <div class="mdv-side-toolbar-inner">
             <button type="button" id="mdv-gmail-refresh" class="mdv-pane-btn" title="Actualizar correos de Gmail (r)">↻ Actualizar</button>
             <button type="button" id="mdv-gmail-settings-btn" class="mdv-pane-btn" title="Cuenta y conexión de Google">⚙ Cuenta</button>
+          </div>
+        </div>
+
+        <div id="mdv-gh-toolbar" class="mdv-side-toolbar" data-overlayscrollbars-initialize hidden>
+          <div class="mdv-side-toolbar-inner">
+            <button type="button" id="mdv-gh-refresh" class="mdv-pane-btn" title="Actualizar proyectos, ramas y PRs de GitHub (r)">↻ Actualizar</button>
+            <button type="button" id="mdv-gh-settings-btn" class="mdv-pane-btn" title="Configurar conexión y token de GitHub">⚙ Token</button>
           </div>
         </div>
       </div>
@@ -1538,6 +1566,76 @@ fn build_html_shell(
           </div>
         </div>
       </div>
+
+      <div id="mdv-tab-github" class="mdv-side-tabpanel mdv-cu-panel mdv-gh-panel" hidden>
+        <div id="mdv-gh-auth-view" class="mdv-cu-auth-wrap" data-overlayscrollbars-initialize>
+          <div class="mdv-cu-card">
+            <div class="mdv-cu-card-head">
+              <div>
+                <h3>Conectar con GitHub</h3>
+                <p><code>mdv</code> detecta automáticamente tu sesión de <strong>GitHub CLI</strong> (<code>gh auth login</code>) o <code>GH_TOKEN</code>. También puedes guardar un <strong>Personal Access Token</strong> con alcance <code>repo</code> (usado tanto aquí como para consultar los PRs en ClickUp).</p>
+              </div>
+            </div>
+
+            <div id="mdv-gh-account-status" class="mdv-gh-account-status" hidden></div>
+
+            <div>
+              <button type="button" id="mdv-gh-open-tokens-btn" class="mdv-pane-btn">
+                Abrir GitHub → Personal Access Tokens ↗
+              </button>
+            </div>
+
+            <label class="mdv-cu-field">
+              <span>Personal Access Token (opcional si usas <code>gh</code>)</span>
+              <input id="mdv-gh-token" type="password" placeholder="ghp_... o github_pat_..." autocomplete="off" spellcheck="false" />
+            </label>
+
+            <div id="mdv-gh-auth-error" class="mdv-cu-error" hidden></div>
+
+            <div class="mdv-cu-actions">
+              <button type="button" id="mdv-gh-connect-btn" class="mdv-cu-primary-btn">
+                Conectar cuenta
+              </button>
+              <button type="button" id="mdv-gh-back-btn" class="mdv-pane-btn" hidden>Volver a ramas</button>
+              <button type="button" id="mdv-gh-disconnect-btn" class="mdv-pane-btn mdv-cu-danger-btn" hidden>Borrar token guardado</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="mdv-gh-branches-view" class="mdv-cu-tasks-wrap" hidden>
+          <div class="mdv-cu-filterbar">
+            <div class="mdv-cu-filterbar-top">
+              <select id="mdv-gh-project-select" class="mdv-theme-select mdv-cu-area-select" aria-label="Filtrar por proyecto" title="Filtrar ramas por proyecto">
+                <option value="all">Todos los proyectos</option>
+              </select>
+              <select id="mdv-gh-pr-filter-select" class="mdv-theme-select mdv-cu-group-select" aria-label="Filtrar por estado de PR" title="Filtrar ramas según estado de PR (g)">
+                <option value="active" selected>Ramas abiertas</option>
+                <option value="with_pr">Con PR abierto</option>
+                <option value="without_pr">Sin PR</option>
+                <option value="all">Todas (incl. default)</option>
+              </select>
+              <span id="mdv-gh-user-badge" class="mdv-cu-user-badge" title="Usuario de GitHub conectado" hidden></span>
+            </div>
+            <div id="mdv-gh-author-scroll" class="mdv-cu-assignee-scroll" data-overlayscrollbars-initialize>
+              <div id="mdv-gh-author-tabs" class="mdv-cu-assignee-tabs" role="tablist" aria-label="Filtrar por autor o equipo"></div>
+            </div>
+            <div class="mdv-cu-search-row">
+              <div class="mdv-cu-search-field">
+                <input id="mdv-gh-search" type="text" placeholder="Filtrar por rama, proyecto, #PR, código DEV-... o autor..." autocomplete="off" spellcheck="false" />
+                <button type="button" id="mdv-gh-search-clear" class="mdv-cu-search-clear" title="Borrar búsqueda" aria-label="Borrar búsqueda" hidden>✕</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="mdv-gh-error" class="mdv-cu-error" hidden></div>
+
+          <div id="mdv-gh-scroll" class="mdv-cu-scroll" data-overlayscrollbars-initialize>
+            <div id="mdv-gh-loading" class="mdv-cu-empty" hidden>Cargando proyectos, ramas y PRs de GitHub...</div>
+            <div id="mdv-gh-empty" class="mdv-cu-empty" hidden>No se encontraron ramas abiertas con este filtro.</div>
+            <ul id="mdv-gh-list" class="mdv-cu-task-list"></ul>
+          </div>
+        </div>
+      </div>
     </section>
   </div>
 
@@ -1599,7 +1697,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.42.2"></script>
+  <script src="/assets/app.js?v=2.43.0"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -4682,6 +4780,14 @@ fn main() {
                 post(google::api_google_gmail_attachment_handler),
             )
             .route("/api/open-path", post(google::api_open_path_handler))
+            .route("/api/github/status", get(github::api_github_status_handler))
+            .route("/api/github/connect", post(github::api_github_connect_handler))
+            .route("/api/github/disconnect", post(github::api_github_disconnect_handler))
+            .route("/api/github/overview", get(github::api_github_overview_handler))
+            .route(
+                "/api/github/prepare-context",
+                post(github::api_github_prepare_context_handler),
+            )
             .route("/api/github/task-prs", post(github::api_github_task_prs_handler))
             .route("/api/update/check", get(updater::api_update_check_handler))
             .route("/api/update/install", post(updater::api_update_install_handler))

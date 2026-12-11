@@ -280,3 +280,156 @@ test('ClickUp grouping supports status, assignee, creator, and collapsible group
   assert.deepStrictEqual(JSON.parse(h.storage.get('mdv-cu-collapsed-groups')), []);
   assert.strictEqual(h.getRenderCalls(), 2);
 });
+
+test('GitHub tab filters branches by project, PR state, own vs team, and collapsible project groups', () => {
+  const sideTabsBlock = extractBlock(
+    "const SIDE_TABS = ['clickup', 'calendar', 'mail', 'github'];",
+    'function switchSideTab('
+  );
+  const ghFilteringBlock = extractBlock(
+    'function getMergedAllGitHubBranches()',
+    'function renderGitHubPrPillHtml(pr)'
+  );
+
+  const factory = new Function(`
+    const storage = new Map();
+    const localStorage = {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v))
+    };
+    const openTerms = new Set();
+    let searchValue = '';
+    const ghSearchInput = { get value() { return searchValue; } };
+    const ghListEl = null;
+    const ghAuthorTabsEl = null;
+    const ghAuthorScrollEl = null;
+    const ghAuthorOs = null;
+    const ghProjectSelect = null;
+    const ghProjectCombobox = null;
+    let renderCalls = 0;
+    const ghState = {
+      connected: true,
+      viewer: { login: 'dmolinae', name: 'Daniel Molina' },
+      projectFilter: 'all',
+      prFilter: 'active',
+      authorFilter: 'team',
+      collapsedGroups: new Set(),
+      projects: [],
+      branches: [],
+      authors: [],
+      pinnedBranches: new Map(),
+      selectedIdx: -1
+    };
+    function githubItemHasOpenTerminal(k) { return openTerms.has(k); }
+    function escapeHtmlText(s) { return String(s ?? ''); }
+    function escapeHtmlAttr(s) { return String(s ?? ''); }
+    function renderGitHubBranchesList() { renderCalls++; }
+    ${sideTabsBlock}
+    ${ghFilteringBlock}
+    return {
+      SIDE_TABS,
+      ghState,
+      storage,
+      openTerms,
+      setSearch: (v) => { searchValue = v; },
+      getRenderCalls: () => renderCalls,
+      buildGitHubAuthorSubTabs,
+      getFilteredGitHubBranches,
+      getGitHubBranchRenderGroupKey,
+      toggleGitHubGroupCollapsed
+    };
+  `);
+
+  const h = factory();
+  assert.deepStrictEqual(h.SIDE_TABS, ['clickup', 'calendar', 'mail', 'github']);
+
+  const bMain = {
+    itemKey: 'gh:org/sietea#main',
+    repo: 'sietea',
+    repoFullName: 'org/sietea',
+    name: 'main',
+    isDefault: true,
+    isMine: true,
+    authorKey: 'login:dmolinae',
+    authorLogin: 'dmolinae',
+    authorName: 'Daniel Molina',
+    authorInitials: 'DM',
+    taskCodes: [],
+    pr: null
+  };
+  const bMineWithPr = {
+    itemKey: 'gh:org/sietea#DEV-4872/auth',
+    repo: 'sietea',
+    repoFullName: 'org/sietea',
+    name: 'DEV-4872/auth',
+    isDefault: false,
+    isMine: true,
+    authorKey: 'login:dmolinae',
+    authorLogin: 'dmolinae',
+    authorName: 'Daniel Molina',
+    authorInitials: 'DM',
+    taskCodes: ['DEV-4872'],
+    pr: { number: 142, state: 'OPEN', title: 'DEV-4872 fix auth', statusLabel: 'Aprobado' }
+  };
+  const bTeammateNoPr = {
+    itemKey: 'gh:org/dashboard#DEV-4901/chart',
+    repo: 'dashboard',
+    repoFullName: 'org/dashboard',
+    name: 'DEV-4901/chart',
+    isDefault: false,
+    isMine: false,
+    authorKey: 'login:arojas',
+    authorLogin: 'arojas',
+    authorName: 'Ana Rojas',
+    authorInitials: 'AR',
+    taskCodes: ['DEV-4901'],
+    pr: null
+  };
+
+  h.ghState.branches.push(bMain, bMineWithPr, bTeammateNoPr);
+
+  // Author subtabs: Equipo (2), Mías (1), Ana (1)
+  const tabs = h.buildGitHubAuthorSubTabs();
+  assert.deepStrictEqual(
+    tabs.map((t) => ({ id: t.id, label: t.label, count: t.count })),
+    [
+      { id: 'team', label: 'Equipo', count: 2 },
+      { id: 'mine', label: 'Mías', count: 1 },
+      { id: 'login:arojas', label: 'Ana', count: 1 }
+    ]
+  );
+
+  // Filter by Mías vs Equipo vs Teammate
+  h.ghState.authorFilter = 'mine';
+  assert.deepStrictEqual(h.getFilteredGitHubBranches().map((b) => b.name), ['DEV-4872/auth']);
+
+  h.ghState.authorFilter = 'login:arojas';
+  assert.deepStrictEqual(h.getFilteredGitHubBranches().map((b) => b.name), ['DEV-4901/chart']);
+
+  // Filter by PR state (with_pr vs without_pr vs all)
+  h.ghState.authorFilter = 'team';
+  h.ghState.prFilter = 'with_pr';
+  assert.deepStrictEqual(h.getFilteredGitHubBranches().map((b) => b.name), ['DEV-4872/auth']);
+
+  h.ghState.prFilter = 'without_pr';
+  assert.deepStrictEqual(h.getFilteredGitHubBranches().map((b) => b.name), ['DEV-4901/chart']);
+
+  h.ghState.prFilter = 'all';
+  assert.strictEqual(h.getFilteredGitHubBranches().length, 3);
+
+  // Filter by project and text query
+  h.ghState.prFilter = 'active';
+  h.ghState.projectFilter = 'org/sietea';
+  assert.deepStrictEqual(h.getFilteredGitHubBranches().map((b) => b.name), ['DEV-4872/auth']);
+
+  h.ghState.projectFilter = 'all';
+  h.setSearch('#142');
+  assert.deepStrictEqual(h.getFilteredGitHubBranches().map((b) => b.name), ['DEV-4872/auth']);
+  h.setSearch('');
+
+  // Project group keys & collapsing
+  assert.strictEqual(h.getGitHubBranchRenderGroupKey(bMineWithPr), 'project:org/sietea');
+  assert.strictEqual(h.toggleGitHubGroupCollapsed('project:org/sietea'), true);
+  assert.deepStrictEqual(JSON.parse(h.storage.get('mdv-gh-collapsed-groups')), ['project:org/sietea']);
+  assert.strictEqual(h.toggleGitHubGroupCollapsed('project:org/sietea'), false);
+});
