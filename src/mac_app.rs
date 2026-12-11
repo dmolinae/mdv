@@ -7,7 +7,7 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    window::{Icon, Window, WindowBuilder},
+    window::{Fullscreen, Icon, Window, WindowBuilder},
 };
 use wry::{
     http::Request, BackgroundThrottlingPolicy, NewWindowResponse, WebContext, WebView,
@@ -18,6 +18,7 @@ static ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
 
 enum UserEvent {
     SetTitle(String),
+    SetFullscreen(bool),
     CloseWindow,
     ForceClose,
 }
@@ -143,6 +144,9 @@ fn try_build_webview(
             _ => {
                 if let Some(rest) = msg.strip_prefix("title:") {
                     let _ = proxy.send_event(UserEvent::SetTitle(rest.to_string()));
+                } else if let Some(fs_val) = msg.strip_prefix("fullscreen:") {
+                    let on = fs_val.trim() == "1" || fs_val.trim().eq_ignore_ascii_case("true");
+                    let _ = proxy.send_event(UserEvent::SetFullscreen(on));
                 }
             }
         }
@@ -297,6 +301,13 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
             }
             Event::UserEvent(UserEvent::SetTitle(title)) => {
                 window.set_title(&title);
+            }
+            Event::UserEvent(UserEvent::SetFullscreen(on)) => {
+                window.set_fullscreen(if on {
+                    Some(Fullscreen::Borderless(None))
+                } else {
+                    None
+                });
             }
             _ => {}
         }

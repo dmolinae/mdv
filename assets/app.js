@@ -128,6 +128,8 @@
   const fontPtSelect = document.getElementById('mdv-font-pt-select');
   const btnToggleMusicWidget = document.getElementById('mdv-toggle-music-widget');
   const musicTogglePillEl = document.getElementById('mdv-music-toggle-pill');
+  const btnToggleMiniBrowser = document.getElementById('mdv-toggle-mini-browser');
+  const miniBrowserPillEl = document.getElementById('mdv-mini-browser-pill');
   const btnSearch = document.getElementById('mdv-open-search');
   const btnHelp = document.getElementById('mdv-open-help');
   const btnCheckUpdates = document.getElementById('mdv-check-updates');
@@ -373,6 +375,22 @@
   const musicArtistEl = document.getElementById('mdv-music-artist');
   const musicHideBtn = document.getElementById('mdv-music-hide-btn');
   const musicProgressBarEl = document.getElementById('mdv-music-progress-bar');
+
+  // Optional Resizable Bottom-Right Mini Browser / YouTube Viewer elements
+  const miniBrowserEl = document.getElementById('mdv-mini-browser');
+  const mbRestorePillBtn = document.getElementById('mdv-mb-restore-pill');
+  const mbRestoreLabelEl = document.getElementById('mdv-mb-restore-label');
+  const mbHomeBtn = document.getElementById('mdv-mb-home-btn');
+  const mbFormEl = document.getElementById('mdv-mb-form');
+  const mbInputEl = document.getElementById('mdv-mb-input');
+  const mbBorderlessBtn = document.getElementById('mdv-mb-borderless-btn');
+  const mbReloadBtn = document.getElementById('mdv-mb-reload-btn');
+  const mbExtBtn = document.getElementById('mdv-mb-ext-btn');
+  const mbFullBtn = document.getElementById('mdv-mb-full-btn');
+  const mbMinBtn = document.getElementById('mdv-mb-min-btn');
+  const mbCloseBtn = document.getElementById('mdv-mb-close-btn');
+  const mbHomeViewEl = document.getElementById('mdv-mb-home');
+  const mbFrameEl = document.getElementById('mdv-mb-frame');
 
   const initCfg = window.__MDV_INITIAL__ || {};
   const isMacPlatform =
@@ -6851,6 +6869,25 @@
           true
         );
 
+        let lastMacOptionEnterAt = 0;
+        wrapEl.addEventListener(
+          'beforeinput',
+          (ev) => {
+            if (disposed || !isMacPlatform) return;
+            if (
+              Date.now() - lastMacOptionEnterAt < 120 &&
+              (ev.inputType === 'insertLineBreak' ||
+                ev.inputType === 'insertParagraph' ||
+                (ev.inputType === 'insertText' && (ev.data === '\n' || ev.data === '\r')))
+            ) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (term?.textarea) term.textarea.value = '';
+            }
+          },
+          true
+        );
+
         // Pass app-level spatial & split shortcuts cleanly out of xterm
         term.attachCustomKeyEventHandler((ev) => {
           if (isBrowserPickerOpen()) return false;
@@ -6906,6 +6943,22 @@
               }
             }
             if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+              // Opt + Enter => newline without submitting (\x1b\r), blocking xterm's Mac _isThirdLevelShift keypress \r double-fire!
+              if (
+                ev.code === 'Enter' ||
+                ev.code === 'NumpadEnter' ||
+                ev.key === 'Enter' ||
+                ev.keyCode === 13
+              ) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (ev.type === 'keydown') {
+                  lastMacOptionEnterAt = Date.now();
+                  if (term.textarea) term.textarea.value = '';
+                  deliverUserKeystroke('\x1b\r');
+                }
+                return false;
+              }
               if (ev.code === 'ArrowLeft') {
                 if (ev.type === 'keydown') {
                   ev.preventDefault();
@@ -8552,7 +8605,7 @@
     return newPane;
   }
 
-  // ---- Mover paneles (menú ⋯): intercambia con el vecino, o se acopla al borde si no hay vecino ----
+  // ---- Mover paneles (menú ⋯ y Alt+Shift+HJKL / ⌘⌥⇧+Flechas): mueve en la dirección pedida y ajusta el layout ----
   const MOVE_DIRS = [
     ['left', 'Izquierda', '←'],
     ['up', 'Arriba', '↑'],
@@ -8565,7 +8618,7 @@
   }
 
   // ¿El panel ya ocupa por completo ese borde de la zona (columna completa a izq/der, fila completa
-  // arriba/abajo)? Entonces no hay nada que mover en esa dirección.
+  // arriba/abajo)? Entonces no hay nada más hacia donde moverlo en esa dirección.
   function isPaneDockedAtEdge(pane, dir) {
     if (!termZoneEl) return false;
     const r = pane.el.getBoundingClientRect();
@@ -8579,51 +8632,147 @@
     return z.bottom - r.bottom <= tol && fullW;
   }
 
-  // 'swap'  -> hay un panel vecino en esa dirección: se intercambian de lugar
-  // 'edge'  -> no hay vecino: el panel se acopla a ese borde de la zona (fila/columna completa)
-  // null    -> ya está acoplado ahí
+  // 'fit'  -> hay un panel vecino en esa dirección: se desprende de su sitio actual y se integra/ajusta hacia allá
+  // 'edge' -> no hay vecino: el panel pasa a ocupar todo ese borde de la zona (fila o columna completa)
+  // null   -> único panel visible o ya ocupa todo ese borde
   function paneMoveMode(pane, dir) {
-    if (findNeighborInMap(pane, treePaneMap(), dir)) return 'swap';
+    if (treePaneMap().size <= 1) return null;
+    if (findNeighborInMap(pane, treePaneMap(), dir)) return 'fit';
     return isPaneDockedAtEdge(pane, dir) ? null : 'edge';
   }
 
-  function swapTreeLeaves(a, b) {
-    const pa = document.createElement('span');
-    const pb = document.createElement('span');
-    a.el.replaceWith(pa);
-    b.el.replaceWith(pb);
-    pa.replaceWith(b.el);
-    pb.replaceWith(a.el);
-    const parA = findParentBranch(termRootTree, a);
-    const parB = findParentBranch(termRootTree, b);
-    if (parA && parA === parB) {
-      const t = parA.first;
-      parA.first = parA.second;
-      parA.second = t;
-    } else {
-      if (parA) {
-        if (parA.first === a) parA.first = b;
-        else parA.second = b;
-      }
-      if (parB) {
-        if (parB.first === b) parB.first = a;
-        else parB.second = a;
+  function countSameAxisSpan(node, axisDir) {
+    if (!node || node.type !== 'split' || node.direction !== axisDir) return 1;
+    return countSameAxisSpan(node.first, axisDir) + countSameAxisSpan(node.second, axisDir);
+  }
+
+  function rebalanceContiguousAxis(node, axisDir) {
+    if (!node || node.type !== 'split' || node.direction !== axisDir) return;
+    const w1 = countSameAxisSpan(node.first, axisDir);
+    const w2 = countSameAxisSpan(node.second, axisDir);
+    const total = w1 + w2;
+    if (total > 0) {
+      node.ratio = Math.max(0.15, Math.min(0.85, w1 / total));
+      applyBranchSizes(node);
+    }
+    rebalanceContiguousAxis(node.first, axisDir);
+    rebalanceContiguousAxis(node.second, axisDir);
+  }
+
+  function findAxisChainRoot(root, targetNode, axisDir) {
+    let cur = targetNode;
+    while (cur) {
+      const par = findParentBranch(root, cur);
+      if (par && par.direction === axisDir) {
+        cur = par;
+      } else {
+        break;
       }
     }
-    // El tamaño pertenece a la posición (ratio de la rama), no al panel.
-    if (parA) applyBranchSizes(parA);
-    if (parB && parB !== parA) applyBranchSizes(parB);
+    return cur;
+  }
+
+  function rebalanceAroundNode(node) {
+    if (!termRootTree || !node) return;
+    if (node.type === 'split') {
+      const chainRoot = findAxisChainRoot(termRootTree, node, node.direction);
+      rebalanceContiguousAxis(chainRoot, node.direction);
+      return;
+    }
+    const par = findParentBranch(termRootTree, node);
+    if (par) {
+      const chainRoot = findAxisChainRoot(termRootTree, par, par.direction);
+      rebalanceContiguousAxis(chainRoot, par.direction);
+    }
+  }
+
+  function insertPaneAroundTarget(targetPane, movingPane, splitDir, paneFirst) {
+    movingPane.el.style.flex = '1 1 100%';
+    const placeholder = document.createElement('span');
+    targetPane.el.replaceWith(placeholder);
+    const firstNode = paneFirst ? movingPane : targetPane;
+    const secondNode = paneFirst ? targetPane : movingPane;
+    const branch = buildSplitBranch(firstNode, secondNode, splitDir, 0.5);
+    placeholder.replaceWith(branch.el);
+    termRootTree = replaceTreeNode(termRootTree, targetPane.id, branch);
+    const tab = getActiveWorkspaceTab();
+    if (tab) tab.rootTree = termRootTree;
+    rebalanceAroundNode(branch);
+  }
+
+  function movePaneIntoNeighborDirection(pane, neighbor, dir, srcRect) {
+    const surviving = detachPaneFromTermTree(pane);
+    if (surviving) {
+      rebalanceAroundNode(surviving);
+    }
+    if (!termRootTree) {
+      termRootTree = pane;
+      termZoneEl.appendChild(pane.el);
+      pane.el.style.flex = '1 1 100%';
+      const tab = getActiveWorkspaceTab();
+      if (tab) tab.rootTree = termRootTree;
+      return;
+    }
+
+    // Caso 2 paneles totales: al desprender `pane`, `neighbor` queda como única raíz -> colocar `pane` en el lado `dir`.
+    if (termRootTree === neighbor) {
+      const splitDir = dir === 'left' || dir === 'right' ? 'vertical' : 'horizontal';
+      const paneFirst = dir === 'left' || dir === 'up';
+      insertPaneAroundTarget(neighbor, pane, splitDir, paneFirst);
+      return;
+    }
+
+    // Caso 3+ paneles: medir la nueva geometría de `neighbor` tras liberar el hueco anterior y ajustar la división
+    // para aprovechar la dimensión más amplia sin intercambiar posiciones con `neighbor`.
+    const nRect = neighbor.el.getBoundingClientRect();
+    const srcCx = (srcRect.left + srcRect.right) / 2;
+    const srcCy = (srcRect.top + srcRect.bottom) / 2;
+    const nCx = (nRect.left + nRect.right) / 2;
+    const nCy = (nRect.top + nRect.bottom) / 2;
+
+    let splitDir;
+    let paneFirst;
+
+    if (dir === 'left' || dir === 'right') {
+      // Si el vecino ahora es mucho más ancho que alto (p.ej. fila ancha), cabe lado a lado;
+      // si es columna vertical o cuadrada, apilar arriba/abajo dentro de esa columna.
+      if (nRect.width >= nRect.height * 1.25) {
+        splitDir = 'vertical';
+        paneFirst = dir === 'left';
+      } else {
+        splitDir = 'horizontal';
+        paneFirst = Math.abs(srcCy - nCy) > 16 ? srcCy < nCy : false;
+      }
+    } else {
+      // Movimiento arriba/abajo: si el vecino es fila ancha, acomodar lado a lado respetando izq/der;
+      // si es columna alta, apilar en la dirección solicitada.
+      if (nRect.width >= nRect.height * 1.15) {
+        splitDir = 'vertical';
+        paneFirst = Math.abs(srcCx - nCx) > 16 ? srcCx < nCx : false;
+      } else {
+        splitDir = 'horizontal';
+        paneFirst = dir === 'up';
+      }
+    }
+
+    insertPaneAroundTarget(neighbor, pane, splitDir, paneFirst);
   }
 
   function movePaneToZoneEdge(pane, dir) {
-    detachPaneFromTermTree(pane);
+    const surviving = detachPaneFromTermTree(pane);
+    if (surviving) {
+      rebalanceAroundNode(surviving);
+    }
     const root = termRootTree;
     if (!root) {
       termRootTree = pane;
       termZoneEl.appendChild(pane.el);
       pane.el.style.flex = '1 1 100%';
+      const tab = getActiveWorkspaceTab();
+      if (tab) tab.rootTree = termRootTree;
       return;
     }
+    pane.el.style.flex = '1 1 100%';
     const direction = dir === 'left' || dir === 'right' ? 'vertical' : 'horizontal';
     const paneFirst = dir === 'left' || dir === 'up';
     const holder = document.createElement('span');
@@ -8632,11 +8781,14 @@
       paneFirst ? pane : root,
       paneFirst ? root : pane,
       direction,
-      paneFirst ? 0.4 : 0.6
+      0.5
     );
     holder.replaceWith(branch.el);
     branch.el.style.flex = '1 1 100%';
     termRootTree = branch;
+    const tab = getActiveWorkspaceTab();
+    if (tab) tab.rootTree = termRootTree;
+    rebalanceContiguousAxis(branch, direction);
   }
 
   function movePaneInTree(paneId, dir) {
@@ -8648,9 +8800,14 @@
     }
     const mode = paneMoveMode(pane, dir);
     if (!mode) return;
+    const srcRect = pane.el.getBoundingClientRect();
+    const neighbor = mode === 'fit' ? findNeighborInMap(pane, treePaneMap(), dir) : null;
     const scrollTop = pane.kind === 'markdown' ? pane.scroller.scrollTop : 0;
-    if (mode === 'swap') swapTreeLeaves(pane, findNeighborInMap(pane, treePaneMap(), dir));
-    else movePaneToZoneEdge(pane, dir);
+    if (neighbor) {
+      movePaneIntoNeighborDirection(pane, neighbor, dir, srcRect);
+    } else {
+      movePaneToZoneEdge(pane, dir);
+    }
     requestAnimationFrame(() => {
       fitAllTerminals(false, { repaint: true });
       if (pane.kind === 'markdown') pane.scroller.scrollTop = scrollTop;
@@ -8658,7 +8815,7 @@
     setTimeout(() => fitAllTerminals(false, { repaint: true }), 90);
     setFocusZone(pane.kind === 'markdown' ? 'markdown' : 'terminal', pane.id, false);
     scheduleSaveWorkspaceState();
-    showToast(mode === 'swap' ? 'Panel intercambiado' : 'Panel acoplado al borde');
+    showToast(mode === 'fit' ? 'Panel movido y ajustado' : 'Panel acoplado al borde');
   }
 
   // Atajo de teclado: mueve el panel con foco (terminal o markdown) en esa dirección.
@@ -8699,8 +8856,8 @@
       b.disabled = !mode;
       b.title = !mode
         ? 'Ya ocupa ese borde'
-        : mode === 'swap'
-          ? 'Intercambiar con el panel vecino'
+        : mode === 'fit'
+          ? 'Mover y ajustar hacia esa dirección'
           : 'Acoplar al borde de la zona';
       b.innerHTML = `<span class="mdv-move-arrow">${arrow}</span><span>${label}</span>`;
       pop.appendChild(b);
@@ -10244,6 +10401,731 @@
       pollNowPlaying();
     }
   });
+
+  // =========================================================================
+  // OPTIONAL BOTTOM-RIGHT RESIZABLE MINI BROWSER & YOUTUBE FULL-BLEED VIEWER
+  // =========================================================================
+  function parseYouTubeStartSeconds(rawVal) {
+    const s = String(rawVal || '').trim().toLowerCase();
+    if (!s) return 0;
+    if (/^\d+$/.test(s)) return Number(s);
+    let total = 0;
+    const h = s.match(/(\d+)h/);
+    const m = s.match(/(\d+)m/);
+    const sec = s.match(/(\d+)s/);
+    if (h) total += Number(h[1]) * 3600;
+    if (m) total += Number(m[1]) * 60;
+    if (sec) total += Number(sec[1]);
+    return total;
+  }
+
+  function looksLikeDirectWebUrlOrHost(raw) {
+    const s = String(raw || '').trim();
+    if (!s || /\s/.test(s)) return false;
+    if (/^https?:\/\//i.test(s)) return true;
+    if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i.test(s)) return true;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:\/|$)/.test(s)) return true;
+    return /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/.*)?$/i.test(s);
+  }
+
+  function resolveMiniBrowserTarget(rawInput, { autoplay = true } = {}) {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) {
+      return {
+        kind: 'home',
+        raw: '',
+        label: 'YouTube / Mini Web',
+        embedUrl: '',
+        externalUrl: 'https://www.youtube.com',
+        isMediaEmbed: false
+      };
+    }
+
+    if (/^yt:\s*/i.test(trimmed)) {
+      const q = trimmed.replace(/^yt:\s*/i, '').trim();
+      return {
+        kind: q ? 'yt_search' : 'home',
+        raw: trimmed,
+        query: q,
+        label: q ? `YouTube: ${q}` : 'YouTube',
+        embedUrl: '',
+        externalUrl: q
+          ? `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`
+          : 'https://www.youtube.com',
+        isMediaEmbed: false
+      };
+    }
+
+    if (looksLikeDirectWebUrlOrHost(trimmed)) {
+      const normalizedUrl = /^https?:\/\//i.test(trimmed)
+        ? trimmed
+        : /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\d{1,3}(?:\.\d{1,3}){3})/i.test(trimmed)
+          ? `http://${trimmed}`
+          : `https://${trimmed}`;
+
+      try {
+        const u = new URL(normalizedUrl);
+        const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+        const ap = autoplay ? '1' : '0';
+
+        // 1. YouTube & youtu.be -> full-viewport embed player
+        if (
+          host === 'youtube.com' ||
+          host === 'm.youtube.com' ||
+          host === 'music.youtube.com' ||
+          host === 'youtube-nocookie.com' ||
+          host === 'youtu.be'
+        ) {
+          let videoId = '';
+          let listId = u.searchParams.get('list') || '';
+          const startSec =
+            parseYouTubeStartSeconds(u.searchParams.get('t')) ||
+            parseYouTubeStartSeconds(u.searchParams.get('start'));
+
+          if (host === 'youtu.be') {
+            videoId = u.pathname.split('/').filter(Boolean)[0] || '';
+          } else if (u.pathname === '/watch') {
+            videoId = u.searchParams.get('v') || '';
+          } else if (u.pathname === '/results' && u.searchParams.get('search_query')) {
+            const sq = u.searchParams.get('search_query').trim();
+            return {
+              kind: 'yt_search',
+              raw: trimmed,
+              query: sq,
+              label: `YouTube: ${sq}`,
+              embedUrl: '',
+              externalUrl: u.toString(),
+              isMediaEmbed: false
+            };
+          } else {
+            const segs = u.pathname.split('/').filter(Boolean);
+            if (
+              segs.length >= 2 &&
+              ['embed', 'shorts', 'live', 'v'].includes(segs[0].toLowerCase())
+            ) {
+              videoId = segs[1];
+            }
+          }
+
+          if (videoId && /^[A-Za-z0-9_-]{6,20}$/.test(videoId)) {
+            const params = new URLSearchParams({
+              autoplay: ap,
+              playsinline: '1',
+              rel: '0'
+            });
+            if (startSec > 0) params.set('start', String(startSec));
+            if (listId) params.set('list', listId);
+            return {
+              kind: 'embed',
+              provider: 'youtube',
+              videoId,
+              raw: trimmed,
+              label: `YouTube · ${videoId}`,
+              embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?${params.toString()}`,
+              externalUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}${listId ? `&list=${encodeURIComponent(listId)}` : ''}`,
+              isMediaEmbed: true
+            };
+          }
+
+          if (listId && /^[A-Za-z0-9_-]{6,64}$/.test(listId)) {
+            const params = new URLSearchParams({
+              list: listId,
+              autoplay: ap,
+              playsinline: '1',
+              rel: '0'
+            });
+            return {
+              kind: 'embed',
+              provider: 'youtube-playlist',
+              raw: trimmed,
+              label: `Playlist · ${listId.slice(0, 12)}`,
+              embedUrl: `https://www.youtube.com/embed/videoseries?${params.toString()}`,
+              externalUrl: `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`,
+              isMediaEmbed: true
+            };
+          }
+
+          // Bare youtube.com homepage cannot be framed due to X-Frame-Options -> open built-in YouTube search home
+          if (u.pathname === '/' || u.pathname === '') {
+            return {
+              kind: 'home',
+              raw: '',
+              label: 'YouTube',
+              embedUrl: '',
+              externalUrl: 'https://www.youtube.com',
+              isMediaEmbed: false
+            };
+          }
+        }
+
+        // 2. Twitch channel -> full-viewport Twitch player
+        if (host === 'twitch.tv' || host === 'm.twitch.tv') {
+          const segs = u.pathname.split('/').filter(Boolean);
+          if (segs.length === 1 && /^[A-Za-z0-9_]{2,30}$/.test(segs[0])) {
+            const parentHost = location.hostname || '127.0.0.1';
+            return {
+              kind: 'embed',
+              provider: 'twitch',
+              raw: trimmed,
+              label: `Twitch · ${segs[0]}`,
+              embedUrl: `https://player.twitch.tv/?channel=${encodeURIComponent(segs[0])}&parent=${encodeURIComponent(parentHost)}&autoplay=${autoplay ? 'true' : 'false'}`,
+              externalUrl: u.toString(),
+              isMediaEmbed: true
+            };
+          }
+        }
+
+        // 3. Vimeo video -> full-viewport Vimeo player
+        if (host === 'vimeo.com') {
+          const segs = u.pathname.split('/').filter(Boolean);
+          if (segs.length === 1 && /^\d+$/.test(segs[0])) {
+            return {
+              kind: 'embed',
+              provider: 'vimeo',
+              raw: trimmed,
+              label: `Vimeo · ${segs[0]}`,
+              embedUrl: `https://player.vimeo.com/video/${segs[0]}?autoplay=${ap}`,
+              externalUrl: u.toString(),
+              isMediaEmbed: true
+            };
+          }
+        }
+
+        // 4. Loom share -> full-viewport Loom embed
+        if (host === 'loom.com') {
+          const segs = u.pathname.split('/').filter(Boolean);
+          if (segs.length >= 2 && segs[0] === 'share' && /^[A-Za-z0-9]+$/.test(segs[1])) {
+            return {
+              kind: 'embed',
+              provider: 'loom',
+              raw: trimmed,
+              label: `Loom · ${segs[1].slice(0, 8)}`,
+              embedUrl: `https://www.loom.com/embed/${segs[1]}`,
+              externalUrl: u.toString(),
+              isMediaEmbed: true
+            };
+          }
+        }
+
+        return {
+          kind: 'url',
+          raw: u.toString(),
+          label: u.host + (u.pathname && u.pathname !== '/' ? u.pathname : ''),
+          embedUrl: u.toString(),
+          externalUrl: u.toString(),
+          isMediaEmbed: false
+        };
+      } catch {}
+    }
+
+    // Otherwise treat free text as an instant YouTube search query
+    return {
+      kind: 'yt_search',
+      raw: trimmed,
+      query: trimmed,
+      label: `YouTube: ${trimmed}`,
+      embedUrl: '',
+      externalUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}`,
+      isMediaEmbed: false
+    };
+  }
+
+  const mbState = {
+    enabled: (() => {
+      const saved = localStorage.getItem('mdv-mini-browser');
+      if (saved === '1') return true;
+      if (saved === '0') return false;
+      return Boolean(initCfg.defaultMiniBrowser);
+    })(),
+    minimized: false,
+    fullscreen: false,
+    borderlessPref: localStorage.getItem('mdv-mb-borderless') || 'auto', // 'auto' | '1' | '0'
+    width: (() => {
+      try {
+        const s = JSON.parse(localStorage.getItem('mdv-mb-size') || 'null');
+        return Number.isFinite(s?.w) ? Math.max(260, Math.min(1200, s.w)) : 420;
+      } catch {
+        return 420;
+      }
+    })(),
+    height: (() => {
+      try {
+        const s = JSON.parse(localStorage.getItem('mdv-mb-size') || 'null');
+        return Number.isFinite(s?.h) ? Math.max(165, Math.min(900, s.h)) : 268;
+      } catch {
+        return 268;
+      }
+    })(),
+    currentInput: localStorage.getItem('mdv-mb-last-input') || '',
+    currentLabel: localStorage.getItem('mdv-mb-last-label') || 'Mini navegador',
+    currentTarget: null,
+    ytQuery: '',
+    ytLoading: false,
+    ytResults: [],
+    ytError: '',
+    recents: (() => {
+      try {
+        const arr = JSON.parse(localStorage.getItem('mdv-mb-recents') || '[]');
+        return Array.isArray(arr) ? arr.slice(0, 8) : [];
+      } catch {
+        return [];
+      }
+    })(),
+    bootedFrameOnce: false
+  };
+
+  function isMiniBrowserEffectivelyBorderless() {
+    const isEmbedOrFrame = Boolean(
+      mbState.currentTarget &&
+        (mbState.currentTarget.kind === 'embed' || mbState.currentTarget.kind === 'url')
+    );
+    if (!isEmbedOrFrame) return false;
+    if (mbState.borderlessPref === '1') return true;
+    if (mbState.borderlessPref === '0') return false;
+    return Boolean(mbState.currentTarget?.isMediaEmbed);
+  }
+
+  function applyMiniBrowserGeometry() {
+    if (!miniBrowserEl) return;
+    const maxW = Math.max(280, window.innerWidth - 32);
+    const maxH = Math.max(180, window.innerHeight - 86);
+    const w = Math.max(260, Math.min(maxW, Math.round(mbState.width)));
+    const h = Math.max(160, Math.min(maxH, Math.round(mbState.height)));
+    miniBrowserEl.style.width = `${w}px`;
+    miniBrowserEl.style.height = `${h}px`;
+  }
+
+  function recordMiniBrowserRecent(inputStr, labelStr) {
+    const cleanInput = String(inputStr || '').trim();
+    if (!cleanInput) return;
+    const label = String(labelStr || cleanInput).trim();
+    mbState.recents = [
+      { input: cleanInput, label },
+      ...mbState.recents.filter((r) => r?.input !== cleanInput)
+    ].slice(0, 6);
+    try {
+      localStorage.setItem('mdv-mb-recents', JSON.stringify(mbState.recents));
+    } catch {}
+  }
+
+  function renderMiniBrowserHomeDom() {
+    if (!mbHomeViewEl) return;
+    const parts = [];
+    if (mbState.ytLoading) {
+      parts.push(
+        `<div class="mdv-mb-home-hint">Buscando <strong>${escapeHtmlText(mbState.ytQuery)}</strong> en YouTube...</div>`
+      );
+    } else if (mbState.ytQuery) {
+      if (mbState.ytResults.length > 0) {
+        parts.push(
+          `<div class="mdv-mb-home-section-title">Resultados en YouTube · ${escapeHtmlText(mbState.ytQuery)}</div>`
+        );
+        parts.push(`<div class="mdv-mb-yt-grid">`);
+        for (const item of mbState.ytResults) {
+          const sub = [item.channel, item.views].filter(Boolean).join(' · ');
+          parts.push(`
+            <button type="button" class="mdv-mb-yt-card" data-mb-play-vid="${escapeHtmlAttr(item.videoId)}" data-mb-vid-title="${escapeHtmlAttr(item.title)}">
+              <div class="mdv-mb-yt-thumb-wrap">
+                <img class="mdv-mb-yt-thumb" src="${escapeHtmlAttr(item.thumbnail)}" alt="" loading="lazy" />
+                <span class="mdv-mb-yt-dur">${escapeHtmlText(item.duration || '')}</span>
+              </div>
+              <div class="mdv-mb-yt-info">
+                <div class="mdv-mb-yt-title">${escapeHtmlText(item.title)}</div>
+                ${sub ? `<div class="mdv-mb-yt-meta">${escapeHtmlText(sub)}</div>` : ''}
+              </div>
+            </button>`);
+        }
+        parts.push(`</div>`);
+      } else {
+        const ytExt = `https://www.youtube.com/results?search_query=${encodeURIComponent(mbState.ytQuery)}`;
+        parts.push(`
+          <div class="mdv-mb-home-hint">${escapeHtmlText(mbState.ytError || 'Sin resultados directos. Puedes abrir la búsqueda en el navegador o pegar el enlace del video arriba.')}</div>
+          <div><button type="button" class="mdv-pane-btn" data-mb-ext-url="${escapeHtmlAttr(ytExt)}">Abrir búsqueda en YouTube ↗</button></div>`);
+      }
+    } else {
+      parts.push(
+        `<div class="mdv-mb-home-hint">Escribe arriba para <strong>buscar videos en YouTube</strong> (se reproducen a ventana completa sin bordes) o pega cualquier URL (<code>youtu.be/...</code>, <code>localhost:3000</code>, documentación, etc.).</div>`
+      );
+    }
+
+    if (mbState.recents.length > 0 && !mbState.ytLoading) {
+      parts.push(`<div class="mdv-mb-home-section-title">Recientes</div>`);
+      for (const rec of mbState.recents) {
+        if (!rec?.input) continue;
+        parts.push(`
+          <div class="mdv-mb-recent-row">
+            <button type="button" class="mdv-mb-recent-btn" data-mb-open-recent="${escapeHtmlAttr(rec.input)}" data-mb-recent-label="${escapeHtmlAttr(rec.label || rec.input)}" title="${escapeHtmlAttr(rec.input)}">${escapeHtmlText(rec.label || rec.input)}</button>
+            <button type="button" class="mdv-mb-recent-del" data-mb-del-recent="${escapeHtmlAttr(rec.input)}" title="Quitar de recientes">✕</button>
+          </div>`);
+      }
+    }
+
+    mbHomeViewEl.innerHTML = parts.join('');
+  }
+
+  function syncMiniBrowserUi() {
+    const enabled = mbState.enabled;
+    if (btnToggleMiniBrowser) {
+      btnToggleMiniBrowser.setAttribute('aria-checked', enabled ? 'true' : 'false');
+    }
+    if (miniBrowserPillEl) {
+      miniBrowserPillEl.textContent = enabled ? 'On' : 'Off';
+      miniBrowserPillEl.classList.toggle('is-on', enabled);
+    }
+    if (!miniBrowserEl) return;
+
+    if (!enabled) {
+      miniBrowserEl.hidden = true;
+      miniBrowserEl.classList.remove('is-minimized', 'is-fullscreen', 'is-borderless');
+      if (mbRestorePillBtn) mbRestorePillBtn.hidden = true;
+      if (mbFrameEl && mbFrameEl.getAttribute('src')) {
+        mbFrameEl.setAttribute('src', 'about:blank');
+      }
+      mbState.bootedFrameOnce = false;
+      return;
+    }
+
+    miniBrowserEl.hidden = false;
+    applyMiniBrowserGeometry();
+    const borderless = isMiniBrowserEffectivelyBorderless();
+    miniBrowserEl.classList.toggle('is-minimized', mbState.minimized);
+    miniBrowserEl.classList.toggle('is-fullscreen', mbState.fullscreen && !mbState.minimized);
+    miniBrowserEl.classList.toggle('is-borderless', borderless);
+
+    if (mbBorderlessBtn) {
+      mbBorderlessBtn.classList.toggle('is-active', borderless);
+    }
+    if (mbFullBtn) {
+      mbFullBtn.classList.toggle('is-active', mbState.fullscreen);
+      mbFullBtn.textContent = mbState.fullscreen ? '❐' : '⤢';
+    }
+    if (mbRestorePillBtn) {
+      mbRestorePillBtn.hidden = !mbState.minimized;
+    }
+    if (mbRestoreLabelEl) {
+      mbRestoreLabelEl.textContent = mbState.currentLabel || 'Mini navegador';
+    }
+  }
+
+  async function runMiniBrowserYtSearch(query) {
+    const cleanQ = String(query || '').trim();
+    if (!cleanQ) return;
+    mbState.ytQuery = cleanQ;
+    mbState.ytLoading = true;
+    mbState.ytError = '';
+    mbState.currentTarget = {
+      kind: 'yt_search',
+      query: cleanQ,
+      externalUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(cleanQ)}`,
+      isMediaEmbed: false
+    };
+    if (mbFrameEl) {
+      mbFrameEl.hidden = true;
+      mbFrameEl.setAttribute('src', 'about:blank');
+    }
+    if (mbHomeViewEl) mbHomeViewEl.hidden = false;
+    syncMiniBrowserUi();
+    renderMiniBrowserHomeDom();
+
+    try {
+      const res = await fetch(`/api/mini-browser/yt-search?q=${encodeURIComponent(cleanQ)}`, {
+        cache: 'no-store'
+      });
+      const data = await res.json().catch(() => ({}));
+      mbState.ytResults = Array.isArray(data?.results) ? data.results : [];
+      if (!res.ok || data?.ok === false) {
+        mbState.ytError = data?.error || 'No se pudo buscar en YouTube.';
+      }
+    } catch {
+      mbState.ytResults = [];
+      mbState.ytError = 'Error de red al consultar YouTube.';
+    } finally {
+      mbState.ytLoading = false;
+      renderMiniBrowserHomeDom();
+    }
+  }
+
+  function navigateMiniBrowser(rawInput, { autoplay = true, customLabel = '' } = {}) {
+    const target = resolveMiniBrowserTarget(rawInput, { autoplay });
+    mbState.currentTarget = target;
+    mbState.currentInput = String(rawInput || '').trim();
+    if (mbInputEl && document.activeElement !== mbInputEl) {
+      mbInputEl.value = mbState.currentInput;
+    }
+
+    if (target.kind === 'home') {
+      mbState.ytQuery = '';
+      mbState.ytResults = [];
+      mbState.ytLoading = false;
+      mbState.currentLabel = 'Mini navegador';
+      if (mbFrameEl) {
+        mbFrameEl.hidden = true;
+        mbFrameEl.setAttribute('src', 'about:blank');
+      }
+      if (mbHomeViewEl) mbHomeViewEl.hidden = false;
+      renderMiniBrowserHomeDom();
+      syncMiniBrowserUi();
+      return;
+    }
+
+    if (target.kind === 'yt_search') {
+      mbState.currentLabel = customLabel || target.label || 'YouTube';
+      runMiniBrowserYtSearch(target.query);
+      return;
+    }
+
+    mbState.currentLabel = customLabel || target.label || 'Mini navegador';
+    try {
+      localStorage.setItem('mdv-mb-last-input', mbState.currentInput);
+      localStorage.setItem('mdv-mb-last-label', mbState.currentLabel);
+    } catch {}
+    recordMiniBrowserRecent(mbState.currentInput, mbState.currentLabel);
+
+    if (mbHomeViewEl) mbHomeViewEl.hidden = true;
+    if (mbFrameEl) {
+      mbFrameEl.hidden = false;
+      if (mbFrameEl.getAttribute('src') !== target.embedUrl) {
+        mbFrameEl.setAttribute('src', target.embedUrl);
+      }
+    }
+    mbState.bootedFrameOnce = true;
+    syncMiniBrowserUi();
+  }
+
+  function setMiniBrowserFullscreen(nextFs) {
+    const want = Boolean(nextFs);
+    if (mbState.fullscreen === want) return;
+    mbState.fullscreen = want;
+    if (!want && document.fullscreenElement) {
+      document.exitFullscreen?.().catch?.(() => {});
+    }
+    postNativeWin(want ? 'fullscreen:1' : 'fullscreen:0');
+    syncMiniBrowserUi();
+  }
+
+  function setMiniBrowserEnabled(nextEnabled, { announce = true } = {}) {
+    mbState.enabled = Boolean(nextEnabled);
+    if (!mbState.enabled && mbState.fullscreen) {
+      setMiniBrowserFullscreen(false);
+    }
+    mbState.minimized = false;
+    localStorage.setItem('mdv-mini-browser', mbState.enabled ? '1' : '0');
+    if (mbState.enabled && !mbState.bootedFrameOnce) {
+      if (mbState.currentInput) {
+        navigateMiniBrowser(mbState.currentInput, {
+          autoplay: false,
+          customLabel: mbState.currentLabel
+        });
+      } else {
+        navigateMiniBrowser('', { autoplay: false });
+      }
+    } else {
+      syncMiniBrowserUi();
+    }
+    if (announce) {
+      savePrefs({ mini_browser: mbState.enabled });
+      showToast(
+        mbState.enabled
+          ? 'Mini navegador activado'
+          : 'Mini navegador cerrado (actívalo en ⚙)'
+      );
+    }
+  }
+
+  document.addEventListener('fullscreenchange', () => {
+    const hasDomFs = Boolean(document.fullscreenElement);
+    postNativeWin(hasDomFs || mbState.fullscreen ? 'fullscreen:1' : 'fullscreen:0');
+  });
+
+  btnToggleMiniBrowser?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMiniBrowserEnabled(!mbState.enabled, { announce: true });
+  });
+
+  mbFormEl?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = (mbInputEl?.value || '').trim();
+    navigateMiniBrowser(val, { autoplay: true });
+    mbInputEl?.blur();
+  });
+
+  mbHomeBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (mbInputEl) mbInputEl.value = '';
+    navigateMiniBrowser('', { autoplay: false });
+    requestAnimationFrame(() => mbInputEl?.focus());
+  });
+
+  mbBorderlessBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    const next = !isMiniBrowserEffectivelyBorderless();
+    mbState.borderlessPref = next ? '1' : '0';
+    localStorage.setItem('mdv-mb-borderless', mbState.borderlessPref);
+    syncMiniBrowserUi();
+    showToast(next ? 'Mini navegador: modo sin bordes' : 'Mini navegador: barra fija');
+  });
+
+  mbReloadBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (mbState.currentTarget?.kind === 'yt_search') {
+      runMiniBrowserYtSearch(mbState.currentTarget.query);
+    } else if (mbState.currentTarget?.embedUrl && mbFrameEl) {
+      const url = mbState.currentTarget.embedUrl;
+      mbFrameEl.setAttribute('src', 'about:blank');
+      requestAnimationFrame(() => mbFrameEl.setAttribute('src', url));
+    }
+  });
+
+  mbExtBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    const ext = mbState.currentTarget?.externalUrl || 'https://www.youtube.com';
+    openExternalUrl(ext);
+  });
+
+  mbFullBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    setMiniBrowserFullscreen(!mbState.fullscreen);
+  });
+
+  mbMinBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (mbState.fullscreen) setMiniBrowserFullscreen(false);
+    mbState.minimized = true;
+    syncMiniBrowserUi();
+    if (focusZone === 'terminal') {
+      requestAnimationFrame(() => activeTermPane()?.term?.focus?.());
+    }
+  });
+
+  mbRestorePillBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    mbState.minimized = false;
+    syncMiniBrowserUi();
+  });
+
+  mbCloseBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    setMiniBrowserEnabled(false, { announce: true });
+    if (focusZone === 'terminal') {
+      requestAnimationFrame(() => activeTermPane()?.term?.focus?.());
+    }
+  });
+
+  mbHomeViewEl?.addEventListener('click', (e) => {
+    const vidBtn = e.target.closest('[data-mb-play-vid]');
+    if (vidBtn) {
+      const vid = vidBtn.getAttribute('data-mb-play-vid');
+      const vTitle = vidBtn.getAttribute('data-mb-vid-title') || '';
+      if (vid) {
+        const ytUrl = `https://youtu.be/${vid}`;
+        if (mbInputEl) mbInputEl.value = ytUrl;
+        navigateMiniBrowser(ytUrl, { autoplay: true, customLabel: vTitle || `YouTube · ${vid}` });
+      }
+      return;
+    }
+    const recBtn = e.target.closest('[data-mb-open-recent]');
+    if (recBtn) {
+      const inp = recBtn.getAttribute('data-mb-open-recent') || '';
+      const lbl = recBtn.getAttribute('data-mb-recent-label') || '';
+      if (mbInputEl) mbInputEl.value = inp;
+      navigateMiniBrowser(inp, { autoplay: true, customLabel: lbl });
+      return;
+    }
+    const delBtn = e.target.closest('[data-mb-del-recent]');
+    if (delBtn) {
+      e.stopPropagation();
+      const inp = delBtn.getAttribute('data-mb-del-recent') || '';
+      mbState.recents = mbState.recents.filter((r) => r?.input !== inp);
+      try {
+        localStorage.setItem('mdv-mb-recents', JSON.stringify(mbState.recents));
+      } catch {}
+      renderMiniBrowserHomeDom();
+      return;
+    }
+    const extBtn = e.target.closest('[data-mb-ext-url]');
+    if (extBtn) {
+      const u = extBtn.getAttribute('data-mb-ext-url');
+      if (u) openExternalUrl(u);
+    }
+  });
+
+  miniBrowserEl?.querySelectorAll('[data-mb-resize]').forEach((handleEl) => {
+    handleEl.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const topBarOffset = isMiniBrowserEffectivelyBorderless() ? 0 : 31;
+      mbState.height = Math.round((mbState.width * 9) / 16) + topBarOffset;
+      applyMiniBrowserGeometry();
+      try {
+        localStorage.setItem(
+          'mdv-mb-size',
+          JSON.stringify({ w: Math.round(mbState.width), h: Math.round(mbState.height) })
+        );
+      } catch {}
+      showToast('Mini navegador: proporción 16:9');
+    });
+
+    handleEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || mbState.fullscreen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const mode = handleEl.getAttribute('data-mb-resize') || 'nw';
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = miniBrowserEl.getBoundingClientRect();
+      const startW = rect.width;
+      const startH = rect.height;
+      miniBrowserEl.classList.add('is-resizing');
+
+      const onMove = (mv) => {
+        const maxW = Math.max(280, window.innerWidth - 32);
+        const maxH = Math.max(180, window.innerHeight - 86);
+        if (mode === 'nw' || mode === 'w') {
+          mbState.width = Math.max(260, Math.min(maxW, startW + (startX - mv.clientX)));
+        }
+        if (mode === 'nw' || mode === 'n') {
+          mbState.height = Math.max(160, Math.min(maxH, startH + (startY - mv.clientY)));
+        }
+        applyMiniBrowserGeometry();
+      };
+
+      const onUp = () => {
+        miniBrowserEl.classList.remove('is-resizing');
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onUp, true);
+        try {
+          localStorage.setItem(
+            'mdv-mb-size',
+            JSON.stringify({ w: Math.round(mbState.width), h: Math.round(mbState.height) })
+          );
+        } catch {}
+      };
+
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('pointercancel', onUp, true);
+    });
+  });
+
+  window.addEventListener('resize', () => {
+    if (mbState.enabled && !mbState.fullscreen && !mbState.minimized) {
+      applyMiniBrowserGeometry();
+    }
+  });
+
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key === 'Escape' && mbState.enabled && mbState.fullscreen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setMiniBrowserFullscreen(false);
+      }
+    },
+    true
+  );
   let savedTreeFragment = null;
   let treeSearchTimer = null;
   let treeSearchAbort = null;
@@ -10782,7 +11664,7 @@
           <div class="mdv-help-section">
             <h4>Terminales y Pestañas (macOS ⌘)</h4>
             <div class="mdv-help-row"><span>Nueva pestaña · Cambiar pestaña</span><span><kbd class="mdv-kbd">⌘N</kbd> · <kbd class="mdv-kbd">⌃Tab</kbd> o <kbd class="mdv-kbd">⌘⇧[</kbd>/<kbd class="mdv-kbd">⌘⇧]</kbd></span></div>
-            <div class="mdv-help-row"><span>Inicio / fin de línea en terminal</span><span><kbd class="mdv-kbd">⌘←</kbd> / <kbd class="mdv-kbd">⌘→</kbd></span></div>
+            <div class="mdv-help-row"><span>Inicio / fin de línea · Salto de línea</span><span><kbd class="mdv-kbd">⌘←</kbd>/<kbd class="mdv-kbd">⌘→</kbd> · <kbd class="mdv-kbd">⌥⏎</kbd></span></div>
             <div class="mdv-help-row"><span>Palabra ant./sig. · Borrar línea/pal.</span><span><kbd class="mdv-kbd">⌥←/→</kbd> · <kbd class="mdv-kbd">⌘⌫</kbd>/<kbd class="mdv-kbd">⌥⌫</kbd></span></div>
             <div class="mdv-help-row"><span>Moverse entre paneles y zonas</span><span><kbd class="mdv-kbd">⌘[</kbd>/<kbd class="mdv-kbd">⌘]</kbd> o <kbd class="mdv-kbd">⌘⌥ + Flechas</kbd></span></div>
             <div class="mdv-help-row"><span>Cambiar tab Clickup / Calendar / Mail / GitHub</span><span><kbd class="mdv-kbd">⌘1</kbd> · <kbd class="mdv-kbd">⌘2</kbd> · <kbd class="mdv-kbd">⌘3</kbd> · <kbd class="mdv-kbd">⌘4</kbd></span></div>
@@ -20727,6 +21609,11 @@
   syncMusicWidgetUi();
   if (musicState.enabled) {
     startMusicPolling();
+  }
+  if (mbState.enabled) {
+    setMiniBrowserEnabled(true, { announce: false });
+  } else {
+    syncMiniBrowserUi();
   }
 
   const initialTab = normalizeSideTabName(savedWs?.activeSideTab || localStorage.getItem('mdv-side-tab') || 'clickup');

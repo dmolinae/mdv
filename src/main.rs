@@ -157,6 +157,8 @@ pub(crate) struct UserConfig {
     #[serde(default)]
     pub music_widget: bool,
     #[serde(default)]
+    pub mini_browser: bool,
+    #[serde(default)]
     pub wsl_distro: String,
     #[serde(default)]
     pub last_home: String,
@@ -203,6 +205,7 @@ impl Default for UserConfig {
             font_pt: default_font_pt(),
             term_font: default_term_font(),
             music_widget: false,
+            mini_browser: false,
             wsl_distro: String::new(),
             last_home: String::new(),
             home_suggestion_dismissed: false,
@@ -998,6 +1001,7 @@ fn build_html_shell(
         "defaultFontPt": user_cfg.font_pt,
         "defaultTermFont": user_cfg.term_font,
         "defaultMusicWidget": user_cfg.music_widget,
+        "defaultMiniBrowser": user_cfg.mini_browser,
         "maximized": user_cfg.maximized,
         "savedWorkspaceState": enriched_saved_ws,
         "livePtySessions": live_ptys,
@@ -1069,7 +1073,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.43.0" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.44.1" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1252,6 +1256,11 @@ fn build_html_shell(
           <button type="button" id="mdv-toggle-music-widget" class="mdv-settings-action-btn" role="switch" aria-checked="false" title="Mostrar u ocultar controles de la música actual abajo a la derecha">
             <span>Controles de música</span>
             <span id="mdv-music-toggle-pill" class="mdv-settings-switch-pill">Off</span>
+          </button>
+
+          <button type="button" id="mdv-toggle-mini-browser" class="mdv-settings-action-btn" role="switch" aria-checked="false" title="Mostrar u ocultar mini navegador flotante abajo a la derecha">
+            <span>Mini navegador</span>
+            <span id="mdv-mini-browser-pill" class="mdv-settings-switch-pill">Off</span>
           </button>
 
           <button type="button" id="mdv-check-updates" class="mdv-settings-action-btn" title="Buscar actualizaciones en GitHub Releases">
@@ -1676,8 +1685,45 @@ fn build_html_shell(
       <button type="button" id="mdv-music-hide-btn" class="mdv-music-close-btn" title="Ocultar controles de música (activar en ⚙)" aria-label="Ocultar controles de música">✕</button>
       <div class="mdv-music-progress" aria-hidden="true"><span id="mdv-music-progress-bar"></span></div>
     </section>
+    <button type="button" id="mdv-mb-restore-pill" class="mdv-mb-restore-pill" hidden title="Restaurar mini navegador">
+      <span class="mdv-mb-restore-dot"></span>
+      <span id="mdv-mb-restore-label">Mini navegador</span>
+    </button>
     <span id="mdv-vim-pos" class="mdv-vim-pos">TERM</span>
   </div>
+
+  <section id="mdv-mini-browser" class="mdv-mini-browser" hidden aria-label="Mini navegador flotante">
+    <div class="mdv-mb-resize-handle is-nw" data-mb-resize="nw" title="Arrastra para redimensionar · Doble clic 16:9"></div>
+    <div class="mdv-mb-resize-handle is-n" data-mb-resize="n" title="Arrastra para redimensionar alto"></div>
+    <div class="mdv-mb-resize-handle is-w" data-mb-resize="w" title="Arrastra para redimensionar ancho"></div>
+    <div class="mdv-mb-topbar">
+      <button type="button" id="mdv-mb-home-btn" class="mdv-mb-btn" title="Inicio y búsqueda rápida de YouTube">
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M14.7 4.3a1.9 1.9 0 0 0-1.34-1.35C12.18 2.6 8 2.6 8 2.6s-4.18 0-5.36.35A1.9 1.9 0 0 0 1.3 4.3C1 5.48 1 8 1 8s0 2.52.3 3.7a1.9 1.9 0 0 0 1.34 1.35c1.18.35 5.36.35 5.36.35s4.18 0 5.36-.35a1.9 1.9 0 0 0 1.34-1.35C15 10.52 15 8 15 8s0-2.52-.3-3.7ZM6.55 10.3V5.7L10.6 8l-4.05 2.3Z"/></svg>
+      </button>
+      <form id="mdv-mb-form" class="mdv-mb-form" autocomplete="off">
+        <input id="mdv-mb-input" class="mdv-mb-input" type="text" placeholder="Buscar en YouTube o pegar URL..." spellcheck="false" autocomplete="off" />
+      </form>
+      <button type="button" id="mdv-mb-borderless-btn" class="mdv-mb-btn" title="Modo sin bordes: oculta esta barra al quitar el mouse">▣</button>
+      <button type="button" id="mdv-mb-reload-btn" class="mdv-mb-btn" title="Recargar">↻</button>
+      <button type="button" id="mdv-mb-ext-btn" class="mdv-mb-btn" title="Abrir en navegador externo">↗</button>
+      <button type="button" id="mdv-mb-full-btn" class="mdv-mb-btn" title="Pantalla completa / Restaurar (Esc)">⤢</button>
+      <button type="button" id="mdv-mb-min-btn" class="mdv-mb-btn" title="Minimizar manteniendo reproducción">─</button>
+      <button type="button" id="mdv-mb-close-btn" class="mdv-mb-btn is-close" title="Cerrar mini navegador (activar en ⚙)">✕</button>
+    </div>
+    <div class="mdv-mb-stage">
+      <div id="mdv-mb-home" class="mdv-mb-home"></div>
+      <iframe
+        id="mdv-mb-frame"
+        class="mdv-mb-frame"
+        title="Mini navegador"
+        referrerpolicy="strict-origin-when-cross-origin"
+        allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write"
+        allowfullscreen
+        hidden
+      ></iframe>
+      <div class="mdv-mb-drag-shield" aria-hidden="true"></div>
+    </div>
+  </section>
 
   <div id="mdv-term-park" class="mdv-term-park" aria-hidden="true"></div>
 
@@ -1697,7 +1743,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.43.0"></script>
+  <script src="/assets/app.js?v=2.44.1"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -4789,6 +4835,10 @@ fn main() {
                 post(github::api_github_prepare_context_handler),
             )
             .route("/api/github/task-prs", post(github::api_github_task_prs_handler))
+            .route(
+                "/api/mini-browser/yt-search",
+                get(api_mini_browser_yt_search_handler),
+            )
             .route("/api/update/check", get(updater::api_update_check_handler))
             .route("/api/update/install", post(updater::api_update_install_handler))
             .route("/local-file", get(local_file_handler))
@@ -5058,5 +5108,225 @@ mod md_browse_tests {
         assert!(suggest_default_home_in(&tmp2, "", false, false, Some(&tmp2)).is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extracts_youtube_videos_from_initial_data_json() {
+        let sample_html = r#"<!DOCTYPE html><html><script>var ytInitialData = {"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"jfKfPfyJRdk","title":{"runs":[{"text":"lofi hip hop radio - beats to relax/study to"}]},"ownerText":{"runs":[{"text":"Lofi Girl"}]},"lengthText":{"simpleText":"EN VIVO"},"shortViewCountText":{"simpleText":"24 K espectadores"}}},{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"simpleText":"Video Demo"},"longBylineText":{"runs":[{"text":"Canal Demo"}]},"lengthText":{"simpleText":"3:33"}}}]}}]}}}}};</script></html>"#;
+        let items = super::extract_youtube_videos_from_html(sample_html);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].video_id, "jfKfPfyJRdk");
+        assert_eq!(items[0].title, "lofi hip hop radio - beats to relax/study to");
+        assert_eq!(items[0].channel, "Lofi Girl");
+        assert_eq!(items[0].duration, "EN VIVO");
+        assert_eq!(items[1].video_id, "dQw4w9WgXcQ");
+        assert_eq!(items[1].duration, "3:33");
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct YtSearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct YtSearchItem {
+    video_id: String,
+    title: String,
+    channel: String,
+    duration: String,
+    views: String,
+    thumbnail: String,
+}
+
+fn extract_yt_text_field(val: Option<&serde_json::Value>) -> String {
+    let Some(v) = val else {
+        return String::new();
+    };
+    if let Some(s) = v.get("simpleText").and_then(|x| x.as_str()) {
+        return s.trim().to_string();
+    }
+    if let Some(arr) = v.get("runs").and_then(|x| x.as_array()) {
+        let mut out = String::new();
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                out.push_str(t);
+            }
+        }
+        return out.trim().to_string();
+    }
+    String::new()
+}
+
+fn collect_yt_video_renderers(
+    node: &serde_json::Value,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<YtSearchItem>,
+) {
+    if out.len() >= 16 {
+        return;
+    }
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(vid) = vr
+                    .get("videoId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| s.len() >= 6 && s.len() <= 20)
+                {
+                    if seen.insert(vid.to_string()) {
+                        let title = extract_yt_text_field(vr.get("title"));
+                        if !title.is_empty() {
+                            let mut channel = extract_yt_text_field(vr.get("ownerText"));
+                            if channel.is_empty() {
+                                channel = extract_yt_text_field(vr.get("longBylineText"));
+                            }
+                            let mut duration = extract_yt_text_field(vr.get("lengthText"));
+                            if duration.is_empty() {
+                                duration = "EN VIVO".to_string();
+                            }
+                            let views = extract_yt_text_field(vr.get("shortViewCountText"));
+                            out.push(YtSearchItem {
+                                video_id: vid.to_string(),
+                                title,
+                                channel,
+                                duration,
+                                views,
+                                thumbnail: format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", vid),
+                            });
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if out.len() >= 16 {
+                    break;
+                }
+                collect_yt_video_renderers(child, seen, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for child in arr {
+                if out.len() >= 16 {
+                    break;
+                }
+                collect_yt_video_renderers(child, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_balanced_json_object(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, &b) in bytes[start..].iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[start..=start + idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_youtube_videos_from_html(html: &str) -> Vec<YtSearchItem> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for marker in ["var ytInitialData =", "window[\"ytInitialData\"] =", "ytInitialData ="] {
+        if let Some(pos) = html.find(marker) {
+            let after = &html[pos + marker.len()..];
+            if let Some(json_slice) = extract_balanced_json_object(after) {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_slice) {
+                    collect_yt_video_renderers(&parsed, &mut seen, &mut out);
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn api_mini_browser_yt_search_handler(Query(q): Query<YtSearchQuery>) -> Response {
+    let query = q.q.trim().to_string();
+    if query.is_empty() {
+        return Json(serde_json::json!({ "ok": true, "results": [] })).into_response();
+    }
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}&hl=es&sp=EgIQAQ%253D%253D",
+        urlencoding::encode(&query)
+    );
+    let curl_bin = if cfg!(windows) && Path::new(r"C:\Windows\System32\curl.exe").is_file() {
+        r"C:\Windows\System32\curl.exe"
+    } else if cfg!(windows) {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let mut cmd = tokio::process::Command::new(curl_bin);
+    cmd.args([
+        "-sS",
+        "-L",
+        "--max-time",
+        "10",
+        "-H",
+        "Accept-Language: es-ES,es;q=0.9,en;q=0.8",
+        "-A",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        &url,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        #[allow(unused_imports)]
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    match cmd.output().await {
+        Ok(out) if out.status.success() => {
+            let html = String::from_utf8_lossy(&out.stdout).into_owned();
+            let items = tokio::task::spawn_blocking(move || extract_youtube_videos_from_html(&html))
+                .await
+                .unwrap_or_default();
+            Json(serde_json::json!({
+                "ok": true,
+                "results": items,
+            }))
+            .into_response()
+        }
+        _ => Json(serde_json::json!({
+            "ok": false,
+            "results": [],
+            "error": "No se pudo consultar la búsqueda de YouTube. Pega directamente la URL del video.",
+        }))
+        .into_response(),
     }
 }

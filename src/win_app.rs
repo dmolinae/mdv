@@ -11,7 +11,7 @@ use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::windows::WindowBuilderExtWindows,
-    window::{Icon, ResizeDirection, Window, WindowBuilder},
+    window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder},
 };
 use wry::{http::Request, NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
@@ -106,6 +106,7 @@ enum UserEvent {
     DragWindow,
     DragResize(ResizeDirection),
     SetTitle(String),
+    SetFullscreen(bool),
     CloseWindow,
     ForceClose,
 }
@@ -215,6 +216,9 @@ fn try_build_webview(
             _ => {
                 if let Some(rest) = msg.strip_prefix("title:") {
                     let _ = proxy.send_event(UserEvent::SetTitle(rest.to_string()));
+                } else if let Some(fs_val) = msg.strip_prefix("fullscreen:") {
+                    let on = fs_val.trim() == "1" || fs_val.trim().eq_ignore_ascii_case("true");
+                    let _ = proxy.send_event(UserEvent::SetFullscreen(on));
                 } else if let Some(dir_code) = msg.strip_prefix("resize:") {
                     if let Some(dir) = parse_resize_dir(dir_code) {
                         let _ = proxy.send_event(UserEvent::DragResize(dir));
@@ -419,6 +423,13 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                 }
                 UserEvent::SetTitle(title) => {
                     window.set_title(&title);
+                }
+                UserEvent::SetFullscreen(on) => {
+                    window.set_fullscreen(if on {
+                        Some(Fullscreen::Borderless(None))
+                    } else {
+                        None
+                    });
                 }
                 UserEvent::CloseWindow | UserEvent::ForceClose => {}
             },

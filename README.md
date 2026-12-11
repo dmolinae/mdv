@@ -149,7 +149,7 @@ mdv --update
 | Cambiar pestaña lateral **ClickUp / Calendar / Mail / GitHub** | `Alt + 1` / `Alt + 2` / `Alt + 3` / `Alt + 4` (o `Alt + Shift + ← / →`) |
 | Buscador rápido de Markdown (abre en un split nuevo; `Tab` = Explorar) | `Alt + M` (`Ctrl + P` fuera de la terminal; en la terminal pasa a Neovim) |
 | Buscar dentro de la terminal | `Ctrl + Shift + F` |
-| Mover el panel enfocado (intercambia con el vecino o se acopla al borde) | `Alt + Shift + H / J / K / L` (izq / abajo / arriba / der) · macOS `⌘⌥⇧ + Flechas` · o el botón `⋯` del panel |
+| Mover el panel enfocado en esa dirección (y ajustar layout) | `Alt + Shift + H / J / K / L` (izq / abajo / arriba / der) · macOS `⌘⌥⇧ + Flechas` · o el botón `⋯` del panel |
 | Mostrar / ocultar panel lateral derecho | `Alt + B` |
 | Dividir panel a la derecha / abajo en la zona actual | `Ctrl + Alt + R` / `Ctrl + Alt + D` |
 | Nueva terminal (se abre abajo o al lado según dónde haya más espacio) | `Alt + T` (macOS `⌘T`) |

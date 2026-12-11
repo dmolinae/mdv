@@ -433,3 +433,181 @@ test('GitHub tab filters branches by project, PR state, own vs team, and collaps
   assert.deepStrictEqual(JSON.parse(h.storage.get('mdv-gh-collapsed-groups')), ['project:org/sietea']);
   assert.strictEqual(h.toggleGitHubGroupCollapsed('project:org/sietea'), false);
 });
+
+test('directional pane movement rebalances contiguous axes evenly without swapping', () => {
+  assert.strictEqual(src.includes('function swapTreeLeaves'), false);
+
+  const axisBlock = extractBlock(
+    'function countSameAxisSpan(node, axisDir)',
+    'function insertPaneAroundTarget('
+  );
+
+  const factory = new Function(`
+    function applyBranchSizes(b) {
+      b.appliedRatio = b.ratio;
+    }
+    function findParentBranch(root, target) {
+      if (!root || root.type !== 'split') return null;
+      if (root.first === target || root.second === target) return root;
+      return findParentBranch(root.first, target) || findParentBranch(root.second, target);
+    }
+    let termRootTree = null;
+    ${axisBlock}
+    return {
+      setRoot: (r) => { termRootTree = r; },
+      countSameAxisSpan,
+      rebalanceContiguousAxis,
+      rebalanceAroundNode
+    };
+  `);
+
+  const h = factory();
+  // 3 vertical columns: A | (B | C) => outer ratio 1/3, inner ratio 1/2
+  const innerCols = { type: 'split', direction: 'vertical', ratio: 0.8, first: { id: 'B' }, second: { id: 'C' } };
+  const outerCols = { type: 'split', direction: 'vertical', ratio: 0.4, first: { id: 'A' }, second: innerCols };
+  h.setRoot(outerCols);
+  h.rebalanceAroundNode(innerCols);
+  assert.ok(Math.abs(outerCols.ratio - 1 / 3) < 1e-6);
+  assert.ok(Math.abs(innerCols.ratio - 0.5) < 1e-6);
+
+  // Mixed orthogonal layout: D | (A / B) => outer vertical stays 50/50, inner horizontal stays 50/50
+  const rightStack = { type: 'split', direction: 'horizontal', ratio: 0.2, first: { id: 'A' }, second: { id: 'B' } };
+  const twoCols = { type: 'split', direction: 'vertical', ratio: 0.3, first: { id: 'D' }, second: rightStack };
+  h.setRoot(twoCols);
+  h.rebalanceAroundNode(twoCols);
+  h.rebalanceAroundNode(rightStack);
+  assert.ok(Math.abs(twoCols.ratio - 0.5) < 1e-6);
+  assert.ok(Math.abs(rightStack.ratio - 0.5) < 1e-6);
+});
+
+test('mini browser resolves YouTube full-bleed embeds, searches, and arbitrary URLs', () => {
+  const mbBlock = extractBlock(
+    'function parseYouTubeStartSeconds(rawVal)',
+    'const mbState = {'
+  );
+
+  const factory = new Function(`
+    const location = { hostname: '127.0.0.1' };
+    ${mbBlock}
+    return { parseYouTubeStartSeconds, resolveMiniBrowserTarget };
+  `);
+
+  const h = factory();
+  assert.strictEqual(h.parseYouTubeStartSeconds('1m30s'), 90);
+  assert.strictEqual(h.parseYouTubeStartSeconds('45'), 45);
+
+  const ytWatch = h.resolveMiniBrowserTarget('https://www.youtube.com/watch?v=jfKfPfyJRdk&t=1m30s', { autoplay: true });
+  assert.strictEqual(ytWatch.kind, 'embed');
+  assert.strictEqual(ytWatch.provider, 'youtube');
+  assert.strictEqual(ytWatch.isMediaEmbed, true);
+  assert.ok(ytWatch.embedUrl.includes('https://www.youtube.com/embed/jfKfPfyJRdk?'));
+  assert.ok(ytWatch.embedUrl.includes('autoplay=1'));
+  assert.ok(ytWatch.embedUrl.includes('start=90'));
+
+  const ytShort = h.resolveMiniBrowserTarget('youtu.be/dQw4w9WgXcQ', { autoplay: false });
+  assert.strictEqual(ytShort.kind, 'embed');
+  assert.ok(ytShort.embedUrl.includes('autoplay=0'));
+
+  const ytHome = h.resolveMiniBrowserTarget('https://www.youtube.com');
+  assert.strictEqual(ytHome.kind, 'home');
+
+  const ytQuery = h.resolveMiniBrowserTarget('lofi hip hop radio');
+  assert.strictEqual(ytQuery.kind, 'yt_search');
+  assert.strictEqual(ytQuery.query, 'lofi hip hop radio');
+
+  const localDev = h.resolveMiniBrowserTarget('localhost:3000/app');
+  assert.strictEqual(localDev.kind, 'url');
+  assert.strictEqual(localDev.embedUrl, 'http://localhost:3000/app');
+
+  const extDoc = h.resolveMiniBrowserTarget('docs.rs/tokio');
+  assert.strictEqual(extDoc.kind, 'url');
+  assert.strictEqual(extDoc.embedUrl, 'https://docs.rs/tokio');
+});
+
+test('macOS Option+Enter sends a single ESC+CR newline without keypress CR double-fire', () => {
+  const customKeyBlock = extractBlock(
+    'let lastMacOptionEnterAt = 0;',
+    'function eShiftOrCopy(ev)'
+  );
+
+  const factory = new Function(`
+    const isMacPlatform = true;
+    const isWindowsPlatform = false;
+    const disposed = false;
+    let lastWindowFocusAt = 0;
+    let lastWindowBlurAt = 0;
+    const sent = [];
+    let customHandler = null;
+    const beforeInputListeners = [];
+    const wrapEl = {
+      addEventListener(type, fn) {
+        if (type === 'beforeinput') beforeInputListeners.push(fn);
+      }
+    };
+    const term = {
+      textarea: { value: 'stray' },
+      hasSelection: () => false,
+      attachCustomKeyEventHandler(fn) { customHandler = fn; }
+    };
+    const pane = { openSearch() {} };
+    function isBrowserPickerOpen() { return false; }
+    function deliverUserKeystroke(seq) { sent.push(seq); }
+    function copyTextToClipboard() {}
+    function readTextFromClipboard() { return Promise.resolve(''); }
+    function deliverPasteText() {}
+    function eShiftOrCopy(ev) { return Boolean(ev.shiftKey && !ev.altKey && !ev.metaKey); }
+    ${customKeyBlock}
+    return {
+      sent,
+      term,
+      fireKey(ev) { return customHandler(ev); },
+      fireBeforeInput(ev) { beforeInputListeners.forEach((fn) => fn(ev)); }
+    };
+  `);
+
+  const h = factory();
+  const mkEv = (type, extra = {}) => {
+    let prevented = false;
+    return {
+      type,
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      code: 'Enter',
+      key: 'Enter',
+      keyCode: 13,
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+      wasPrevented: () => prevented,
+      ...extra
+    };
+  };
+
+  // keydown -> returns false, prevents default, sends exactly one '\x1b\r'
+  const kd = mkEv('keydown');
+  assert.strictEqual(h.fireKey(kd), false);
+  assert.strictEqual(kd.wasPrevented(), true);
+  assert.deepStrictEqual(h.sent, ['\x1b\r']);
+  assert.strictEqual(h.term.textarea.value, '');
+
+  // subsequent keypress & keyup -> return false without sending extra '\r'
+  const kp = mkEv('keypress');
+  assert.strictEqual(h.fireKey(kp), false);
+  assert.strictEqual(kp.wasPrevented(), true);
+  assert.deepStrictEqual(h.sent, ['\x1b\r']);
+
+  // WKWebView insertLineBreak beforeinput -> prevented
+  let biPrevented = false;
+  h.fireBeforeInput({
+    inputType: 'insertLineBreak',
+    data: null,
+    preventDefault() { biPrevented = true; },
+    stopPropagation() {}
+  });
+  assert.strictEqual(biPrevented, true);
+
+  // International Option+key (e.g. Option+2 for '@') still returns true for native typing
+  const optAt = mkEv('keydown', { code: 'Digit2', key: '@', keyCode: 50 });
+  assert.strictEqual(h.fireKey(optAt), true);
+});
