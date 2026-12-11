@@ -496,20 +496,36 @@ test('mini browser resolves YouTube full-bleed embeds, searches, and arbitrary U
   assert.strictEqual(h.parseYouTubeStartSeconds('1m30s'), 90);
   assert.strictEqual(h.parseYouTubeStartSeconds('45'), 45);
 
-  const ytWatch = h.resolveMiniBrowserTarget('https://www.youtube.com/watch?v=jfKfPfyJRdk&t=1m30s', { autoplay: true });
+  const ytWatch = h.resolveMiniBrowserTarget('https://www.youtube.com/watch?v=jfKfPfyJRdk&t=1m30s', {
+    autoplay: true,
+    nativeWebview: true
+  });
   assert.strictEqual(ytWatch.kind, 'embed');
   assert.strictEqual(ytWatch.provider, 'youtube');
   assert.strictEqual(ytWatch.isMediaEmbed, true);
-  assert.ok(ytWatch.embedUrl.includes('https://www.youtube.com/embed/jfKfPfyJRdk?'));
+  assert.strictEqual(ytWatch.nativeUrl, 'https://www.youtube.com/watch?v=jfKfPfyJRdk&t=90s');
+  assert.ok(ytWatch.embedUrl.includes('https://www.youtube-nocookie.com/embed/jfKfPfyJRdk?'));
   assert.ok(ytWatch.embedUrl.includes('autoplay=1'));
   assert.ok(ytWatch.embedUrl.includes('start=90'));
 
-  const ytShort = h.resolveMiniBrowserTarget('youtu.be/dQw4w9WgXcQ', { autoplay: false });
+  const ytShort = h.resolveMiniBrowserTarget('youtu.be/dQw4w9WgXcQ', {
+    autoplay: false,
+    nativeWebview: true
+  });
   assert.strictEqual(ytShort.kind, 'embed');
+  assert.strictEqual(ytShort.nativeUrl, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
   assert.ok(ytShort.embedUrl.includes('autoplay=0'));
 
-  const ytHome = h.resolveMiniBrowserTarget('https://www.youtube.com');
-  assert.strictEqual(ytHome.kind, 'home');
+  const ytHomeFallback = h.resolveMiniBrowserTarget('https://www.youtube.com', {
+    nativeWebview: false
+  });
+  assert.strictEqual(ytHomeFallback.kind, 'home');
+
+  const ytHomeNative = h.resolveMiniBrowserTarget('https://www.youtube.com', {
+    nativeWebview: true
+  });
+  assert.strictEqual(ytHomeNative.kind, 'url');
+  assert.strictEqual(ytHomeNative.nativeUrl, 'https://www.youtube.com/');
 
   const ytQuery = h.resolveMiniBrowserTarget('lofi hip hop radio');
   assert.strictEqual(ytQuery.kind, 'yt_search');
@@ -522,6 +538,37 @@ test('mini browser resolves YouTube full-bleed embeds, searches, and arbitrary U
   const extDoc = h.resolveMiniBrowserTarget('docs.rs/tokio');
   assert.strictEqual(extDoc.kind, 'url');
   assert.strictEqual(extDoc.embedUrl, 'https://docs.rs/tokio');
+
+  // Verify sidebar docking helper logic (keeps sidebar tabs above & falls back when sidebar hidden/fullscreen/minimized)
+  const dockBlock = extractBlock(
+    'function isMiniBrowserEffectivelyDocked()',
+    'function isMiniBrowserEffectivelyBorderless()'
+  );
+  const dockFactory = new Function(`
+    const mbState = { enabled: true, docked: true, minimized: false, fullscreen: false };
+    const sideZoneEl = {};
+    const mbSideDockSlotEl = {};
+    let bodyClasses = new Set();
+    const document = { body: { classList: { contains: (c) => bodyClasses.has(c) } } };
+    ${dockBlock}
+    return {
+      mbState,
+      setBodyClass(c, on) { if (on) bodyClasses.add(c); else bodyClasses.delete(c); },
+      isMiniBrowserEffectivelyDocked
+    };
+  `);
+  const d = dockFactory();
+  assert.strictEqual(d.isMiniBrowserEffectivelyDocked(), true);
+  d.setBodyClass('hide-side-zone', true);
+  assert.strictEqual(d.isMiniBrowserEffectivelyDocked(), false);
+  d.setBodyClass('hide-side-zone', false);
+  d.mbState.minimized = true;
+  assert.strictEqual(d.isMiniBrowserEffectivelyDocked(), false);
+  d.mbState.minimized = false;
+  d.mbState.fullscreen = true;
+  assert.strictEqual(d.isMiniBrowserEffectivelyDocked(), false);
+  d.mbState.fullscreen = false;
+  assert.strictEqual(d.isMiniBrowserEffectivelyDocked(), true);
 });
 
 test('macOS Option+Enter sends a single ESC+CR newline without keypress CR double-fire', () => {

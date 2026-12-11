@@ -1,3 +1,4 @@
+use crate::mini_webview::{self, MiniBrowserCmd, MiniViewportBounds};
 use std::{
     net::TcpStream,
     path::{Path, PathBuf},
@@ -10,8 +11,8 @@ use tao::{
     window::{Fullscreen, Icon, Window, WindowBuilder},
 };
 use wry::{
-    http::Request, BackgroundThrottlingPolicy, NewWindowResponse, WebContext, WebView,
-    WebViewBuilder,
+    http::Request, BackgroundThrottlingPolicy, NewWindowResponse, PageLoadEvent, Rect, WebContext,
+    WebView, WebViewBuilder,
 };
 
 static ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
@@ -19,6 +20,16 @@ static ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
 enum UserEvent {
     SetTitle(String),
     SetFullscreen(bool),
+    MiniBrowser(MiniBrowserCmd),
+    MiniChildTopHover,
+    MiniChildFullscreen(bool),
+    MiniChildEscape,
+    MiniChildPageFinished,
+    MiniChildOpenNewWindow(String),
+    MiniChildMeta {
+        url: Option<String>,
+        title: Option<String>,
+    },
     CloseWindow,
     ForceClose,
 }
@@ -29,6 +40,103 @@ fn load_window_icon() -> Option<Icon> {
 
 fn wkwebview_data_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|base| base.join("mdv").join("wkwebview"))
+}
+
+fn mini_wkwebview_data_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|base| base.join("mdv").join("wkwebview-mini"))
+}
+
+fn compute_mac_mini_rect(window: &Window, b: &MiniViewportBounds) -> Rect {
+    let logical_client = window.inner_size().to_logical::<f64>(window.scale_factor());
+    let (lx, ly, lw, lh) =
+        mini_webview::compute_logical_point_rect(b, logical_client.width, logical_client.height);
+    Rect {
+        position: wry::dpi::LogicalPosition::new(lx, ly).into(),
+        size: wry::dpi::LogicalSize::new(lw, lh).into(),
+    }
+}
+
+fn try_build_mini_webview(
+    window: &Window,
+    web_context: &mut WebContext,
+    initial_url: &str,
+    bounds: Rect,
+    visible: bool,
+    cinema_mode: bool,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) -> Result<WebView, wry::Error> {
+    let init_js = mini_webview::build_mini_webview_init_script(cinema_mode);
+    let ipc_proxy = proxy.clone();
+    let load_proxy = proxy.clone();
+    let title_proxy = proxy.clone();
+    let new_win_proxy = proxy;
+
+    WebViewBuilder::new_with_web_context(web_context)
+        .with_url(initial_url)
+        .with_bounds(bounds)
+        .with_visible(visible)
+        .with_autoplay(true)
+        .with_clipboard(true)
+        .with_focused(false)
+        .with_accept_first_mouse(true)
+        .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
+        .with_background_color((8, 10, 15, 255))
+        .with_user_agent(mini_webview::MAC_SAFARI_USER_AGENT)
+        .with_initialization_script(init_js)
+        .with_ipc_handler(move |req: Request<String>| {
+            let m = req.body().as_str();
+            match m {
+                "top_hover" => {
+                    let _ = ipc_proxy.send_event(UserEvent::MiniChildTopHover);
+                }
+                "fs:1" => {
+                    let _ = ipc_proxy.send_event(UserEvent::MiniChildFullscreen(true));
+                }
+                "fs:0" => {
+                    let _ = ipc_proxy.send_event(UserEvent::MiniChildFullscreen(false));
+                }
+                "esc" => {
+                    let _ = ipc_proxy.send_event(UserEvent::MiniChildEscape);
+                }
+                _ => {
+                    if let Some(u) = m.strip_prefix("url:") {
+                        let _ = ipc_proxy.send_event(UserEvent::MiniChildMeta {
+                            url: Some(u.to_string()),
+                            title: None,
+                        });
+                    }
+                }
+            }
+        })
+        .with_on_page_load_handler(move |ev, url| {
+            if url != "about:blank" {
+                let _ = load_proxy.send_event(UserEvent::MiniChildMeta {
+                    url: Some(url),
+                    title: None,
+                });
+            }
+            if matches!(ev, PageLoadEvent::Finished) {
+                let _ = load_proxy.send_event(UserEvent::MiniChildPageFinished);
+            }
+        })
+        .with_document_title_changed_handler(move |title| {
+            let t = title.trim().to_string();
+            if !t.is_empty() && t != "about:blank" {
+                let _ = title_proxy.send_event(UserEvent::MiniChildMeta {
+                    url: None,
+                    title: Some(t),
+                });
+            }
+        })
+        .with_new_window_req_handler(move |ext_url, _| {
+            if mini_webview::is_allowed_mini_url(&ext_url) && ext_url != "about:blank" {
+                let _ = new_win_proxy.send_event(UserEvent::MiniChildOpenNewWindow(ext_url));
+            } else {
+                open_external_in_default_browser(&ext_url);
+            }
+            NewWindowResponse::Deny
+        })
+        .build_as_child(window)
 }
 
 fn strip_native_params(url: &str) -> String {
@@ -147,6 +255,8 @@ fn try_build_webview(
                 } else if let Some(fs_val) = msg.strip_prefix("fullscreen:") {
                     let on = fs_val.trim() == "1" || fs_val.trim().eq_ignore_ascii_case("true");
                     let _ = proxy.send_event(UserEvent::SetFullscreen(on));
+                } else if let Some(cmd) = mini_webview::parse_mini_ipc_msg(msg) {
+                    let _ = proxy.send_event(UserEvent::MiniBrowser(cmd));
                 }
             }
         }
@@ -193,11 +303,13 @@ pub fn run_native_window(
     };
 
     let init_script = r#"window.__MDV_NATIVE_MAC__ = true;
+window.__MDV_NATIVE_MINI_WEBVIEW__ = true;
 window.__MDV_CLIPBOARD_READY__ = true;"#;
 
     let target_url = url.to_string();
     let proxy = event_loop.create_proxy();
     let close_proxy = proxy.clone();
+    let mini_proxy = proxy.clone();
 
     let webview = match try_build_webview(
         &window,
@@ -223,6 +335,15 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
     window.set_focus();
 
     let mut webview_opt = Some(webview);
+    let mut mini_web_context = {
+        let dir = mini_wkwebview_data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("mdv-wk-mini-{}", std::process::id())));
+        let _ = std::fs::create_dir_all(&dir);
+        WebContext::new(Some(dir))
+    };
+    let mut mini_webview_opt: Option<WebView> = None;
+    let mut mini_bounds = MiniViewportBounds::default();
+    let mut mini_cinema_mode = true;
     let mut was_minimized = window.is_minimized();
     let mut closing_in_progress = false;
 
@@ -243,6 +364,13 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                     }
                 }
                 was_minimized = is_min;
+                if !is_min && mini_bounds.visible {
+                    if let Some(ref wv) = webview_opt {
+                        let _ = wv.evaluate_script(
+                            "if (window.__mdvSyncNativeMiniBounds) window.__mdvSyncNativeMiniBounds();",
+                        );
+                    }
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::Focused(true),
@@ -280,6 +408,7 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                         }
                     }
                 }
+                let _ = mini_webview_opt.take();
                 let _ = webview_opt.take();
                 if let Some(ref tmp) = stdin_cleanup {
                     let _ = std::fs::remove_file(tmp);
@@ -290,6 +419,7 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::ForceClose) => {
+                let _ = mini_webview_opt.take();
                 let _ = webview_opt.take();
                 if let Some(ref tmp) = stdin_cleanup {
                     let _ = std::fs::remove_file(tmp);
@@ -308,6 +438,155 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                 } else {
                     None
                 });
+            }
+            Event::UserEvent(UserEvent::MiniBrowser(cmd)) => match cmd {
+                MiniBrowserCmd::SetBounds(b) => {
+                    mini_bounds = b;
+                    if let Some(ref mwv) = mini_webview_opt {
+                        if !b.visible {
+                            let _ = mwv.set_visible(false);
+                        } else {
+                            let rect = compute_mac_mini_rect(&window, &b);
+                            let _ = mwv.set_bounds(rect);
+                            let _ = mwv.set_visible(true);
+                        }
+                    }
+                }
+                MiniBrowserCmd::Navigate { cinema, url } => {
+                    mini_cinema_mode = cinema;
+                    if let Some(ref mwv) = mini_webview_opt {
+                        let c_js = format!(
+                            "if (window.__mdvSetCinemaMode) window.__mdvSetCinemaMode({});",
+                            if cinema { "true" } else { "false" }
+                        );
+                        let _ = mwv.evaluate_script(&c_js);
+                        let _ = mwv.load_url(&url);
+                        if mini_bounds.visible {
+                            let rect = compute_mac_mini_rect(&window, &mini_bounds);
+                            let _ = mwv.set_bounds(rect);
+                            let _ = mwv.set_visible(true);
+                        }
+                    } else {
+                        let rect = compute_mac_mini_rect(&window, &mini_bounds);
+                        let built = try_build_mini_webview(
+                            &window,
+                            &mut mini_web_context,
+                            &url,
+                            rect,
+                            mini_bounds.visible,
+                            cinema,
+                            mini_proxy.clone(),
+                        )
+                        .or_else(|_| {
+                            let fb = std::env::temp_dir()
+                                .join(format!("mdv-wk-mini-fb-{}", std::process::id()));
+                            let _ = std::fs::create_dir_all(&fb);
+                            mini_web_context = WebContext::new(Some(fb));
+                            try_build_mini_webview(
+                                &window,
+                                &mut mini_web_context,
+                                &url,
+                                rect,
+                                mini_bounds.visible,
+                                cinema,
+                                mini_proxy.clone(),
+                            )
+                        });
+                        if let Ok(mwv) = built {
+                            mini_webview_opt = Some(mwv);
+                        }
+                    }
+                }
+                MiniBrowserCmd::SetCinema(on) => {
+                    mini_cinema_mode = on;
+                    if let Some(ref mwv) = mini_webview_opt {
+                        let js = format!(
+                            "if (window.__mdvSetCinemaMode) window.__mdvSetCinemaMode({});",
+                            if on { "true" } else { "false" }
+                        );
+                        let _ = mwv.evaluate_script(&js);
+                    }
+                }
+                MiniBrowserCmd::Reload => {
+                    if let Some(ref mwv) = mini_webview_opt {
+                        let _ = mwv.reload();
+                    }
+                }
+                MiniBrowserCmd::Back => {
+                    if let Some(ref mwv) = mini_webview_opt {
+                        let _ = mwv.go_back();
+                    }
+                }
+                MiniBrowserCmd::Forward => {
+                    if let Some(ref mwv) = mini_webview_opt {
+                        let _ = mwv.go_forward();
+                    }
+                }
+                MiniBrowserCmd::Close => {
+                    mini_bounds.visible = false;
+                    if let Some(ref mwv) = mini_webview_opt {
+                        let _ = mwv.set_visible(false);
+                        let _ = mwv.load_url("about:blank");
+                    }
+                    if let Some(ref wv) = webview_opt {
+                        let _ = wv.focus();
+                    }
+                }
+                MiniBrowserCmd::FocusMain => {
+                    if let Some(ref wv) = webview_opt {
+                        let _ = wv.focus();
+                    }
+                }
+            },
+            Event::UserEvent(UserEvent::MiniChildTopHover) => {
+                if let Some(ref wv) = webview_opt {
+                    let _ = wv.evaluate_script(
+                        "if (window.__mdvOnMiniChildTopHover) window.__mdvOnMiniChildTopHover();",
+                    );
+                }
+            }
+            Event::UserEvent(UserEvent::MiniChildFullscreen(on)) => {
+                if let Some(ref wv) = webview_opt {
+                    let js = format!(
+                        "if (window.__mdvOnMiniChildFullscreen) window.__mdvOnMiniChildFullscreen({});",
+                        if on { "true" } else { "false" }
+                    );
+                    let _ = wv.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(UserEvent::MiniChildEscape) => {
+                if let Some(ref wv) = webview_opt {
+                    let _ = wv.evaluate_script(
+                        "if (window.__mdvOnMiniChildEscape) window.__mdvOnMiniChildEscape();",
+                    );
+                }
+            }
+            Event::UserEvent(UserEvent::MiniChildPageFinished) => {
+                if let Some(ref mwv) = mini_webview_opt {
+                    let js = format!(
+                        "if (window.__mdvSetCinemaMode) window.__mdvSetCinemaMode({});",
+                        if mini_cinema_mode { "true" } else { "false" }
+                    );
+                    let _ = mwv.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(UserEvent::MiniChildOpenNewWindow(new_url)) => {
+                if let Some(ref mwv) = mini_webview_opt {
+                    let _ = mwv.load_url(&new_url);
+                }
+            }
+            Event::UserEvent(UserEvent::MiniChildMeta { url, title }) => {
+                if let Some(ref wv) = webview_opt {
+                    let payload = serde_json::json!({
+                        "url": url,
+                        "title": title,
+                    });
+                    let js = format!(
+                        "if (window.__mdvOnMiniChildMeta) window.__mdvOnMiniChildMeta({});",
+                        payload
+                    );
+                    let _ = wv.evaluate_script(&js);
+                }
             }
             _ => {}
         }

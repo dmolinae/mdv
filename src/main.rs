@@ -9,6 +9,7 @@ mod google;
 mod instabox;
 mod markdown;
 mod media;
+mod mini_webview;
 mod pty;
 mod updater;
 #[cfg(target_os = "macos")]
@@ -1073,7 +1074,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.44.1" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.45.1" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1645,6 +1646,7 @@ fn build_html_shell(
           </div>
         </div>
       </div>
+      <div id="mdv-side-dock-slot" class="mdv-side-dock-slot" hidden aria-hidden="true"></div>
     </section>
   </div>
 
@@ -1696,21 +1698,27 @@ fn build_html_shell(
     <div class="mdv-mb-resize-handle is-nw" data-mb-resize="nw" title="Arrastra para redimensionar · Doble clic 16:9"></div>
     <div class="mdv-mb-resize-handle is-n" data-mb-resize="n" title="Arrastra para redimensionar alto"></div>
     <div class="mdv-mb-resize-handle is-w" data-mb-resize="w" title="Arrastra para redimensionar ancho"></div>
+    <div id="mdv-mb-hover-strip" class="mdv-mb-hover-strip" aria-hidden="true"></div>
     <div class="mdv-mb-topbar">
       <button type="button" id="mdv-mb-home-btn" class="mdv-mb-btn" title="Inicio y búsqueda rápida de YouTube">
         <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M14.7 4.3a1.9 1.9 0 0 0-1.34-1.35C12.18 2.6 8 2.6 8 2.6s-4.18 0-5.36.35A1.9 1.9 0 0 0 1.3 4.3C1 5.48 1 8 1 8s0 2.52.3 3.7a1.9 1.9 0 0 0 1.34 1.35c1.18.35 5.36.35 5.36.35s4.18 0 5.36-.35a1.9 1.9 0 0 0 1.34-1.35C15 10.52 15 8 15 8s0-2.52-.3-3.7ZM6.55 10.3V5.7L10.6 8l-4.05 2.3Z"/></svg>
       </button>
+      <button type="button" id="mdv-mb-back-btn" class="mdv-mb-btn" title="Atrás">‹</button>
+      <button type="button" id="mdv-mb-fwd-btn" class="mdv-mb-btn" title="Adelante">›</button>
       <form id="mdv-mb-form" class="mdv-mb-form" autocomplete="off">
         <input id="mdv-mb-input" class="mdv-mb-input" type="text" placeholder="Buscar en YouTube o pegar URL..." spellcheck="false" autocomplete="off" />
       </form>
-      <button type="button" id="mdv-mb-borderless-btn" class="mdv-mb-btn" title="Modo sin bordes: oculta esta barra al quitar el mouse">▣</button>
+      <button type="button" id="mdv-mb-borderless-btn" class="mdv-mb-btn" title="Modo cine / sin bordes: video al 100% y barra auto-oculta">▣</button>
+      <button type="button" id="mdv-mb-dock-btn" class="mdv-mb-btn" title="Anclar abajo en la barra lateral (Clickup, Calendar, Mail y GitHub quedan arriba)" aria-label="Anclar a barra lateral">
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M7.5 2v12"/><path d="M7.5 9.2h7"/><rect x="8.6" y="10.2" width="4.8" height="2.7" rx="0.5" fill="currentColor" stroke="none"/></svg>
+      </button>
       <button type="button" id="mdv-mb-reload-btn" class="mdv-mb-btn" title="Recargar">↻</button>
       <button type="button" id="mdv-mb-ext-btn" class="mdv-mb-btn" title="Abrir en navegador externo">↗</button>
       <button type="button" id="mdv-mb-full-btn" class="mdv-mb-btn" title="Pantalla completa / Restaurar (Esc)">⤢</button>
       <button type="button" id="mdv-mb-min-btn" class="mdv-mb-btn" title="Minimizar manteniendo reproducción">─</button>
       <button type="button" id="mdv-mb-close-btn" class="mdv-mb-btn is-close" title="Cerrar mini navegador (activar en ⚙)">✕</button>
     </div>
-    <div class="mdv-mb-stage">
+    <div id="mdv-mb-stage" class="mdv-mb-stage">
       <div id="mdv-mb-home" class="mdv-mb-home"></div>
       <iframe
         id="mdv-mb-frame"
@@ -1743,7 +1751,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.44.1"></script>
+  <script src="/assets/app.js?v=2.45.1"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),

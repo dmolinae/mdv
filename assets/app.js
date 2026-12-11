@@ -380,17 +380,24 @@
   const miniBrowserEl = document.getElementById('mdv-mini-browser');
   const mbRestorePillBtn = document.getElementById('mdv-mb-restore-pill');
   const mbRestoreLabelEl = document.getElementById('mdv-mb-restore-label');
+  const mbHoverStripEl = document.getElementById('mdv-mb-hover-strip');
+  const mbTopbarEl = miniBrowserEl?.querySelector('.mdv-mb-topbar') || null;
   const mbHomeBtn = document.getElementById('mdv-mb-home-btn');
+  const mbBackBtn = document.getElementById('mdv-mb-back-btn');
+  const mbFwdBtn = document.getElementById('mdv-mb-fwd-btn');
   const mbFormEl = document.getElementById('mdv-mb-form');
   const mbInputEl = document.getElementById('mdv-mb-input');
   const mbBorderlessBtn = document.getElementById('mdv-mb-borderless-btn');
+  const mbDockBtn = document.getElementById('mdv-mb-dock-btn');
   const mbReloadBtn = document.getElementById('mdv-mb-reload-btn');
   const mbExtBtn = document.getElementById('mdv-mb-ext-btn');
   const mbFullBtn = document.getElementById('mdv-mb-full-btn');
   const mbMinBtn = document.getElementById('mdv-mb-min-btn');
   const mbCloseBtn = document.getElementById('mdv-mb-close-btn');
+  const mbStageEl = document.getElementById('mdv-mb-stage');
   const mbHomeViewEl = document.getElementById('mdv-mb-home');
   const mbFrameEl = document.getElementById('mdv-mb-frame');
+  const mbSideDockSlotEl = document.getElementById('mdv-side-dock-slot');
 
   const initCfg = window.__MDV_INITIAL__ || {};
   const isMacPlatform =
@@ -10428,7 +10435,10 @@
     return /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/.*)?$/i.test(s);
   }
 
-  function resolveMiniBrowserTarget(rawInput, { autoplay = true } = {}) {
+  function resolveMiniBrowserTarget(
+    rawInput,
+    { autoplay = true, nativeWebview = false } = {}
+  ) {
     const trimmed = String(rawInput || '').trim();
     if (!trimmed) {
       return {
@@ -10436,6 +10446,7 @@
         raw: '',
         label: 'YouTube / Mini Web',
         embedUrl: '',
+        nativeUrl: '',
         externalUrl: 'https://www.youtube.com',
         isMediaEmbed: false
       };
@@ -10449,6 +10460,7 @@
         query: q,
         label: q ? `YouTube: ${q}` : 'YouTube',
         embedUrl: '',
+        nativeUrl: '',
         externalUrl: q
           ? `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`
           : 'https://www.youtube.com',
@@ -10468,7 +10480,7 @@
         const host = u.hostname.replace(/^www\./i, '').toLowerCase();
         const ap = autoplay ? '1' : '0';
 
-        // 1. YouTube & youtu.be -> full-viewport embed player
+        // 1. YouTube & youtu.be -> real watch URL in native child WebView (or nocookie embed fallback)
         if (
           host === 'youtube.com' ||
           host === 'm.youtube.com' ||
@@ -10477,6 +10489,8 @@
           host === 'youtu.be'
         ) {
           let videoId = '';
+          let isShorts = false;
+          const isMusicYt = host === 'music.youtube.com';
           let listId = u.searchParams.get('list') || '';
           const startSec =
             parseYouTubeStartSeconds(u.searchParams.get('t')) ||
@@ -10487,6 +10501,18 @@
           } else if (u.pathname === '/watch') {
             videoId = u.searchParams.get('v') || '';
           } else if (u.pathname === '/results' && u.searchParams.get('search_query')) {
+            if (nativeWebview) {
+              return {
+                kind: 'url',
+                provider: 'youtube-site',
+                raw: trimmed,
+                label: `YouTube: ${u.searchParams.get('search_query').trim()}`,
+                embedUrl: u.toString(),
+                nativeUrl: u.toString(),
+                externalUrl: u.toString(),
+                isMediaEmbed: false
+              };
+            }
             const sq = u.searchParams.get('search_query').trim();
             return {
               kind: 'yt_search',
@@ -10494,6 +10520,7 @@
               query: sq,
               label: `YouTube: ${sq}`,
               embedUrl: '',
+              nativeUrl: '',
               externalUrl: u.toString(),
               isMediaEmbed: false
             };
@@ -10503,6 +10530,7 @@
               segs.length >= 2 &&
               ['embed', 'shorts', 'live', 'v'].includes(segs[0].toLowerCase())
             ) {
+              isShorts = segs[0].toLowerCase() === 'shorts';
               videoId = segs[1];
             }
           }
@@ -10515,14 +10543,30 @@
             });
             if (startSec > 0) params.set('start', String(startSec));
             if (listId) params.set('list', listId);
+
+            let nativeWatchUrl;
+            if (isMusicYt) {
+              const mp = new URLSearchParams({ v: videoId });
+              if (listId) mp.set('list', listId);
+              nativeWatchUrl = `https://music.youtube.com/watch?${mp.toString()}`;
+            } else if (isShorts) {
+              nativeWatchUrl = `https://www.youtube.com/shorts/${encodeURIComponent(videoId)}`;
+            } else {
+              const wp = new URLSearchParams({ v: videoId });
+              if (listId) wp.set('list', listId);
+              if (startSec > 0) wp.set('t', `${startSec}s`);
+              nativeWatchUrl = `https://www.youtube.com/watch?${wp.toString()}`;
+            }
+
             return {
               kind: 'embed',
               provider: 'youtube',
               videoId,
               raw: trimmed,
               label: `YouTube · ${videoId}`,
-              embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?${params.toString()}`,
-              externalUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}${listId ? `&list=${encodeURIComponent(listId)}` : ''}`,
+              embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?${params.toString()}`,
+              nativeUrl: nativeWatchUrl,
+              externalUrl: nativeWatchUrl,
               isMediaEmbed: true
             };
           }
@@ -10534,24 +10578,41 @@
               playsinline: '1',
               rel: '0'
             });
+            const playlistUrl = isMusicYt
+              ? `https://music.youtube.com/playlist?list=${encodeURIComponent(listId)}`
+              : `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`;
             return {
               kind: 'embed',
               provider: 'youtube-playlist',
               raw: trimmed,
               label: `Playlist · ${listId.slice(0, 12)}`,
-              embedUrl: `https://www.youtube.com/embed/videoseries?${params.toString()}`,
-              externalUrl: `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`,
-              isMediaEmbed: true
+              embedUrl: `https://www.youtube-nocookie.com/embed/videoseries?${params.toString()}`,
+              nativeUrl: playlistUrl,
+              externalUrl: playlistUrl,
+              isMediaEmbed: !nativeWebview
             };
           }
 
-          // Bare youtube.com homepage cannot be framed due to X-Frame-Options -> open built-in YouTube search home
           if (u.pathname === '/' || u.pathname === '') {
+            if (nativeWebview) {
+              const siteUrl = isMusicYt ? 'https://music.youtube.com/' : 'https://www.youtube.com/';
+              return {
+                kind: 'url',
+                provider: 'youtube-site',
+                raw: siteUrl,
+                label: isMusicYt ? 'YouTube Music' : 'YouTube',
+                embedUrl: siteUrl,
+                nativeUrl: siteUrl,
+                externalUrl: siteUrl,
+                isMediaEmbed: false
+              };
+            }
             return {
               kind: 'home',
               raw: '',
               label: 'YouTube',
               embedUrl: '',
+              nativeUrl: '',
               externalUrl: 'https://www.youtube.com',
               isMediaEmbed: false
             };
@@ -10569,6 +10630,7 @@
               raw: trimmed,
               label: `Twitch · ${segs[0]}`,
               embedUrl: `https://player.twitch.tv/?channel=${encodeURIComponent(segs[0])}&parent=${encodeURIComponent(parentHost)}&autoplay=${autoplay ? 'true' : 'false'}`,
+              nativeUrl: u.toString(),
               externalUrl: u.toString(),
               isMediaEmbed: true
             };
@@ -10585,6 +10647,7 @@
               raw: trimmed,
               label: `Vimeo · ${segs[0]}`,
               embedUrl: `https://player.vimeo.com/video/${segs[0]}?autoplay=${ap}`,
+              nativeUrl: `https://player.vimeo.com/video/${segs[0]}?autoplay=${ap}`,
               externalUrl: u.toString(),
               isMediaEmbed: true
             };
@@ -10601,6 +10664,7 @@
               raw: trimmed,
               label: `Loom · ${segs[1].slice(0, 8)}`,
               embedUrl: `https://www.loom.com/embed/${segs[1]}`,
+              nativeUrl: `https://www.loom.com/embed/${segs[1]}`,
               externalUrl: u.toString(),
               isMediaEmbed: true
             };
@@ -10612,6 +10676,7 @@
           raw: u.toString(),
           label: u.host + (u.pathname && u.pathname !== '/' ? u.pathname : ''),
           embedUrl: u.toString(),
+          nativeUrl: u.toString(),
           externalUrl: u.toString(),
           isMediaEmbed: false
         };
@@ -10625,6 +10690,7 @@
       query: trimmed,
       label: `YouTube: ${trimmed}`,
       embedUrl: '',
+      nativeUrl: '',
       externalUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}`,
       isMediaEmbed: false
     };
@@ -10639,6 +10705,11 @@
     })(),
     minimized: false,
     fullscreen: false,
+    docked: localStorage.getItem('mdv-mb-docked') === '1',
+    dockHeight: (() => {
+      const v = Number(localStorage.getItem('mdv-mb-dock-height') || '0');
+      return Number.isFinite(v) && v >= 140 ? Math.round(v) : 0;
+    })(),
     borderlessPref: localStorage.getItem('mdv-mb-borderless') || 'auto', // 'auto' | '1' | '0'
     width: (() => {
       try {
@@ -10659,6 +10730,9 @@
     currentInput: localStorage.getItem('mdv-mb-last-input') || '',
     currentLabel: localStorage.getItem('mdv-mb-last-label') || 'Mini navegador',
     currentTarget: null,
+    liveUrl: '',
+    childOnMediaWatch: null,
+    topbarPeek: false,
     ytQuery: '',
     ytLoading: false,
     ytResults: [],
@@ -10671,8 +10745,41 @@
         return [];
       }
     })(),
-    bootedFrameOnce: false
+    bootedFrameOnce: false,
+    lastBoundsMsg: ''
   };
+
+  const hasNativeMiniWebview = Boolean(
+    window.__MDV_NATIVE_MINI_WEBVIEW__ || window.__MDV_NATIVE_WIN__ || window.__MDV_NATIVE_MAC__
+  );
+  let mbPeekHideTimer = 0;
+
+  function isYouTubeWatchLikeUrl(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || ''));
+      const h = u.hostname.replace(/^www\./i, '').toLowerCase();
+      if (h !== 'youtube.com' && h !== 'm.youtube.com') return false;
+      return (
+        u.pathname === '/watch' ||
+        u.pathname.startsWith('/live/') ||
+        u.pathname.startsWith('/shorts/')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function isMiniBrowserEffectivelyDocked() {
+    return Boolean(
+      mbState.enabled &&
+        mbState.docked &&
+        !mbState.minimized &&
+        !mbState.fullscreen &&
+        sideZoneEl &&
+        mbSideDockSlotEl &&
+        !document.body.classList.contains('hide-side-zone')
+    );
+  }
 
   function isMiniBrowserEffectivelyBorderless() {
     const isEmbedOrFrame = Boolean(
@@ -10682,17 +10789,235 @@
     if (!isEmbedOrFrame) return false;
     if (mbState.borderlessPref === '1') return true;
     if (mbState.borderlessPref === '0') return false;
+    if (typeof mbState.childOnMediaWatch === 'boolean') {
+      return mbState.childOnMediaWatch;
+    }
     return Boolean(mbState.currentTarget?.isMediaEmbed);
   }
 
+  function rectsIntersect(a, b) {
+    if (!a || !b || a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return false;
+    return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+  }
+
+  function isMiniBrowserOccludedByOverlay(stageRect) {
+    if (modalEl && !modalEl.hidden) return true;
+    if (settingsPopover && !settingsPopover.hidden) {
+      if (rectsIntersect(settingsPopover.getBoundingClientRect(), stageRect)) return true;
+    }
+    const openMenu = document.querySelector(
+      '.mdv-pane-more-menu:not([hidden]), .mdv-combobox-menu:not([hidden]), .mdv-cu-tag-popover:not([hidden])'
+    );
+    if (openMenu && rectsIntersect(openMenu.getBoundingClientRect(), stageRect)) {
+      return true;
+    }
+    return false;
+  }
+
+  function syncNativeMiniBrowserBounds({ force = false } = {}) {
+    if (!hasNativeMiniWebview) return;
+    const hasActiveWebPage = Boolean(
+      mbState.enabled &&
+        mbState.currentTarget &&
+        (mbState.currentTarget.kind === 'embed' || mbState.currentTarget.kind === 'url')
+    );
+    const vpW = Math.max(1, Math.round(window.innerWidth || 1440));
+    const vpH = Math.max(1, Math.round(window.innerHeight || 900));
+
+    if (!hasActiveWebPage || !miniBrowserEl) {
+      const msg = `mb:bounds:0,0,0,0,0,0,${vpW},${vpH}`;
+      if (force || msg !== mbState.lastBoundsMsg) {
+        mbState.lastBoundsMsg = msg;
+        postNativeWin(msg);
+      }
+      return;
+    }
+
+    if (mbState.minimized) {
+      const msg = `mb:bounds:1,1,0,0,1,1,${vpW},${vpH}`;
+      if (force || msg !== mbState.lastBoundsMsg) {
+        mbState.lastBoundsMsg = msg;
+        postNativeWin(msg);
+      }
+      return;
+    }
+
+    const stageNode = mbStageEl || miniBrowserEl;
+    const r = stageNode.getBoundingClientRect();
+    if (isMiniBrowserOccludedByOverlay(r)) {
+      const msg = `mb:bounds:1,1,0,0,1,1,${vpW},${vpH}`;
+      if (force || msg !== mbState.lastBoundsMsg) {
+        mbState.lastBoundsMsg = msg;
+        postNativeWin(msg);
+      }
+      return;
+    }
+
+    const borderless = isMiniBrowserEffectivelyBorderless();
+    const topbarShown =
+      !borderless ||
+      mbState.topbarPeek ||
+      Boolean(miniBrowserEl.matches(':focus-within'));
+
+    let x = r.left;
+    let y = r.top;
+    let w = r.width;
+    let h = r.height;
+
+    if (!mbState.fullscreen) {
+      if (isMiniBrowserEffectivelyDocked()) {
+        x += 1;
+        w -= 1;
+        if (!topbarShown) {
+          y += 6;
+          h -= 6;
+        }
+      } else {
+        // Keep outer 5px top/left resize & hover strips in the main UI uncovered by the native child HWND/NSView
+        x += 4;
+        w -= 5;
+        h -= 1;
+        if (!topbarShown) {
+          y += 5;
+          h -= 5;
+        }
+      }
+    }
+
+    const rx = Math.max(0, Math.round(x));
+    const ry = Math.max(0, Math.round(y));
+    const rw = Math.max(1, Math.round(w));
+    const rh = Math.max(1, Math.round(h));
+    const msg = `mb:bounds:1,0,${rx},${ry},${rw},${rh},${vpW},${vpH}`;
+    if (force || msg !== mbState.lastBoundsMsg) {
+      mbState.lastBoundsMsg = msg;
+      postNativeWin(msg);
+    }
+  }
+
+  window.__mdvSyncNativeMiniBounds = () => {
+    syncNativeMiniBrowserBounds({ force: true });
+  };
+
+  function revealMiniBrowserTopbarPeek(durationMs = 1900) {
+    if (!mbState.enabled || !isMiniBrowserEffectivelyBorderless()) return;
+    clearTimeout(mbPeekHideTimer);
+    if (!mbState.topbarPeek) {
+      mbState.topbarPeek = true;
+      miniBrowserEl?.classList.add('is-topbar-peek');
+      syncNativeMiniBrowserBounds();
+    }
+    mbPeekHideTimer = setTimeout(() => {
+      if (
+        mbTopbarEl?.matches(':hover') ||
+        miniBrowserEl?.matches(':focus-within')
+      ) {
+        revealMiniBrowserTopbarPeek(1500);
+        return;
+      }
+      mbState.topbarPeek = false;
+      miniBrowserEl?.classList.remove('is-topbar-peek');
+      syncNativeMiniBrowserBounds();
+    }, durationMs);
+  }
+
+  window.__mdvOnMiniChildTopHover = () => {
+    revealMiniBrowserTopbarPeek(2000);
+  };
+
+  window.__mdvOnMiniChildFullscreen = (on) => {
+    if (!mbState.enabled) return;
+    setMiniBrowserFullscreen(Boolean(on));
+  };
+
+  window.__mdvOnMiniChildEscape = () => {
+    if (mbState.enabled && mbState.fullscreen) {
+      setMiniBrowserFullscreen(false);
+    }
+  };
+
+  window.__mdvOnMiniChildMeta = (meta) => {
+    if (!meta || typeof meta !== 'object') return;
+    if (typeof meta.url === 'string' && meta.url && meta.url !== 'about:blank') {
+      mbState.liveUrl = meta.url;
+      mbState.currentInput = meta.url;
+      if (mbInputEl && document.activeElement !== mbInputEl) {
+        mbInputEl.value = meta.url;
+      }
+      const prevWatch = mbState.childOnMediaWatch;
+      mbState.childOnMediaWatch = isYouTubeWatchLikeUrl(meta.url);
+      try {
+        localStorage.setItem('mdv-mb-last-input', meta.url);
+      } catch {}
+      if (prevWatch !== mbState.childOnMediaWatch) {
+        syncMiniBrowserUi();
+      }
+    }
+    if (typeof meta.title === 'string' && meta.title.trim()) {
+      const cleanTitle =
+        meta.title.replace(/\s*-\s*YouTube$/i, '').trim() || meta.title.trim();
+      mbState.currentLabel = cleanTitle;
+      if (mbRestoreLabelEl) {
+        mbRestoreLabelEl.textContent = cleanTitle;
+      }
+      try {
+        localStorage.setItem('mdv-mb-last-label', cleanTitle);
+      } catch {}
+      if (mbState.liveUrl || mbState.currentInput) {
+        recordMiniBrowserRecent(mbState.liveUrl || mbState.currentInput, cleanTitle);
+      }
+    }
+  };
+
   function applyMiniBrowserGeometry() {
     if (!miniBrowserEl) return;
+    const docked = isMiniBrowserEffectivelyDocked();
+    document.body.classList.toggle('has-docked-mini-browser', docked);
+    miniBrowserEl.classList.toggle('is-docked', docked);
+
+    if (docked && sideZoneEl && mbSideDockSlotEl) {
+      const sideRect = sideZoneEl.getBoundingClientRect();
+      const sideW = Math.max(260, Math.round(sideRect.width));
+      const sideH = Math.max(320, Math.round(sideRect.height));
+      document.documentElement.style.setProperty('--mdv-active-side-px', `${sideW}px`);
+
+      const topBarOffset = isMiniBrowserEffectivelyBorderless() ? 0 : 31;
+      const defaultDockH = Math.round((sideW * 9) / 16) + topBarOffset;
+      const minDockH = 150;
+      const maxDockH = Math.max(minDockH, sideH - 180);
+      const rawH = mbState.dockHeight > 0 ? mbState.dockHeight : defaultDockH;
+      const dockH = Math.max(minDockH, Math.min(maxDockH, Math.round(rawH)));
+
+      if (mbSideDockSlotEl.hidden) mbSideDockSlotEl.hidden = false;
+      mbSideDockSlotEl.style.height = `${dockH}px`;
+      mbSideDockSlotEl.style.flexBasis = `${dockH}px`;
+
+      const slotRect = mbSideDockSlotEl.getBoundingClientRect();
+      miniBrowserEl.style.left = `${Math.round(slotRect.left)}px`;
+      miniBrowserEl.style.top = `${Math.round(slotRect.top)}px`;
+      miniBrowserEl.style.right = 'auto';
+      miniBrowserEl.style.bottom = 'auto';
+      miniBrowserEl.style.width = `${Math.max(240, Math.round(slotRect.width))}px`;
+      miniBrowserEl.style.height = `${Math.max(140, Math.round(slotRect.height))}px`;
+      syncNativeMiniBrowserBounds();
+      return;
+    }
+
+    if (mbSideDockSlotEl && !mbSideDockSlotEl.hidden) {
+      mbSideDockSlotEl.hidden = true;
+    }
+    miniBrowserEl.style.left = '';
+    miniBrowserEl.style.top = '';
+    miniBrowserEl.style.right = '';
+    miniBrowserEl.style.bottom = '';
+
     const maxW = Math.max(280, window.innerWidth - 32);
     const maxH = Math.max(180, window.innerHeight - 86);
     const w = Math.max(260, Math.min(maxW, Math.round(mbState.width)));
     const h = Math.max(160, Math.min(maxH, Math.round(mbState.height)));
     miniBrowserEl.style.width = `${w}px`;
     miniBrowserEl.style.height = `${h}px`;
+    syncNativeMiniBrowserBounds();
   }
 
   function recordMiniBrowserRecent(inputStr, labelStr) {
@@ -10744,8 +11069,15 @@
       }
     } else {
       parts.push(
-        `<div class="mdv-mb-home-hint">Escribe arriba para <strong>buscar videos en YouTube</strong> (se reproducen a ventana completa sin bordes) o pega cualquier URL (<code>youtu.be/...</code>, <code>localhost:3000</code>, documentación, etc.).</div>`
+        `<div class="mdv-mb-home-hint">Escribe arriba para <strong>buscar videos en YouTube</strong> (se reproducen al 100% sin bordes) o pega cualquier URL (<code>youtu.be/...</code>, <code>localhost:3000</code>, documentación, etc.).</div>`
       );
+      if (hasNativeMiniWebview) {
+        parts.push(`
+          <div class="mdv-mb-quick-actions">
+            <button type="button" class="mdv-mb-quick-btn" data-mb-open-recent="https://www.youtube.com" data-mb-recent-label="YouTube">▶ Abrir YouTube.com</button>
+            <button type="button" class="mdv-mb-quick-btn" data-mb-open-recent="https://music.youtube.com" data-mb-recent-label="YouTube Music">♫ YouTube Music</button>
+          </div>`);
+      }
     }
 
     if (mbState.recents.length > 0 && !mbState.ytLoading) {
@@ -10776,24 +11108,47 @@
 
     if (!enabled) {
       miniBrowserEl.hidden = true;
-      miniBrowserEl.classList.remove('is-minimized', 'is-fullscreen', 'is-borderless');
+      miniBrowserEl.classList.remove(
+        'is-minimized',
+        'is-fullscreen',
+        'is-borderless',
+        'is-topbar-peek',
+        'is-docked'
+      );
+      document.body.classList.remove('has-docked-mini-browser');
+      if (mbSideDockSlotEl) mbSideDockSlotEl.hidden = true;
+      mbState.topbarPeek = false;
       if (mbRestorePillBtn) mbRestorePillBtn.hidden = true;
       if (mbFrameEl && mbFrameEl.getAttribute('src')) {
         mbFrameEl.setAttribute('src', 'about:blank');
+      }
+      if (hasNativeMiniWebview) {
+        mbState.lastBoundsMsg = '';
+        postNativeWin('mb:close');
       }
       mbState.bootedFrameOnce = false;
       return;
     }
 
     miniBrowserEl.hidden = false;
-    applyMiniBrowserGeometry();
     const borderless = isMiniBrowserEffectivelyBorderless();
+    if (!borderless && mbState.topbarPeek) {
+      mbState.topbarPeek = false;
+    }
     miniBrowserEl.classList.toggle('is-minimized', mbState.minimized);
     miniBrowserEl.classList.toggle('is-fullscreen', mbState.fullscreen && !mbState.minimized);
     miniBrowserEl.classList.toggle('is-borderless', borderless);
+    miniBrowserEl.classList.toggle('is-topbar-peek', borderless && mbState.topbarPeek);
+    applyMiniBrowserGeometry();
 
     if (mbBorderlessBtn) {
       mbBorderlessBtn.classList.toggle('is-active', borderless);
+    }
+    if (mbDockBtn) {
+      mbDockBtn.classList.toggle('is-active', Boolean(mbState.docked));
+      mbDockBtn.title = mbState.docked
+        ? 'Desanclar de la barra lateral (volver a modo flotante)'
+        : 'Anclar abajo en la barra lateral (Clickup, Calendar, Mail y GitHub quedan arriba)';
     }
     if (mbFullBtn) {
       mbFullBtn.classList.toggle('is-active', mbState.fullscreen);
@@ -10805,6 +11160,7 @@
     if (mbRestoreLabelEl) {
       mbRestoreLabelEl.textContent = mbState.currentLabel || 'Mini navegador';
     }
+    requestAnimationFrame(() => syncNativeMiniBrowserBounds());
   }
 
   async function runMiniBrowserYtSearch(query) {
@@ -10846,9 +11202,14 @@
   }
 
   function navigateMiniBrowser(rawInput, { autoplay = true, customLabel = '' } = {}) {
-    const target = resolveMiniBrowserTarget(rawInput, { autoplay });
+    const target = resolveMiniBrowserTarget(rawInput, {
+      autoplay,
+      nativeWebview: hasNativeMiniWebview
+    });
     mbState.currentTarget = target;
     mbState.currentInput = String(rawInput || '').trim();
+    mbState.liveUrl = '';
+    mbState.childOnMediaWatch = null;
     if (mbInputEl && document.activeElement !== mbInputEl) {
       mbInputEl.value = mbState.currentInput;
     }
@@ -10875,6 +11236,12 @@
     }
 
     mbState.currentLabel = customLabel || target.label || 'Mini navegador';
+    mbState.liveUrl = target.nativeUrl || target.externalUrl || target.embedUrl || '';
+    mbState.childOnMediaWatch = isYouTubeWatchLikeUrl(mbState.liveUrl)
+      ? true
+      : target.provider === 'youtube-site'
+        ? false
+        : null;
     try {
       localStorage.setItem('mdv-mb-last-input', mbState.currentInput);
       localStorage.setItem('mdv-mb-last-label', mbState.currentLabel);
@@ -10882,13 +11249,29 @@
     recordMiniBrowserRecent(mbState.currentInput, mbState.currentLabel);
 
     if (mbHomeViewEl) mbHomeViewEl.hidden = true;
+    mbState.bootedFrameOnce = true;
+
+    if (hasNativeMiniWebview) {
+      if (mbFrameEl) {
+        mbFrameEl.hidden = true;
+        if (mbFrameEl.getAttribute('src')) mbFrameEl.setAttribute('src', 'about:blank');
+      }
+      syncMiniBrowserUi();
+      syncNativeMiniBrowserBounds({ force: true });
+      const cinemaOn = mbState.borderlessPref !== '0';
+      const navUrl = target.nativeUrl || target.embedUrl;
+      if (navUrl) {
+        postNativeWin(`mb:nav:${cinemaOn ? '1' : '0'}:${navUrl}`);
+      }
+      return;
+    }
+
     if (mbFrameEl) {
       mbFrameEl.hidden = false;
       if (mbFrameEl.getAttribute('src') !== target.embedUrl) {
         mbFrameEl.setAttribute('src', target.embedUrl);
       }
     }
-    mbState.bootedFrameOnce = true;
     syncMiniBrowserUi();
   }
 
@@ -10957,19 +11340,86 @@
     requestAnimationFrame(() => mbInputEl?.focus());
   });
 
+  mbBackBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (hasNativeMiniWebview) {
+      postNativeWin('mb:back');
+    }
+  });
+
+  mbFwdBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (hasNativeMiniWebview) {
+      postNativeWin('mb:forward');
+    }
+  });
+
+  mbHoverStripEl?.addEventListener('mouseenter', () => {
+    revealMiniBrowserTopbarPeek(2000);
+  });
+
+  mbTopbarEl?.addEventListener('mouseleave', () => {
+    if (mbState.topbarPeek && !miniBrowserEl?.matches(':focus-within')) {
+      clearTimeout(mbPeekHideTimer);
+      mbPeekHideTimer = setTimeout(() => {
+        if (!mbTopbarEl?.matches(':hover') && !miniBrowserEl?.matches(':focus-within')) {
+          mbState.topbarPeek = false;
+          miniBrowserEl?.classList.remove('is-topbar-peek');
+          syncNativeMiniBrowserBounds();
+        }
+      }, 380);
+    }
+  });
+
+  mbInputEl?.addEventListener('focus', () => {
+    syncNativeMiniBrowserBounds();
+  });
+
+  mbInputEl?.addEventListener('blur', () => {
+    setTimeout(() => syncNativeMiniBrowserBounds(), 60);
+  });
+
   mbBorderlessBtn?.addEventListener('click', (e) => {
     e.preventDefault();
     const next = !isMiniBrowserEffectivelyBorderless();
     mbState.borderlessPref = next ? '1' : '0';
+    if (!next) {
+      mbState.topbarPeek = false;
+    }
     localStorage.setItem('mdv-mb-borderless', mbState.borderlessPref);
+    if (hasNativeMiniWebview) {
+      postNativeWin(`mb:cinema:${next ? '1' : '0'}`);
+    }
     syncMiniBrowserUi();
-    showToast(next ? 'Mini navegador: modo sin bordes' : 'Mini navegador: barra fija');
+    showToast(next ? 'Mini navegador: modo cine sin bordes' : 'Mini navegador: vista completa con barra fija');
+  });
+
+  mbDockBtn?.addEventListener('click', (e) => {
+    e.preventDefault();
+    mbState.docked = !mbState.docked;
+    try {
+      localStorage.setItem('mdv-mb-docked', mbState.docked ? '1' : '0');
+    } catch {}
+    if (mbState.docked) {
+      if (mbState.fullscreen) setMiniBrowserFullscreen(false);
+      if (document.body.classList.contains('hide-side-zone')) {
+        toggleSideZone(false);
+      }
+    }
+    syncMiniBrowserUi();
+    showToast(
+      mbState.docked
+        ? 'Mini navegador anclado a la barra lateral'
+        : 'Mini navegador en modo flotante'
+    );
   });
 
   mbReloadBtn?.addEventListener('click', (e) => {
     e.preventDefault();
     if (mbState.currentTarget?.kind === 'yt_search') {
       runMiniBrowserYtSearch(mbState.currentTarget.query);
+    } else if (hasNativeMiniWebview) {
+      postNativeWin('mb:reload');
     } else if (mbState.currentTarget?.embedUrl && mbFrameEl) {
       const url = mbState.currentTarget.embedUrl;
       mbFrameEl.setAttribute('src', 'about:blank');
@@ -10979,7 +11429,8 @@
 
   mbExtBtn?.addEventListener('click', (e) => {
     e.preventDefault();
-    const ext = mbState.currentTarget?.externalUrl || 'https://www.youtube.com';
+    const ext =
+      mbState.liveUrl || mbState.currentTarget?.externalUrl || 'https://www.youtube.com';
     openExternalUrl(ext);
   });
 
@@ -10993,6 +11444,9 @@
     if (mbState.fullscreen) setMiniBrowserFullscreen(false);
     mbState.minimized = true;
     syncMiniBrowserUi();
+    if (hasNativeMiniWebview) {
+      postNativeWin('mb:focus_main');
+    }
     if (focusZone === 'terminal') {
       requestAnimationFrame(() => activeTermPane()?.term?.focus?.());
     }
@@ -11055,6 +11509,16 @@
       e.preventDefault();
       e.stopPropagation();
       const topBarOffset = isMiniBrowserEffectivelyBorderless() ? 0 : 31;
+      if (isMiniBrowserEffectivelyDocked()) {
+        const sideW = sideZoneEl?.getBoundingClientRect().width || mbState.width;
+        mbState.dockHeight = Math.round((sideW * 9) / 16) + topBarOffset;
+        applyMiniBrowserGeometry();
+        try {
+          localStorage.setItem('mdv-mb-dock-height', String(Math.round(mbState.dockHeight)));
+        } catch {}
+        showToast('Mini navegador: altura 16:9 en barra lateral');
+        return;
+      }
       mbState.height = Math.round((mbState.width * 9) / 16) + topBarOffset;
       applyMiniBrowserGeometry();
       try {
@@ -11071,14 +11535,30 @@
       e.preventDefault();
       e.stopPropagation();
       const mode = handleEl.getAttribute('data-mb-resize') || 'nw';
+      const resizingDocked = isMiniBrowserEffectivelyDocked();
+      if (resizingDocked && mode !== 'n') return;
       const startX = e.clientX;
       const startY = e.clientY;
       const rect = miniBrowserEl.getBoundingClientRect();
       const startW = rect.width;
       const startH = rect.height;
+      const pid = e.pointerId;
+      try {
+        handleEl.setPointerCapture?.(pid);
+      } catch {}
       miniBrowserEl.classList.add('is-resizing');
 
       const onMove = (mv) => {
+        if (resizingDocked) {
+          const sideH = Math.max(320, sideZoneEl?.getBoundingClientRect().height || window.innerHeight);
+          const maxDockH = Math.max(150, sideH - 180);
+          mbState.dockHeight = Math.max(
+            150,
+            Math.min(maxDockH, Math.round(startH + (startY - mv.clientY)))
+          );
+          applyMiniBrowserGeometry();
+          return;
+        }
         const maxW = Math.max(280, window.innerWidth - 32);
         const maxH = Math.max(180, window.innerHeight - 86);
         if (mode === 'nw' || mode === 'w') {
@@ -11091,15 +11571,22 @@
       };
 
       const onUp = () => {
+        try {
+          handleEl.releasePointerCapture?.(pid);
+        } catch {}
         miniBrowserEl.classList.remove('is-resizing');
         window.removeEventListener('pointermove', onMove, true);
         window.removeEventListener('pointerup', onUp, true);
         window.removeEventListener('pointercancel', onUp, true);
         try {
-          localStorage.setItem(
-            'mdv-mb-size',
-            JSON.stringify({ w: Math.round(mbState.width), h: Math.round(mbState.height) })
-          );
+          if (resizingDocked) {
+            localStorage.setItem('mdv-mb-dock-height', String(Math.round(mbState.dockHeight)));
+          } else {
+            localStorage.setItem(
+              'mdv-mb-size',
+              JSON.stringify({ w: Math.round(mbState.width), h: Math.round(mbState.height) })
+            );
+          }
         } catch {}
       };
 
@@ -11110,10 +11597,59 @@
   });
 
   window.addEventListener('resize', () => {
-    if (mbState.enabled && !mbState.fullscreen && !mbState.minimized) {
-      applyMiniBrowserGeometry();
+    if (mbState.enabled) {
+      if (!mbState.fullscreen && !mbState.minimized) {
+        applyMiniBrowserGeometry();
+      } else {
+        syncNativeMiniBrowserBounds();
+      }
     }
   });
+
+  if (typeof ResizeObserver !== 'undefined' && sideZoneEl) {
+    const sideDockRo = new ResizeObserver(() => {
+      if (mbState.enabled && mbState.docked && !mbState.fullscreen && !mbState.minimized) {
+        applyMiniBrowserGeometry();
+      }
+    });
+    sideDockRo.observe(sideZoneEl);
+  }
+
+  if (typeof MutationObserver !== 'undefined' && document.body) {
+    const bodySideClassObserver = new MutationObserver(() => {
+      if (mbState.enabled && mbState.docked) {
+        applyMiniBrowserGeometry();
+      }
+    });
+    bodySideClassObserver.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['class']
+    });
+  }
+
+  if (hasNativeMiniWebview && typeof MutationObserver !== 'undefined') {
+    const overlayObserver = new MutationObserver(() => {
+      if (mbState.enabled) syncNativeMiniBrowserBounds();
+    });
+    if (modalEl) {
+      overlayObserver.observe(modalEl, { attributes: true, attributeFilter: ['hidden', 'class'] });
+    }
+    if (settingsPopover) {
+      overlayObserver.observe(settingsPopover, {
+        attributes: true,
+        attributeFilter: ['hidden', 'class']
+      });
+    }
+    document.addEventListener(
+      'click',
+      () => {
+        if (mbState.enabled) {
+          requestAnimationFrame(() => syncNativeMiniBrowserBounds());
+        }
+      },
+      true
+    );
+  }
 
   document.addEventListener(
     'keydown',
