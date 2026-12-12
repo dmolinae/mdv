@@ -424,19 +424,36 @@ fn overlay_live_pty_on_pane_obj(
     let Some(snap) = live_map.get(id_str) else {
         return;
     };
+    let is_markdown = obj
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .map(|k| k == "markdown")
+        .unwrap_or(false);
+    if is_markdown {
+        return;
+    }
+    let is_dedicated_ibx = obj
+        .get("dedicatedInstabox")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     if !snap.cwd.is_empty() {
         if let Some((box_name, rpath)) = instabox::parse_instabox_spec(&snap.cwd) {
-            obj.insert("instabox".to_string(), serde_json::Value::String(box_name));
-            obj.insert("remoteCwd".to_string(), serde_json::Value::String(rpath));
+            if is_dedicated_ibx {
+                obj.insert("instabox".to_string(), serde_json::Value::String(box_name));
+                obj.insert("remoteCwd".to_string(), serde_json::Value::String(rpath));
+            }
         } else {
             obj.insert("cwd".to_string(), serde_json::Value::String(snap.cwd.clone()));
             obj.insert("explicitCwd".to_string(), serde_json::Value::Bool(true));
         }
     }
     if let Some(ref d) = snap.wsl_distro {
-        if !d.is_empty() {
+        if !d.is_empty() && !is_dedicated_ibx {
             obj.insert("wslDistro".to_string(), serde_json::Value::String(d.clone()));
         }
+    }
+    if snap.claude_active && !is_dedicated_ibx {
+        obj.insert("claudeActive".to_string(), serde_json::Value::Bool(true));
     }
     let missing_task_meta = obj
         .get("taskMeta")
@@ -487,6 +504,16 @@ fn overlay_live_ptys_onto_workspace_state(
         if let Some(root_obj) = root.as_object_mut() {
             if let Some(tree) = root_obj.get_mut("termTree") {
                 overlay_live_ptys_on_tree_node(tree, &live_map);
+            }
+            if let Some(tabs_arr) = root_obj.get_mut("tabs").and_then(|v| v.as_array_mut()) {
+                for tab_item in tabs_arr {
+                    if let Some(tab_tree) = tab_item
+                        .as_object_mut()
+                        .and_then(|o| o.get_mut("termTree"))
+                    {
+                        overlay_live_ptys_on_tree_node(tab_tree, &live_map);
+                    }
+                }
             }
             if let Some(hidden_arr) = root_obj.get_mut("hiddenTerms").and_then(|v| v.as_array_mut()) {
                 for item in hidden_arr {
@@ -1074,7 +1101,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.45.2" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.46.2" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1751,7 +1778,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.45.2"></script>
+  <script src="/assets/app.js?v=2.46.2"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -3011,7 +3038,10 @@ async fn api_save_workspace_state_handler(
 ) -> Response {
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(val) if val.is_object() => {
-            save_workspace_state(&state.local_launch_dir, &val);
+            let live_ptys = state.pty_mgr.live_sessions_snapshot();
+            let enriched =
+                overlay_live_ptys_onto_workspace_state(Some(val), &live_ptys).unwrap_or_default();
+            save_workspace_state(&state.local_launch_dir, &enriched);
             Json(serde_json::json!({ "ok": true })).into_response()
         }
         _ => (

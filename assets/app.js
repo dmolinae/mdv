@@ -892,12 +892,21 @@
     }
   }
 
+  let unzoomRepaintRaf = 0;
+  function schedulePostUnzoomRepaint() {
+    if (unzoomRepaintRaf) cancelAnimationFrame(unzoomRepaintRaf);
+    unzoomRepaintRaf = requestAnimationFrame(() => {
+      unzoomRepaintRaf = 0;
+      fitAllTerminals(false, { repaint: true });
+    });
+  }
+
   function clearZoomedTerminalPane({ fit = true } = {}) {
     if (!zoomedTermPaneId) return false;
     zoomedTermPaneId = null;
     syncTerminalZoomUi();
+    schedulePostUnzoomRepaint();
     if (fit) {
-      requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
       setTimeout(() => fitAllTerminals(false, { repaint: true }), 65);
     }
     return true;
@@ -1102,6 +1111,14 @@
         : parseInstaboxUri(node.cwd)
           ? node.localCwd || ''
           : node.cwd || node.localCwd || '';
+    const isClaudeActive = Boolean(
+      !node.dedicatedInstabox && (node.claudeActive || node.pendingAutoResumeClaude)
+    );
+    const savedSessionId = isClaudeActive
+      ? String(
+          node.resumedClaudeSessionId || node.pendingAutoResumeClaude?.sessionId || ''
+        ).trim()
+      : '';
     return {
       type: 'pane',
       id: node.id,
@@ -1113,11 +1130,8 @@
       remoteCwd: node.dedicatedInstabox ? node.remoteCwd || '' : '',
       taskMeta: node.taskMeta || null,
       worktreeMeta: node.worktreeMeta || null,
-      claudeActive: Boolean(node.claudeState && node.claudeState !== 'none'),
-      claudeSessionId:
-        node.claudeState && node.claudeState !== 'none' && node.resumedClaudeSessionId
-          ? String(node.resumedClaudeSessionId).trim()
-          : ''
+      claudeActive: isClaudeActive,
+      claudeSessionId: savedSessionId
     };
   }
 
@@ -1252,18 +1266,22 @@
     try {
       const pendingSidLookups = [];
       for (const p of termPanes.values()) {
-        if (p.claudeState !== 'none' && !p.resumedClaudeSessionId && !p.dedicatedInstabox) {
+        if (
+          (p.claudeActive || p.claudeState !== 'none') &&
+          !p.resumedClaudeSessionId &&
+          !p.dedicatedInstabox
+        ) {
           pendingSidLookups.push(resolveClaudeSessionIdForPane(p));
         }
       }
       if (pendingSidLookups.length > 0) {
         await Promise.race([
           Promise.allSettled(pendingSidLookups),
-          new Promise((r) => setTimeout(r, 120))
+          new Promise((r) => setTimeout(r, 260))
         ]);
       }
     } catch {}
-    await flushWorkspaceStateAsync(200);
+    await flushWorkspaceStateAsync(220);
     workspaceStateFrozenForRestart = true;
     postNativeWin('force_close');
   };
@@ -1436,6 +1454,49 @@
     localStorage.getItem('mdv-term-font') || initCfg.defaultTermFont || 'iosevka';
   if (!TERM_FONTS[currentTermFontKey]) currentTermFontKey = 'iosevka';
   const loadedTermFontKeys = new Set();
+  const pendingTermFontLoads = new Map();
+
+  function notifyAllTerminalsFontMetricsDirty() {
+    for (const tp of termPanes.values()) {
+      tp.needsFontRefit = true;
+      if (!isPaneEffectivelyHidden(tp)) {
+        tp.fitTerminal?.(false, { repaint: true });
+      }
+    }
+  }
+
+  function ensureTerminalFontLoaded(fontKey, termPx) {
+    if (!document.fonts?.load) return;
+    if (loadedTermFontKeys.has(fontKey)) return;
+    const activeProbes = TERM_FONTS[fontKey]?.probes || [];
+    if (!activeProbes.length) {
+      loadedTermFontKeys.add(fontKey);
+      return;
+    }
+    if (pendingTermFontLoads.has(fontKey)) return;
+    const p = Promise.allSettled(
+      activeProbes.slice(0, 3).map((f) => document.fonts.load(`${termPx}px "${f}"`))
+    )
+      .then(() => {
+        pendingTermFontLoads.delete(fontKey);
+        loadedTermFontKeys.add(fontKey);
+        if (currentTermFontKey === fontKey) {
+          notifyAllTerminalsFontMetricsDirty();
+        }
+      })
+      .catch(() => {
+        pendingTermFontLoads.delete(fontKey);
+      });
+    pendingTermFontLoads.set(fontKey, p);
+  }
+
+  try {
+    document.fonts?.ready?.then?.(() => {
+      if (termPanes.size > 0) {
+        notifyAllTerminalsFontMetricsDirty();
+      }
+    });
+  } catch {}
 
   function resolveTermFontStack(key = currentTermFontKey) {
     return (TERM_FONTS[key] || TERM_FONTS.iosevka).stack;
@@ -1648,6 +1709,7 @@
       popover.hidden = true;
       root.classList.remove('is-open');
       trigger.setAttribute('aria-expanded', 'false');
+      scheduleSyncNativeMiniBrowserBounds();
       if (restoreTerminalFocus && focusZone === 'terminal') {
         activeTermPane()?.term?.focus?.();
       }
@@ -1683,6 +1745,7 @@
       root.classList.add('is-open');
       trigger.setAttribute('aria-expanded', 'true');
       positionPopover();
+      scheduleSyncNativeMiniBrowserBounds();
       requestAnimationFrame(() => {
         updateHighlightDom();
         if (searchable) {
@@ -1768,6 +1831,7 @@
 
     const api = {
       root,
+      popover,
       open,
       close,
       positionPopover,
@@ -3141,6 +3205,39 @@
     if (isWslMenuOpen()) positionWslPopover();
   });
 
+  // Watch OS monitor DPI / Retina <-> external monitor transitions where CSS size doesn't change
+  (function watchDevicePixelRatioChanges() {
+    if (typeof window.matchMedia !== 'function') return;
+    let dprMql = null;
+    const onDprChange = () => {
+      bindDprMedia();
+      if (termPanes.size > 0) {
+        requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
+      }
+    };
+    function bindDprMedia() {
+      try {
+        if (dprMql) {
+          if (typeof dprMql.removeEventListener === 'function') {
+            dprMql.removeEventListener('change', onDprChange);
+          } else if (typeof dprMql.removeListener === 'function') {
+            dprMql.removeListener(onDprChange);
+          }
+        }
+        const curDpr = window.devicePixelRatio || 1;
+        dprMql = window.matchMedia(`(resolution: ${curDpr}dppx)`);
+        if (dprMql) {
+          if (typeof dprMql.addEventListener === 'function') {
+            dprMql.addEventListener('change', onDprChange);
+          } else if (typeof dprMql.addListener === 'function') {
+            dprMql.addListener(onDprChange);
+          }
+        }
+      } catch {}
+    }
+    bindDprMedia();
+  })();
+
   let wslCombobox = null;
   let uiScaleCombobox = null;
   let fontPtCombobox = null;
@@ -3167,22 +3264,20 @@
 
     const refreshAllTerms = () => {
       for (const tp of termPanes.values()) {
+        tp.needsFontRefit = true;
         if (tp.term) {
           tp.term.options.fontFamily = stack;
-          try {
-            tp.term._core?._charSizeService?.measure?.();
-            tp.term.clearTextureAtlas?.();
-          } catch {}
-          tp.fitTerminal?.();
+          if (!isPaneEffectivelyHidden(tp)) {
+            tp.fitTerminal?.(false, { repaint: true });
+          }
         }
       }
     };
 
     refreshAllTerms();
     if (document.fonts?.load && probes.length) {
-      Promise.allSettled(probes.slice(0, 3).map((f) => document.fonts.load(`${termPx}px "${f}"`))).then(
-        () => refreshAllTerms()
-      );
+      loadedTermFontKeys.delete(validKey);
+      ensureTerminalFontLoaded(validKey, termPx);
     }
 
     if (persist) {
@@ -3260,13 +3355,12 @@
     }
     const termPx = computeTermFontSize();
     for (const tp of termPanes.values()) {
+      tp.needsFontRefit = true;
       if (tp.term) {
         tp.term.options.fontSize = termPx;
-        try {
-          tp.term._core?._charSizeService?.measure?.();
-          tp.term.clearTextureAtlas?.();
-        } catch {}
-        tp.fitTerminal?.();
+        if (!isPaneEffectivelyHidden(tp)) {
+          tp.fitTerminal?.(false, { repaint: true });
+        }
       }
     }
 
@@ -3398,11 +3492,11 @@
     showToast(wide ? 'Ancho: expandido' : 'Ancho: lectura');
   }
 
-  function fitAllTerminals(forceSend = false, { repaint = false } = {}) {
+  function fitAllTerminals(forceSend = false, { repaint = false, deferPtyResize = false } = {}) {
     for (const tp of termPanes.values()) {
       if (isPaneEffectivelyHidden(tp)) continue;
       if (zoomedTermPaneId && tp.id !== zoomedTermPaneId) continue;
-      tp.fitTerminal?.(forceSend, { repaint });
+      tp.fitTerminal?.(forceSend, { repaint, deferPtyResize });
     }
   }
 
@@ -3415,7 +3509,7 @@
 
   function scheduleLightweightVisibleRepaint() {
     const now = Date.now();
-    if (winFocusRepaintRaf || now - lastWinFocusRepaintAt < 220) return;
+    if (winFocusRepaintRaf || now - lastWinFocusRepaintAt < 180) return;
     lastWinFocusRepaintAt = now;
     winFocusRepaintRaf = requestAnimationFrame(() => {
       winFocusRepaintRaf = 0;
@@ -3423,7 +3517,7 @@
       for (const tp of termPanes.values()) {
         if (isPaneEffectivelyHidden(tp)) continue;
         if (zoomedTermPaneId && tp.id !== zoomedTermPaneId) continue;
-        tp.fitTerminal?.(false, { repaint: true });
+        tp.refreshCanvas?.();
       }
     });
   }
@@ -3491,6 +3585,18 @@
       recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: true });
       return;
     }
+    // Continuously resolve missing Claude session IDs across all panes (including hidden & parked tabs)
+    // so `workspace-state.json` always has the exact `--resume` UUID saved before any close or update!
+    for (const tp of termPanes.values()) {
+      if (
+        tp.claudeActive &&
+        !tp.resumedClaudeSessionId &&
+        !tp.pendingAutoResumeClaude &&
+        !tp.dedicatedInstabox
+      ) {
+        resolveClaudeSessionIdForPane(tp);
+      }
+    }
     if (document.visibilityState !== 'hidden' && termWatchdogTick % 4 === 0) {
       for (const tp of termPanes.values()) {
         tp.ensureHealthyConnection?.({ afterWake: false, repaint: false });
@@ -3525,17 +3631,17 @@
 
   window.addEventListener('blur', () => {
     lastWindowBlurAt = Date.now();
+    if (isDraggingSplit) {
+      isDraggingSplit = false;
+      requestAnimationFrame(() => fitAllTerminals(false, { repaint: true }));
+    }
   });
   window.addEventListener('focus', () => {
     lastWindowFocusAt = Date.now();
     restoreTerminalDomFocusOnWindowActivate();
     if (document.visibilityState !== 'hidden') {
-      if (isMacPlatform) {
-        recoverAllTerminals({ afterWake: false, repaint: false, clearAtlas: false });
-      } else {
-        recoverAllTerminals({ afterWake: false, repaint: false, clearAtlas: false });
-        scheduleLightweightVisibleRepaint();
-      }
+      recoverAllTerminals({ afterWake: false, repaint: false, clearAtlas: false });
+      scheduleLightweightVisibleRepaint();
     }
   });
   window.addEventListener('pageshow', () => {
@@ -3549,7 +3655,7 @@
     restoreTerminalDomFocusOnWindowActivate();
     if (fromMinimize) {
       recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: true });
-    } else if (!isMacPlatform) {
+    } else {
       recoverAllTerminals({ afterWake: false, repaint: false, clearAtlas: false });
       scheduleLightweightVisibleRepaint();
     }
@@ -3564,31 +3670,41 @@
   zoneResizerEl?.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     isDraggingSplit = true;
-    zoneResizerEl.setPointerCapture(e.pointerId);
+    try { zoneResizerEl.setPointerCapture(e.pointerId); } catch {}
     zoneResizerEl.classList.add('is-dragging');
     let dragRaf = 0;
+    let finished = false;
     const onMove = (ev) => {
       const clientX = ev.clientX;
       if (dragRaf) return;
       dragRaf = requestAnimationFrame(() => {
         dragRaf = 0;
+        if (!workspaceEl) return;
         const wsRect = workspaceEl.getBoundingClientRect();
+        if (wsRect.width <= 0) return;
         const rightWidth = Math.max(320, Math.min(wsRect.width * 0.74, wsRect.right - clientX));
         const pct = `${((rightWidth / wsRect.width) * 100).toFixed(2)}vw`;
         workspaceEl.style.setProperty('--mdv-side-width', pct);
         localStorage.setItem('mdv-side-width', pct);
+        fitAllTerminals(false, { repaint: true, deferPtyResize: true });
       });
     };
     const onUp = () => {
+      if (finished) return;
+      finished = true;
       isDraggingSplit = false;
       if (dragRaf) cancelAnimationFrame(dragRaf);
       zoneResizerEl.classList.remove('is-dragging');
       zoneResizerEl.removeEventListener('pointermove', onMove);
       zoneResizerEl.removeEventListener('pointerup', onUp);
+      zoneResizerEl.removeEventListener('pointercancel', onUp);
+      zoneResizerEl.removeEventListener('lostpointercapture', onUp);
       fitAllTerminals(false, { repaint: true });
     };
     zoneResizerEl.addEventListener('pointermove', onMove);
     zoneResizerEl.addEventListener('pointerup', onUp);
+    zoneResizerEl.addEventListener('pointercancel', onUp);
+    zoneResizerEl.addEventListener('lostpointercapture', onUp);
   });
 
   zoneResizerEl?.addEventListener('dblclick', () => {
@@ -4206,6 +4322,7 @@
       onlyPane.worktreeMeta ||
       onlyPane.dedicatedInstabox ||
       onlyPane.instabox ||
+      onlyPane.claudeActive ||
       onlyPane.claudeState !== 'none' ||
       onlyPane.hadUserInput ||
       onlyPane.pendingAutoResumeClaude
@@ -4284,9 +4401,37 @@
       const isClaudeBin =
         bin === 'claude' ||
         bin === 'claude.exe' ||
+        bin === 'claude.cmd' ||
         bin === 'claude-code' ||
         tokens[idx].toLowerCase().includes('@anthropic-ai/claude-code');
       if (!isClaudeBin) continue;
+
+      let isNonInteractive = false;
+      for (let i = idx + 1; i < tokens.length; i++) {
+        const a = tokens[i];
+        if (a === '--') break;
+        if (
+          [
+            '-v',
+            '--version',
+            '-h',
+            '--help',
+            '-p',
+            '--print',
+            'mcp',
+            'config',
+            'update',
+            'doctor',
+            'install',
+            'plugin',
+            'auth'
+          ].includes(a)
+        ) {
+          isNonInteractive = true;
+          break;
+        }
+      }
+      if (isNonInteractive) return null;
 
       let isContinue = false;
       let sawResume = false;
@@ -4330,6 +4475,123 @@
     return null;
   }
 
+  function collectClaimedClaudeSessionIds({ excludePane = null } = {}) {
+    const seenLow = new Set();
+    const out = [];
+    const addSid = (raw) => {
+      const s = String(raw || '').trim();
+      if (!s) return;
+      const low = s.toLowerCase();
+      if (!seenLow.has(low)) {
+        seenLow.add(low);
+        out.push(s);
+      }
+    };
+    for (const p of termPanes.values()) {
+      if (excludePane && p === excludePane) continue;
+      if (p.claudeActive || p.claudeState !== 'none' || p.pendingAutoResumeClaude) {
+        addSid(p.resumedClaudeSessionId);
+        addSid(p.pendingAutoResumeClaude?.sessionId);
+      }
+    }
+    for (const claimed of claimedAutoResumeSessionIds) {
+      if (
+        excludePane &&
+        String(excludePane.resumedClaudeSessionId || '').toLowerCase() ===
+          String(claimed || '').toLowerCase()
+      ) {
+        continue;
+      }
+      addSid(claimed);
+    }
+    return out;
+  }
+
+  function isClaudeSessionIdClaimedByOtherPane(pane, candidateSid) {
+    const clean = String(candidateSid || '').trim().toLowerCase();
+    if (!clean) return false;
+    for (const p of termPanes.values()) {
+      if (p === pane) continue;
+      if (!p.claudeActive && p.claudeState === 'none' && !p.pendingAutoResumeClaude) continue;
+      const pSid = String(
+        p.resumedClaudeSessionId || p.pendingAutoResumeClaude?.sessionId || ''
+      )
+        .trim()
+        .toLowerCase();
+      if (pSid && pSid === clean) return true;
+    }
+    return false;
+  }
+
+  function buildKnownTasksForPaneClaudeLookup(pane) {
+    if (!pane) return [];
+    if (pane.taskMeta?.id && !isNonClickUpItemKey(pane.taskMeta.id)) {
+      const code =
+        extractCleanTaskCodeForPane(pane) ||
+        String(pane.taskMeta.code || '')
+          .trim()
+          .replace(/^#+/, '');
+      return [{ id: String(pane.taskMeta.id), code: code || undefined }];
+    }
+    if (pane.worktreeMeta?.taskId && !isNonClickUpItemKey(pane.worktreeMeta.taskId)) {
+      const wtCode = String(pane.worktreeMeta.code || '')
+        .trim()
+        .replace(/^#+/, '');
+      return [{ id: String(pane.worktreeMeta.taskId), code: wtCode || undefined }];
+    }
+    return [];
+  }
+
+  function notePaneClaudeInvocation(pane, rawCmdLine, { fromAutoResume = false } = {}) {
+    if (!pane || pane.dedicatedInstabox) return null;
+    const claudeInv = parseClaudeShellInvocation(rawCmdLine);
+    if (!claudeInv) return null;
+
+    pane.claudeActive = true;
+    pane._backendConfirmedClaudeActive = false;
+    pane.claudeAutoResumeGraceUntil = Date.now() + 18000;
+    pane.claudeWatchSince = Date.now();
+    pane.claudeLaunchMode = claudeInv.mode;
+
+    if (claudeInv.mode === 'resume_query' && claudeInv.sessionQuery) {
+      const q = claudeInv.sessionQuery.trim();
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(q)) {
+        pane.resumedClaudeSessionId = q;
+      } else {
+        if (!fromAutoResume) pane.resumedClaudeSessionId = '';
+        resolveClaudeSessionIdForPane(pane, { sessionQuery: q });
+        schedulePaneClaudeSessionIdTrack(pane, [900, 2600], { sessionQuery: q });
+      }
+      if (!pane.taskMeta && !pane.worktreeMeta) {
+        resolveAndAssociateClaudeSessionForPane(pane, { sessionQuery: q });
+        schedulePaneClaudeSessionProbe(pane, [1200], { sessionQuery: q });
+      }
+    } else if (claudeInv.mode === 'continue') {
+      if (!fromAutoResume) pane.resumedClaudeSessionId = '';
+      resolveClaudeSessionIdForPane(pane, { isContinue: true });
+      schedulePaneClaudeSessionIdTrack(pane, [900, 2600, 5500], { isContinue: true });
+      if (!pane.taskMeta && !pane.worktreeMeta) {
+        resolveAndAssociateClaudeSessionForPane(pane, { isContinue: true });
+        schedulePaneClaudeSessionProbe(pane, [1200], { isContinue: true });
+      }
+    } else if (claudeInv.mode === 'resume_picker') {
+      if (!fromAutoResume) pane.resumedClaudeSessionId = '';
+      schedulePaneClaudeSessionIdTrack(pane, [1000, 2600, 5500, 10000]);
+      if (!pane.taskMeta && !pane.worktreeMeta) {
+        schedulePaneClaudeSessionProbe(pane, [900, 2400]);
+      }
+    } else {
+      if (!fromAutoResume) pane.resumedClaudeSessionId = '';
+      schedulePaneClaudeSessionIdTrack(pane, [900, 2500, 5500, 11000]);
+      if (!pane.taskMeta && !pane.worktreeMeta) {
+        schedulePaneClaudeSessionProbe(pane, [600, 2200]);
+      }
+    }
+
+    scheduleSaveWorkspaceState();
+    return claudeInv;
+  }
+
   async function resolveAndAssociateClaudeSessionForPane(pane, opts = {}) {
     if (!pane || pane.taskMeta || pane.worktreeMeta) return false;
     if (pane.claudeResolveInFlight) {
@@ -4352,6 +4614,7 @@
           id: t.id,
           code: resolveStrictTaskCodeForSessions(t)
         }));
+      const excludeSessionIds = collectClaimedClaudeSessionIds({ excludePane: pane });
 
       const res = await fetch('/api/clickup/resolve-claude-session', {
         method: 'POST',
@@ -4364,15 +4627,22 @@
           ptySessionId: pane.id,
           activeSinceMs: opts.activeSinceMs || pane.claudeWatchSince || undefined,
           oscTitle: pane.lastOscTitle || undefined,
-          knownTasks
+          knownTasks,
+          excludeSessionIds
         })
       });
       if (!res.ok) return false;
       const data = await res.json().catch(() => null);
       if (!data?.ok) return false;
       if (data.sessionId && !pane.resumedClaudeSessionId) {
-        pane.resumedClaudeSessionId = String(data.sessionId).trim();
-        scheduleSaveWorkspaceState();
+        const candSid = String(data.sessionId).trim();
+        if (
+          candSid &&
+          (opts.sessionQuery || !isClaudeSessionIdClaimedByOtherPane(pane, candSid))
+        ) {
+          pane.resumedClaudeSessionId = candSid;
+          scheduleSaveWorkspaceState();
+        }
       }
       if (pane.taskMeta || pane.worktreeMeta) return false;
 
@@ -4793,6 +5063,14 @@
     let blinkTimer = null;
     let blinkVisible = true;
     let isDisposed = false;
+    let lastFontMetricsKey = '';
+    let lastMeasuredDpr = 0;
+    let cachedDevCharW = 9;
+    let cachedDevCharH = 18;
+    let lastAppliedCssW = -1;
+    let lastAppliedCssH = -1;
+
+    const resolveDpr = () => window.devicePixelRatio || browserService?.dpr || 1;
 
     const clearAtlas = () => {
       glyphMap.clear();
@@ -4802,13 +5080,21 @@
       lastAtlasFont = '';
     };
 
-    const rebuildFontsAndMetrics = () => {
-      const dpr = browserService?.dpr || window.devicePixelRatio || 1;
+    const syncFontMetrics = () => {
+      const dpr = resolveDpr();
       const opts = optionsService.rawOptions;
       const fontPx = Math.max(5, +((opts.fontSize || 14.67) * dpr).toFixed(2));
       const fam = opts.fontFamily || 'monospace';
       const wNorm = opts.fontWeight || 'normal';
       const wBold = opts.fontWeightBold || 'bold';
+      const letterSp = Math.round((opts.letterSpacing || 0) * dpr);
+      const lineH = opts.lineHeight || 1;
+      const metricsKey = `${dpr}|${fontPx}|${fam}|${wNorm}|${wBold}|${letterSp}|${lineH}`;
+      if (metricsKey === lastFontMetricsKey) {
+        return false;
+      }
+      lastFontMetricsKey = metricsKey;
+      lastMeasuredDpr = dpr;
 
       fontNormal = `${wNorm} ${fontPx}px ${fam}`;
       fontBold = `${wBold} ${fontPx}px ${fam}`;
@@ -4817,41 +5103,44 @@
 
       atlasCtx.font = fontNormal;
       atlasCtx.textBaseline = 'alphabetic';
-      const m = atlasCtx.measureText('M');
-      const cellH = dimensions.device.cell.height;
+      const mW = atlasCtx.measureText('W');
+      const measuredDevW = mW.width > 1 ? mW.width : (charSizeService.width || 8.5) * dpr;
+      const measuredDevH =
+        typeof mW.fontBoundingBoxAscent === 'number' &&
+        typeof mW.fontBoundingBoxDescent === 'number' &&
+        mW.fontBoundingBoxAscent > 0
+          ? mW.fontBoundingBoxAscent + mW.fontBoundingBoxDescent
+          : (charSizeService.height || (opts.fontSize || 14.67) * 1.18) * dpr;
+
+      cachedDevCharW = Math.max(1, Math.round(measuredDevW));
+      cachedDevCharH = Math.max(1, Math.round(measuredDevH));
+      const devCellH = Math.max(1, Math.floor(cachedDevCharH * lineH));
+
+      const mM = atlasCtx.measureText('M');
       if (
-        typeof m.fontBoundingBoxAscent === 'number' &&
-        typeof m.fontBoundingBoxDescent === 'number' &&
-        m.fontBoundingBoxAscent > 0
+        typeof mM.fontBoundingBoxAscent === 'number' &&
+        typeof mM.fontBoundingBoxDescent === 'number' &&
+        mM.fontBoundingBoxAscent > 0
       ) {
-        const total = m.fontBoundingBoxAscent + m.fontBoundingBoxDescent;
-        textBaselineOffset = Math.round((cellH - total) / 2 + m.fontBoundingBoxAscent);
+        const total = mM.fontBoundingBoxAscent + mM.fontBoundingBoxDescent;
+        textBaselineOffset = Math.round((devCellH - total) / 2 + mM.fontBoundingBoxAscent);
       } else {
-        const asc = m.actualBoundingBoxAscent || fontPx * 0.78;
-        const desc = m.actualBoundingBoxDescent || fontPx * 0.22;
-        textBaselineOffset = Math.round((cellH - (asc + desc)) / 2 + asc);
+        const asc = mM.actualBoundingBoxAscent || fontPx * 0.78;
+        const desc = mM.actualBoundingBoxDescent || fontPx * 0.22;
+        textBaselineOffset = Math.round((devCellH - (asc + desc)) / 2 + asc);
       }
       clearAtlas();
+      return true;
     };
 
     const updateDimensions = (repaintOnClear = true) => {
-      const dpr = browserService?.dpr || window.devicePixelRatio || 1;
+      syncFontMetrics();
+      const dpr = lastMeasuredDpr || resolveDpr();
       const opts = optionsService.rawOptions;
       const cols = Math.max(1, bufferService.cols || 80);
       const rows = Math.max(1, bufferService.rows || 24);
-      const fontPx = Math.max(5, +((opts.fontSize || 14.67) * dpr).toFixed(2));
-      atlasCtx.font = `${opts.fontWeight || 'normal'} ${fontPx}px ${opts.fontFamily || 'monospace'}`;
-      const m = atlasCtx.measureText('W');
-      const measuredDevW = m.width > 1 ? m.width : (charSizeService.width || 8.5) * dpr;
-      const measuredDevH =
-        typeof m.fontBoundingBoxAscent === 'number' &&
-        typeof m.fontBoundingBoxDescent === 'number' &&
-        m.fontBoundingBoxAscent > 0
-          ? m.fontBoundingBoxAscent + m.fontBoundingBoxDescent
-          : (charSizeService.height || (opts.fontSize || 14.67) * 1.18) * dpr;
-
-      const devCharW = Math.max(1, Math.round(measuredDevW));
-      const devCharH = Math.max(1, Math.round(measuredDevH));
+      const devCharW = cachedDevCharW;
+      const devCharH = cachedDevCharH;
       const letterSp = Math.round((opts.letterSpacing || 0) * dpr);
       const devCellW = Math.max(1, devCharW + letterSp);
       const devCellH = Math.max(1, Math.floor(devCharH * (opts.lineHeight || 1)));
@@ -4865,23 +5154,31 @@
       dimensions.device.canvas.width = devCellW * cols;
       dimensions.device.canvas.height = devCellH * rows;
 
-      dimensions.css.canvas.width = Math.round(dimensions.device.canvas.width / dpr);
-      dimensions.css.canvas.height = Math.round(dimensions.device.canvas.height / dpr);
-      dimensions.css.cell.width = dimensions.css.canvas.width / cols;
-      dimensions.css.cell.height = dimensions.css.canvas.height / rows;
+      const cssW = Math.round(dimensions.device.canvas.width / dpr);
+      const cssH = Math.round(dimensions.device.canvas.height / dpr);
+      dimensions.css.canvas.width = cssW;
+      dimensions.css.canvas.height = cssH;
+      dimensions.css.cell.width = cssW / cols;
+      dimensions.css.cell.height = cssH / rows;
 
       let canvasCleared = false;
       if (canvas.width !== dimensions.device.canvas.width || canvas.height !== dimensions.device.canvas.height) {
         canvas.width = dimensions.device.canvas.width;
         canvas.height = dimensions.device.canvas.height;
+        ctx.imageSmoothingEnabled = false;
         canvasCleared = true;
       }
-      canvas.style.width = `${dimensions.css.canvas.width}px`;
-      canvas.style.height = `${dimensions.css.canvas.height}px`;
-      screenEl.style.width = `${dimensions.css.canvas.width}px`;
-      screenEl.style.height = `${dimensions.css.canvas.height}px`;
+      if (cssW !== lastAppliedCssW || cssH !== lastAppliedCssH) {
+        lastAppliedCssW = cssW;
+        lastAppliedCssH = cssH;
+        const wPx = `${cssW}px`;
+        const hPx = `${cssH}px`;
+        canvas.style.width = wPx;
+        canvas.style.height = hPx;
+        screenEl.style.width = wPx;
+        screenEl.style.height = hPx;
+      }
 
-      rebuildFontsAndMetrics();
       if (repaintOnClear && canvasCleared && bufferService.rows > 0) {
         renderRows(0, bufferService.rows - 1);
       }
@@ -5102,6 +5399,13 @@
       const buf = bufferService.buffer;
       const cols = bufferService.cols;
       const rows = bufferService.rows;
+      if (cols <= 0 || rows <= 0) return;
+      if (
+        canvas.width !== cols * dimensions.device.cell.width ||
+        canvas.height !== rows * dimensions.device.cell.height
+      ) {
+        updateDimensions(false);
+      }
       const cellW = dimensions.device.cell.width;
       const cellH = dimensions.device.cell.height;
       const colors = themeService.colors;
@@ -5141,11 +5445,11 @@
       const selMinCol = selColMode ? Math.min(selC0, selC1) : 0;
       const selMaxCol = selColMode ? Math.max(selC0, selC1) : 0;
 
-      const sRow = Math.max(0, startRow);
-      const eRow = Math.min(rows - 1, endRow);
+      const sRow = Math.max(0, startRow ?? 0);
+      const eRow = Math.min(rows - 1, endRow ?? rows - 1);
       const rowWidthPx = cols * cellW;
       const ulH = Math.max(1, Math.round(cellH / 16));
-      const dpr = browserService?.dpr || window.devicePixelRatio || 1;
+      const dpr = lastMeasuredDpr || resolveDpr();
       let curFillStyle = '';
       const setFill = (css) => {
         if (curFillStyle !== css) {
@@ -5417,6 +5721,16 @@
         }
         return;
       }
+      if (
+        key === 'fontSize' ||
+        key === 'fontFamily' ||
+        key === 'fontWeight' ||
+        key === 'fontWeightBold' ||
+        key === 'letterSpacing' ||
+        key === 'lineHeight'
+      ) {
+        lastFontMetricsKey = '';
+      }
       updateDimensions(false);
       syncBlinkTimer();
       if (bufferService.rows > 0) {
@@ -5429,23 +5743,28 @@
     // `mdv` already pauses hidden background terminals explicitly via `pane.isHidden` + `setOutputPaused`!
     const ensureRenderServiceReady = () => {
       const rs = core._renderService;
-      if (!rs) return;
+      if (!rs) return false;
       try { rs._observerDisposable?.clear?.(); } catch {}
+      rs._registerIntersectionObserver = () => {};
       rs._handleIntersectionChange = () => {};
-      if (rs._isPaused) {
+      if (rs._isPaused || rs._needsFullRefresh) {
         rs._isPaused = false;
         try { rs._pausedResizeTask?.flush?.(); } catch {}
         rs._needsFullRefresh = false;
+        return true;
       }
+      return false;
     };
 
     const onCanvasContextLost = (ev) => {
       try { ev.preventDefault(); } catch {}
+      lastFontMetricsKey = '';
       clearAtlas();
     };
     const onCanvasContextRestored = () => {
       if (isDisposed) return;
       ensureRenderServiceReady();
+      lastFontMetricsKey = '';
       clearAtlas();
       updateDimensions(false);
       if (bufferService.rows > 0) {
@@ -5536,7 +5855,43 @@
         }
       },
       clearTextureAtlas() {
+        lastFontMetricsKey = '';
         clearAtlas();
+      },
+      invalidateFontMetrics() {
+        lastFontMetricsKey = '';
+        clearAtlas();
+      },
+      syncFontMetricsIfNeeded() {
+        if (syncFontMetrics()) {
+          updateDimensions(false);
+          return true;
+        }
+        return false;
+      },
+      getDpr() {
+        return lastMeasuredDpr || resolveDpr();
+      },
+      needsCanvasSync() {
+        return (
+          lastFontMetricsKey === '' ||
+          resolveDpr() !== lastMeasuredDpr ||
+          canvas.width !== dimensions.device.canvas.width ||
+          canvas.height !== dimensions.device.canvas.height
+        );
+      },
+      paintViewport() {
+        if (isDisposed) return;
+        ensureRenderServiceReady();
+        if (this.needsCanvasSync()) {
+          updateDimensions(false);
+        }
+        if (bufferService.rows > 0) {
+          renderRows(0, bufferService.rows - 1);
+        }
+      },
+      getAtlasGlyphCount() {
+        return glyphMap.size;
       },
       forceRepaint() {
         if (isDisposed) return;
@@ -5569,6 +5924,7 @@
     };
 
     core._renderService.setRenderer(renderer);
+    term._mdvFastRenderer = renderer;
     syncBlinkTimer();
     return renderer;
   }
@@ -5754,10 +6110,15 @@
     );
   }
 
-  async function resolveClaudeSessionIdForPane(pane) {
-    if (!pane || pane.dedicatedInstabox || pane.claudeState === 'none') return '';
-    if (pane.resumedClaudeSessionId) return pane.resumedClaudeSessionId;
-    if (pane._claudeSidResolveInFlight) return '';
+  async function resolveClaudeSessionIdForPane(pane, opts = {}) {
+    if (!pane || pane.dedicatedInstabox || (!pane.claudeActive && pane.claudeState === 'none')) {
+      return '';
+    }
+    if (pane.resumedClaudeSessionId && !opts.force) return pane.resumedClaudeSessionId;
+    if (pane._claudeSidResolveInFlight) {
+      pane._claudeSidQueuedOpts = { ...(pane._claudeSidQueuedOpts || {}), ...opts };
+      return '';
+    }
     pane._claudeSidResolveInFlight = true;
     try {
       const paneCwd =
@@ -5766,22 +6127,33 @@
         '';
       const paneWsl =
         (!pane.instabox && pane.wslDistro) || resolveCurrentWslDistro() || undefined;
+      const knownTasks = buildKnownTasksForPaneClaudeLookup(pane);
+      const excludeSessionIds = collectClaimedClaudeSessionIds({ excludePane: pane });
       const res = await fetch('/api/clickup/resolve-claude-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          sessionQuery: opts.sessionQuery || undefined,
+          isContinue: Boolean(opts.isContinue),
           cwd: paneCwd || undefined,
           wslDistro: paneWsl,
           ptySessionId: pane.id,
-          activeSinceMs: pane.claudeWatchSince || undefined,
+          activeSinceMs: opts.activeSinceMs || pane.claudeWatchSince || undefined,
           oscTitle: pane.lastOscTitle || undefined,
-          knownTasks: []
+          knownTasks,
+          excludeSessionIds
         })
       });
       if (!res.ok) return '';
       const data = await res.json().catch(() => null);
-      if (data?.ok && data.sessionId && pane.claudeState !== 'none') {
-        pane.resumedClaudeSessionId = String(data.sessionId).trim();
+      const candSid = String(data?.sessionId || '').trim();
+      if (
+        data?.ok &&
+        candSid &&
+        (pane.claudeActive || pane.claudeState !== 'none') &&
+        (opts.sessionQuery || !isClaudeSessionIdClaimedByOtherPane(pane, candSid))
+      ) {
+        pane.resumedClaudeSessionId = candSid;
         scheduleSaveWorkspaceState();
         return pane.resumedClaudeSessionId;
       }
@@ -5790,62 +6162,98 @@
       return '';
     } finally {
       pane._claudeSidResolveInFlight = false;
+      const queued = pane._claudeSidQueuedOpts;
+      pane._claudeSidQueuedOpts = null;
+      if (queued && !pane.resumedClaudeSessionId && (pane.claudeActive || pane.claudeState !== 'none')) {
+        resolveClaudeSessionIdForPane(pane, queued);
+      }
     }
   }
 
   const claimedAutoResumeSessionIds = new Set();
+  const claimedAutoResumeCwds = new Set();
+  let autoResumeResolveChain = Promise.resolve();
+
+  function runAutoResumeCommandOnPane(pane, cmdLine) {
+    pane._runningAutoResumeCmd = true;
+    try {
+      pane.runShellCommand(cmdLine);
+    } finally {
+      pane._runningAutoResumeCmd = false;
+    }
+  }
 
   async function triggerAutoResumeClaudeForPane(pane, autoRes) {
     if (!pane || pane.dedicatedInstabox || !autoRes) return;
+    pane.claudeActive = true;
+    pane._backendConfirmedClaudeActive = false;
+    pane.claudeAutoResumeGraceUntil = Date.now() + 20000;
+    const paneCwd =
+      (!pane.instabox && !parseInstaboxUri(pane.liveCwd) && pane.liveCwd) ||
+      (!pane.instabox && pane.cwd) ||
+      '';
+    const normCwd = normalizeComparablePath(paneCwd);
     let rawSid = String(autoRes.sessionId || '').trim();
     if (rawSid && /^[A-Za-z0-9._-]+$/.test(rawSid)) {
       claimedAutoResumeSessionIds.add(rawSid);
+      if (normCwd) claimedAutoResumeCwds.add(normCwd);
       pane.resumedClaudeSessionId = rawSid;
-      pane.runShellCommand(`claude --resume "${rawSid}"`);
+      runAutoResumeCommandOnPane(pane, `claude --resume "${rawSid}"`);
     } else {
-      let resolvedSid = '';
-      try {
-        const paneCwd =
-          (!pane.instabox && !parseInstaboxUri(pane.liveCwd) && pane.liveCwd) ||
-          (!pane.instabox && pane.cwd) ||
-          '';
-        const paneWsl =
-          (!pane.instabox && pane.wslDistro) || resolveCurrentWslDistro() || undefined;
-        const knownTasks =
-          pane.taskMeta?.id && !isNonClickUpItemKey(pane.taskMeta.id)
-            ? [{ id: pane.taskMeta.id, code: String(pane.taskMeta.code || '').replace(/^#+/, '') }]
-            : [];
-        const res = await fetch('/api/clickup/resolve-claude-session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            isContinue: true,
-            cwd: paneCwd || undefined,
-            wslDistro: paneWsl,
-            ptySessionId: pane.id,
-            knownTasks
-          })
-        });
-        if (res.ok) {
-          const data = await res.json().catch(() => null);
-          const cand = String(data?.sessionId || '').trim();
-          if (
-            data?.ok &&
-            cand &&
-            /^[A-Za-z0-9._-]+$/.test(cand) &&
-            !claimedAutoResumeSessionIds.has(cand)
-          ) {
-            resolvedSid = cand;
+      const resolveStep = autoResumeResolveChain.then(async () => {
+        let resolvedSid = '';
+        let cwdAlreadyClaimedBeforeUs = Boolean(normCwd && claimedAutoResumeCwds.has(normCwd));
+        try {
+          const paneWsl =
+            (!pane.instabox && pane.wslDistro) || resolveCurrentWslDistro() || undefined;
+          const knownTasks = buildKnownTasksForPaneClaudeLookup(pane);
+          const excludeSessionIds = collectClaimedClaudeSessionIds({ excludePane: pane });
+          const res = await fetch('/api/clickup/resolve-claude-session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              isContinue: true,
+              cwd: paneCwd || undefined,
+              wslDistro: paneWsl,
+              ptySessionId: pane.id,
+              knownTasks,
+              excludeSessionIds
+            })
+          });
+          if (res.ok) {
+            const data = await res.json().catch(() => null);
+            const cand = String(data?.sessionId || '').trim();
+            if (
+              data?.ok &&
+              cand &&
+              /^[A-Za-z0-9._-]+$/.test(cand) &&
+              !isClaudeSessionIdClaimedByOtherPane(pane, cand) &&
+              !Array.from(claimedAutoResumeSessionIds).some(
+                (s) => s.toLowerCase() === cand.toLowerCase()
+              )
+            ) {
+              resolvedSid = cand;
+            }
           }
+        } catch {}
+        if (resolvedSid) {
+          claimedAutoResumeSessionIds.add(resolvedSid);
+          if (normCwd) claimedAutoResumeCwds.add(normCwd);
+          pane.resumedClaudeSessionId = resolvedSid;
+          scheduleSaveWorkspaceState();
+          runAutoResumeCommandOnPane(pane, `claude --resume "${resolvedSid}"`);
+        } else if (cwdAlreadyClaimedBeforeUs) {
+          // Another restored pane in this exact directory already claimed the existing session(s) on disk
+          // (e.g. this 2nd pane had an empty 0-message `claude` welcome screen before restart):
+          // start a fresh `claude` session rather than opening a duplicate of the sibling pane's chat!
+          runAutoResumeCommandOnPane(pane, 'claude');
+        } else {
+          if (normCwd) claimedAutoResumeCwds.add(normCwd);
+          runAutoResumeCommandOnPane(pane, 'claude --continue');
         }
-      } catch {}
-      if (resolvedSid) {
-        claimedAutoResumeSessionIds.add(resolvedSid);
-        pane.resumedClaudeSessionId = resolvedSid;
-        pane.runShellCommand(`claude --resume "${resolvedSid}"`);
-      } else {
-        pane.runShellCommand('claude --continue');
-      }
+      });
+      autoResumeResolveChain = resolveStep.catch(() => {});
+      await resolveStep;
     }
     if (!window.__mdvAutoResumeToasted) {
       window.__mdvAutoResumeToasted = true;
@@ -5853,15 +6261,18 @@
     }
   }
 
-  function schedulePaneClaudeSessionIdTrack(pane, delaysMs = [700, 2000, 4800]) {
+  function schedulePaneClaudeSessionIdTrack(pane, delaysMs = [700, 2000, 4800], opts = {}) {
     if (!pane || pane.dedicatedInstabox) return;
+    if (!pane.claudeWatchTimers) pane.claudeWatchTimers = new Set();
     for (const ms of delaysMs) {
       const t = setTimeout(() => {
         pane.claudeWatchTimers?.delete(t);
-        if (pane.claudeState === 'none' || pane.resumedClaudeSessionId) return;
-        resolveClaudeSessionIdForPane(pane);
+        if ((!pane.claudeActive && pane.claudeState === 'none') || pane.resumedClaudeSessionId) {
+          return;
+        }
+        resolveClaudeSessionIdForPane(pane, opts);
       }, ms);
-      pane.claudeWatchTimers?.add(t);
+      pane.claudeWatchTimers.add(t);
     }
   }
 
@@ -5991,6 +6402,10 @@
     let resizeRaf = 0;
     let lastSentCols = 0;
     let lastSentRows = 0;
+    let lastFitMountW = 0;
+    let lastFitMountH = 0;
+    let desiredOutputPaused = null;
+    let serverOutputPaused = false;
     let disposed = false;
     let shellReady = false;
     let backendShellReady = false;
@@ -6055,13 +6470,22 @@
       }
     };
 
-    const ensureTermRenderAwake = () => {
+    const ensureTermRenderAwake = (repaintIfStale = true) => {
       const rs = term?._core?._renderService;
-      if (rs && rs._isPaused) {
+      if (!rs) return false;
+      rs._registerIntersectionObserver = () => {};
+      rs._handleIntersectionChange = () => {};
+      try { rs._observerDisposable?.clear?.(); } catch {}
+      if (rs._isPaused || rs._needsFullRefresh) {
         rs._isPaused = false;
         try { rs._pausedResizeTask?.flush?.(); } catch {}
         rs._needsFullRefresh = false;
+        if (repaintIfStale && !isPaneEffectivelyHidden(pane)) {
+          fastRenderer?.paintViewport?.();
+        }
+        return true;
       }
+      return false;
     };
 
     const flushWriteQueue = () => {
@@ -6117,12 +6541,18 @@
           flushWriteQueue();
         }
         activeReplayWrites++;
-        let finished = false;
-        const finishReplay = () => {
-          if (finished) return;
-          finished = true;
+        let replayHoldReleased = false;
+        const releaseReplayHold = () => {
+          if (replayHoldReleased) return;
+          replayHoldReleased = true;
           clearTimeout(replayGuard);
           activeReplayWrites = Math.max(0, activeReplayWrites - 1);
+          if (activeReplayWrites === 0 && backendShellReady && !shellReady) {
+            schedulePromoteShellReady(0);
+          }
+        };
+        const finalizeReplayRender = () => {
+          releaseReplayHold();
           if (!disposed && !isPaneEffectivelyHidden(pane) && term) {
             try {
               const coreSvc = term._core?.coreService || term._core?._coreService;
@@ -6133,12 +6563,14 @@
             } catch {}
             pane.fitTerminal(false, { repaint: true });
           }
-          if (activeReplayWrites === 0 && backendShellReady && !shellReady) {
-            schedulePromoteShellReady(0);
-          }
         };
-        const replayGuard = setTimeout(finishReplay, 450);
-        term.write(u8, finishReplay);
+        const replayGuard = setTimeout(() => {
+          releaseReplayHold();
+          if (!disposed && !isPaneEffectivelyHidden(pane)) {
+            fastRenderer?.paintViewport?.();
+          }
+        }, 900);
+        term.write(u8, finalizeReplayRender);
         return;
       }
       // Zero-delay synchronous path for interactive echoes & full Vim/Neovim redraws (<= 64 KiB per frame)
@@ -6587,12 +7019,20 @@
       worktreeMeta: worktreeMeta || null,
       worktrees: [],
       hadUserInput: false,
-      resumedClaudeSessionId: '',
+      claudeActive: Boolean(!isDedicatedIbx && pendingAutoResumeClaude),
+      _backendConfirmedClaudeActive: false,
+      claudeAutoResumeGraceUntil:
+        !isDedicatedIbx && pendingAutoResumeClaude ? Date.now() + 20000 : 0,
+      resumedClaudeSessionId:
+        !isDedicatedIbx && pendingAutoResumeClaude?.sessionId
+          ? String(pendingAutoResumeClaude.sessionId).trim()
+          : '',
       pendingAutoResumeClaude: pendingAutoResumeClaude || null,
       claudeWatchSince: 0,
       claudeLaunchMode: '',
       claudeResolveInFlight: false,
       claudeResolveQueuedOpts: null,
+      _claudeSidQueuedOpts: null,
       claudeWatchTimers: new Set(),
       taskPromptEl,
       dismissedTaskKeys: new Set(),
@@ -6674,20 +7114,36 @@
         }
       },
       setOutputPaused(paused) {
-        if (paused) {
+        const nextPaused = Boolean(paused);
+        desiredOutputPaused = nextPaused;
+        if (nextPaused) {
           clearPendingWriteQueue();
         }
         if (ws && ws.readyState === WebSocket.OPEN) {
           try {
-            ws.send(JSON.stringify({ type: 'pause', paused: Boolean(paused) }));
+            ws.send(JSON.stringify({ type: 'pause', paused: nextPaused }));
+            serverOutputPaused = nextPaused;
           } catch {}
         }
       },
       refreshCanvas() {
         if (disposed || isPaneEffectivelyHidden(pane) || !term?.element) return;
         try {
-          term._core?._charSizeService?.measure?.();
-          fastRenderer?.forceRepaint?.();
+          const curW = mountEl.clientWidth;
+          const curH = mountEl.clientHeight;
+          if (
+            pane.needsFontRefit ||
+            (curW >= 20 && curH >= 20 && (curW !== lastFitMountW || curH !== lastFitMountH))
+          ) {
+            pane.fitTerminal(false, { repaint: true });
+          } else {
+            ensureTermRenderAwake(false);
+            if (fastRenderer?.paintViewport) {
+              fastRenderer.paintViewport();
+            } else {
+              fastRenderer?.forceRepaint?.();
+            }
+          }
         } catch {}
       },
       ensureHealthyConnection({ afterWake = false, forceSync = false, repaint = afterWake } = {}) {
@@ -6733,12 +7189,23 @@
           }
         }
       },
+      hasQueuedClaudeStartup() {
+        return Boolean(
+          pane.pendingAutoResumeClaude ||
+            pendingInputQueue.some(
+              (it) => it.kind === 'cmd' && Boolean(parseClaudeShellInvocation(it.cmdLine))
+            )
+        );
+      },
       runShellCommand(cmdLine) {
         if (!cmdLine) return;
         pane.hadUserInput = true;
         if (!hadUserInputOnConn && startupAutoCommands.length < 4) {
           startupAutoCommands.push(cmdLine);
         }
+        notePaneClaudeInvocation(pane, cmdLine, {
+          fromAutoResume: Boolean(pane._runningAutoResumeCmd)
+        });
         if (
           shellReady &&
           ws &&
@@ -6760,27 +7227,56 @@
       closeSearch() {
         termSearch.close();
       },
-      fitTerminal(forceSend = false, { repaint = false } = {}) {
-        if (disposed || isPaneEffectivelyHidden(pane) || !term || !fitAddon || !mountEl.isConnected) return;
-        if (mountEl.clientWidth < 20 || mountEl.clientHeight < 20) return;
+      fitTerminal(forceSend = false, { repaint = false, deferPtyResize = false } = {}) {
+        if (
+          disposed ||
+          isPaneEffectivelyHidden(pane) ||
+          !term ||
+          (!fastRenderer && !fitAddon) ||
+          !mountEl.isConnected
+        ) {
+          return;
+        }
+        const availW = mountEl.clientWidth;
+        const availH = mountEl.clientHeight;
+        if (availW < 20 || availH < 20) return;
+        lastFitMountW = availW;
+        lastFitMountH = availH;
         try {
-          ensureTermRenderAwake();
-          if (repaint) {
-            term._core?._charSizeService?.measure?.();
+          ensureTermRenderAwake(false);
+          if (pane.needsFontRefit) {
+            pane.needsFontRefit = false;
+            try { term._core?._charSizeService?.measure?.(); } catch {}
+            fastRenderer?.invalidateFontMetrics?.();
           }
           const prevCols = term.cols;
           const prevRows = term.rows;
-          fitAddon.fit();
+          if (fastRenderer) {
+            fastRenderer.syncFontMetricsIfNeeded?.();
+            const dpr = fastRenderer.getDpr?.() || window.devicePixelRatio || 1;
+            const devCellW = fastRenderer.dimensions?.device?.cell?.width || 9;
+            const devCellH = fastRenderer.dimensions?.device?.cell?.height || 18;
+            const nextCols = Math.max(2, Math.floor((Math.max(0, availW - 2) * dpr) / devCellW));
+            const nextRows = Math.max(1, Math.floor((availH * dpr) / devCellH));
+            if (nextCols !== prevCols || nextRows !== prevRows) {
+              try { term._core?._renderService?.clear?.(); } catch {}
+              term.resize(nextCols, nextRows);
+            }
+          } else if (fitAddon) {
+            fitAddon.fit();
+          }
           const resized = term.cols !== prevCols || term.rows !== prevRows;
-          if (ws && ws.readyState === WebSocket.OPEN) {
+          if (!deferPtyResize && ws && ws.readyState === WebSocket.OPEN) {
             if (forceSend || term.cols !== lastSentCols || term.rows !== lastSentRows) {
               lastSentCols = term.cols;
               lastSentRows = term.rows;
               ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
             }
           }
-          if (repaint || resized) {
+          if (resized || fastRenderer?.needsCanvasSync?.()) {
             fastRenderer?.forceRepaint?.();
+          } else if (repaint) {
+            fastRenderer?.paintViewport?.();
           }
         } catch {}
       },
@@ -7215,7 +7711,10 @@
           } else if (pane.wslDistro) {
             qp.set('wsl_distro', pane.wslDistro);
           }
-          if (isPaneEffectivelyHidden(pane)) qp.set('paused', '1');
+          const initialPaused = isPaneEffectivelyHidden(pane);
+          desiredOutputPaused = initialPaused;
+          serverOutputPaused = initialPaused;
+          if (initialPaused) qp.set('paused', '1');
           const curTaskMeta = pane.taskMeta || taskMeta;
           if (curTaskMeta?.id) qp.set('task_id', curTaskMeta.id);
           if (curTaskMeta?.code) qp.set('task_code', curTaskMeta.code);
@@ -7259,6 +7758,14 @@
           socket.onopen = () => {
             if (mySeq !== connectSeq || disposed) return;
             reconnectAttempts = 0;
+            const wantPaused =
+              desiredOutputPaused !== null ? desiredOutputPaused : isPaneEffectivelyHidden(pane);
+            if (wantPaused !== serverOutputPaused) {
+              try {
+                socket.send(JSON.stringify({ type: 'pause', paused: Boolean(wantPaused) }));
+                serverOutputPaused = Boolean(wantPaused);
+              } catch {}
+            }
             // Safety ceiling ONLY if a custom shell emits neither OSC nor visible prompt bytes;
             // normal readiness is driven deterministically by `msg.shellReady` / `msg.type === 'shell_ready'`!
             const safetyTimeoutMs = pane.dedicatedInstabox ? 15000 : 4800;
@@ -7348,8 +7855,12 @@
                       scheduleSaveWorkspaceState();
                     }
                   }
-                  if (msg.claudeState) {
-                    setPaneClaudeState(pane, msg.claudeState);
+                  if (msg.reattached && !msg.claudeActive) {
+                    pane.pendingAutoResumeClaude = null;
+                    pane.claudeAutoResumeGraceUntil = 0;
+                  }
+                  if (msg.claudeState || typeof msg.claudeActive === 'boolean') {
+                    setPaneClaudeState(pane, msg.claudeState || 'none', msg.claudeActive);
                   }
                   if (msg.taskMeta?.id && !pane.taskMeta && !pane.worktreeMeta) {
                     const existingTask = findClickUpTaskById(msg.taskMeta.id) || {
@@ -7412,11 +7923,12 @@
                 } else if (msg.type === 'claude_state') {
                   if (
                     msg.state === 'none' &&
+                    !msg.claudeActive &&
                     (workspaceStateFrozenForRestart || isInstallingUpdate || nativeCloseFlushing)
                   ) {
                     return;
                   }
-                  setPaneClaudeState(pane, msg.state);
+                  setPaneClaudeState(pane, msg.state, msg.claudeActive);
                 } else if (msg.type === 'cwd') {
                   if (msg.cwd) {
                     updateTerminalLiveCwd(pane, msg.cwd, {
@@ -7523,24 +8035,7 @@
         connectShellFn = connectShell;
         connectShell({ isReconnect: false });
 
-        if (document.fonts?.load && !loadedTermFontKeys.has(currentTermFontKey)) {
-          const fontKeySnapshot = currentTermFontKey;
-          const activeProbes = TERM_FONTS[fontKeySnapshot]?.probes || [];
-          if (activeProbes.length) {
-            Promise.allSettled(
-              activeProbes.slice(0, 3).map((f) => document.fonts.load(`${termPx}px "${f}"`))
-            ).then(() => {
-              loadedTermFontKeys.add(fontKeySnapshot);
-              if (disposed || isPaneEffectivelyHidden(pane)) return;
-              try {
-                term.clearTextureAtlas?.();
-                pane.fitTerminal(false, { repaint: true });
-              } catch {}
-            });
-          } else {
-            loadedTermFontKeys.add(fontKeySnapshot);
-          }
-        }
+        ensureTerminalFontLoaded(currentTermFontKey, termPx);
 
         // Send raw UTF-8 binary frames on every keystroke (0 JSON stringify/parse overhead!)
         let userInputTaskBuf = '';
@@ -7582,7 +8077,7 @@
             sendRawInput(data);
           }
 
-          if (!pane.taskMeta && !pane.worktreeMeta && data && term.buffer?.active?.type !== 'alternate') {
+          if (data && term.buffer?.active?.type !== 'alternate' && !pane.claudeActive) {
             const cleanChunk = data.replace(/\x1b\[20[01]~/g, '');
             if (cleanChunk.charCodeAt(0) !== 0x1b) {
               for (let i = 0; i < cleanChunk.length; i++) {
@@ -7597,27 +8092,10 @@
                   if (snapshot.length >= 3) {
                     clearTimeout(userInputTaskTimer);
                     userInputTaskTimer = 0;
-                    const claudeInv = parseClaudeShellInvocation(snapshot);
-                    if (claudeInv) {
-                      pane.claudeWatchSince = Date.now();
-                      pane.claudeLaunchMode = claudeInv.mode;
-                      if (claudeInv.mode === 'resume_query') {
-                        resolveAndAssociateClaudeSessionForPane(pane, {
-                          sessionQuery: claudeInv.sessionQuery
-                        });
-                        schedulePaneClaudeSessionProbe(pane, [1200], {
-                          sessionQuery: claudeInv.sessionQuery
-                        });
-                      } else if (claudeInv.mode === 'continue') {
-                        resolveAndAssociateClaudeSessionForPane(pane, { isContinue: true });
-                        schedulePaneClaudeSessionProbe(pane, [1200], { isContinue: true });
-                      } else if (claudeInv.mode === 'resume_picker') {
-                        schedulePaneClaudeSessionProbe(pane, [900, 2400]);
-                      } else {
-                        schedulePaneClaudeSessionProbe(pane, [500]);
-                      }
+                    notePaneClaudeInvocation(pane, snapshot);
+                    if (!pane.taskMeta && !pane.worktreeMeta) {
+                      inspectTextForPaneTaskMention(pane, snapshot, { fromUserInput: true });
                     }
-                    inspectTextForPaneTaskMention(pane, snapshot, { fromUserInput: true });
                   }
                 } else if (code >= 0x20) {
                   userInputTaskBuf += cleanChunk[i];
@@ -7626,7 +8104,7 @@
                   }
                 }
               }
-              if (userInputTaskBuf.length >= 3) {
+              if (!pane.taskMeta && !pane.worktreeMeta && userInputTaskBuf.length >= 3) {
                 clearTimeout(userInputTaskTimer);
                 const delay = cleanChunk.length >= 5 ? 180 : 720;
                 userInputTaskTimer = setTimeout(() => {
@@ -7638,16 +8116,22 @@
               }
             }
           } else if (
-            !pane.taskMeta &&
-            !pane.worktreeMeta &&
             data &&
             (data.includes('\r') || data.includes('\n')) &&
-            (term.buffer?.active?.type === 'alternate' || pane.claudeState !== 'none')
+            (term.buffer?.active?.type === 'alternate' ||
+              pane.claudeActive ||
+              pane.claudeState !== 'none')
           ) {
+            userInputTaskBuf = '';
             if (!pane.claudeWatchSince) {
               pane.claudeWatchSince = Date.now() - 800;
             }
-            schedulePaneClaudeSessionProbe(pane, [650, 2000]);
+            if ((pane.claudeActive || pane.claudeState !== 'none') && !pane.resumedClaudeSessionId) {
+              schedulePaneClaudeSessionIdTrack(pane, [750, 2400, 5500]);
+            }
+            if (!pane.taskMeta && !pane.worktreeMeta) {
+              schedulePaneClaudeSessionProbe(pane, [650, 2000]);
+            }
           }
         });
 
@@ -7658,24 +8142,19 @@
             titleEl.textContent = newTitle;
           }
           if (
-            !pane.taskMeta &&
-            !pane.worktreeMeta &&
             newTitle &&
-            (pane.claudeState !== 'none' || pane.claudeWatchSince > 0)
+            (pane.claudeActive || pane.claudeState !== 'none' || pane.claudeWatchSince > 0)
           ) {
-            schedulePaneClaudeSessionProbe(pane, [260]);
+            if (!pane.resumedClaudeSessionId) {
+              schedulePaneClaudeSessionIdTrack(pane, [280, 1500]);
+            }
+            if (!pane.taskMeta && !pane.worktreeMeta) {
+              schedulePaneClaudeSessionProbe(pane, [260]);
+            }
           }
         });
 
-        let lastObservedW = wrapEl.clientWidth;
-        let lastObservedH = wrapEl.clientHeight;
         resizeObserver = new ResizeObserver(() => {
-          const curW = wrapEl.clientWidth;
-          const curH = wrapEl.clientHeight;
-          const recoveredFromCollapse =
-            (lastObservedW < 20 || lastObservedH < 20) && curW >= 20 && curH >= 20;
-          lastObservedW = curW;
-          lastObservedH = curH;
           if (
             isDraggingSplit ||
             isPaneEffectivelyHidden(pane) ||
@@ -7686,7 +8165,10 @@
           if (resizeRaf) cancelAnimationFrame(resizeRaf);
           resizeRaf = requestAnimationFrame(() => {
             resizeRaf = 0;
-            pane.fitTerminal(false, { repaint: recoveredFromCollapse });
+            // With warm 2048x2048 Glyph Sprite Atlas preservation, `{ repaint: true }` costs ~0.2ms
+            // and guarantees DOM detach/re-insert (`replaceWith` / `appendChild`) or visibility changes
+            // always repaint the `<canvas>` even when `cols` & `rows` remain unchanged!
+            pane.fitTerminal(false, { repaint: true });
           });
         });
         resizeObserver.observe(wrapEl);
@@ -7757,9 +8239,10 @@
     resizerEl.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       isDraggingSplit = true;
-      resizerEl.setPointerCapture(e.pointerId);
+      try { resizerEl.setPointerCapture(e.pointerId); } catch {}
       resizerEl.classList.add('is-dragging');
       let dragRaf = 0;
+      let finished = false;
       const onMove = (ev) => {
         const cx = ev.clientX;
         const cy = ev.clientY;
@@ -7767,19 +8250,25 @@
         dragRaf = requestAnimationFrame(() => {
           dragRaf = 0;
           const rect = branchEl.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return;
           branch.ratio =
             branch.direction === 'vertical'
               ? (cx - rect.left) / rect.width
               : (cy - rect.top) / rect.height;
           applyBranchSizes(branch);
+          fitAllTerminals(false, { repaint: true, deferPtyResize: true });
         });
       };
       const onUp = () => {
+        if (finished) return;
+        finished = true;
         isDraggingSplit = false;
         if (dragRaf) cancelAnimationFrame(dragRaf);
         resizerEl.classList.remove('is-dragging');
         resizerEl.removeEventListener('pointermove', onMove);
         resizerEl.removeEventListener('pointerup', onUp);
+        resizerEl.removeEventListener('pointercancel', onUp);
+        resizerEl.removeEventListener('lostpointercapture', onUp);
         fitAllTerminals(false, { repaint: true });
         if (termZoneEl?.contains(branchEl)) {
           scheduleSaveWorkspaceState();
@@ -7787,6 +8276,8 @@
       };
       resizerEl.addEventListener('pointermove', onMove);
       resizerEl.addEventListener('pointerup', onUp);
+      resizerEl.addEventListener('pointercancel', onUp);
+      resizerEl.addEventListener('lostpointercapture', onUp);
     });
     resizerEl.addEventListener('dblclick', () => {
       branch.ratio = 0.5;
@@ -8049,9 +8540,6 @@
     }
     updateZoneCounts();
     setFocusZone('terminal', pane.id, false);
-    try {
-      pane.term?.clearTextureAtlas?.();
-    } catch {}
     if (wasHidden) {
       pane.setOutputPaused?.(false);
     }
@@ -9054,9 +9542,6 @@
         if (!tp.term?.element) {
           tp.boot();
         }
-        try {
-          tp.term?.clearTextureAtlas?.();
-        } catch {}
         tp.setOutputPaused?.(false);
         tp.ensureHealthyConnection?.({ afterWake: true, forceSync: false, repaint: false });
       }
@@ -10802,20 +11287,56 @@
 
   function isMiniBrowserOccludedByOverlay(stageRect) {
     if (modalEl && !modalEl.hidden) return true;
-    if (settingsPopoverEl && !settingsPopoverEl.hidden) {
-      if (rectsIntersect(settingsPopoverEl.getBoundingClientRect(), stageRect)) return true;
+    if (
+      settingsPopoverEl &&
+      !settingsPopoverEl.hidden &&
+      rectsIntersect(settingsPopoverEl.getBoundingClientRect(), stageRect)
+    ) {
+      return true;
     }
-    const openMenu = document.querySelector(
-      '.mdv-pane-more-menu:not([hidden]), .mdv-combobox-menu:not([hidden]), .mdv-cu-tag-popover:not([hidden])'
-    );
-    if (openMenu && rectsIntersect(openMenu.getBoundingClientRect(), stageRect)) {
+    const openPairs = [
+      [homeWrapEl, homePopoverEl],
+      [termWslWrapEl, termWslPopoverEl],
+      [termIbxWrapEl, termIbxPopoverEl],
+      [termMoreWrapEl, termMorePopoverEl]
+    ];
+    for (let i = 0; i < openPairs.length; i++) {
+      const wrap = openPairs[i][0];
+      const pop = openPairs[i][1];
+      if (
+        wrap?.classList.contains('is-open') &&
+        pop &&
+        !pop.hidden &&
+        rectsIntersect(pop.getBoundingClientRect(), stageRect)
+      ) {
+        return true;
+      }
+    }
+    if (
+      activeOpenCombobox?.popover &&
+      !activeOpenCombobox.popover.hidden &&
+      rectsIntersect(activeOpenCombobox.popover.getBoundingClientRect(), stageRect)
+    ) {
       return true;
     }
     return false;
   }
 
+  let mbBoundsSyncRaf = 0;
+  function scheduleSyncNativeMiniBrowserBounds() {
+    if (!hasNativeMiniWebview || mbBoundsSyncRaf) return;
+    mbBoundsSyncRaf = requestAnimationFrame(() => {
+      mbBoundsSyncRaf = 0;
+      syncNativeMiniBrowserBounds({ force: false });
+    });
+  }
+
   function syncNativeMiniBrowserBounds({ force = false } = {}) {
     if (!hasNativeMiniWebview) return;
+    if (force && mbBoundsSyncRaf) {
+      cancelAnimationFrame(mbBoundsSyncRaf);
+      mbBoundsSyncRaf = 0;
+    }
     const hasActiveWebPage = Boolean(
       mbState.enabled &&
         mbState.currentTarget &&
@@ -10863,6 +11384,13 @@
     let y = r.top;
     let w = r.width;
     let h = r.height;
+
+    if (borderless && topbarShown) {
+      // In borderless mode `.mdv-mb-topbar` is `position: absolute` (no flex reflow on hover peek),
+      // so leave the top 31px uncovered while the topbar is peeking or focused.
+      y += 31;
+      h -= 31;
+    }
 
     if (!mbState.fullscreen) {
       if (isMiniBrowserEffectivelyDocked()) {
@@ -11552,29 +12080,40 @@
       } catch {}
       miniBrowserEl.classList.add('is-resizing');
 
+      let mbDragRaf = 0;
+      let mbDragFinished = false;
       const onMove = (mv) => {
-        if (resizingDocked) {
-          const sideH = Math.max(320, sideZoneEl?.getBoundingClientRect().height || window.innerHeight);
-          const maxDockH = Math.max(150, sideH - 180);
-          mbState.dockHeight = Math.max(
-            150,
-            Math.min(maxDockH, Math.round(startH + (startY - mv.clientY)))
-          );
+        const cx = mv.clientX;
+        const cy = mv.clientY;
+        if (mbDragRaf) return;
+        mbDragRaf = requestAnimationFrame(() => {
+          mbDragRaf = 0;
+          if (resizingDocked) {
+            const sideH = Math.max(320, sideZoneEl?.getBoundingClientRect().height || window.innerHeight);
+            const maxDockH = Math.max(150, sideH - 180);
+            mbState.dockHeight = Math.max(
+              150,
+              Math.min(maxDockH, Math.round(startH + (startY - cy)))
+            );
+            applyMiniBrowserGeometry();
+            return;
+          }
+          const maxW = Math.max(280, window.innerWidth - 32);
+          const maxH = Math.max(180, window.innerHeight - 86);
+          if (mode === 'nw' || mode === 'w') {
+            mbState.width = Math.max(260, Math.min(maxW, startW + (startX - cx)));
+          }
+          if (mode === 'nw' || mode === 'n') {
+            mbState.height = Math.max(160, Math.min(maxH, startH + (startY - cy)));
+          }
           applyMiniBrowserGeometry();
-          return;
-        }
-        const maxW = Math.max(280, window.innerWidth - 32);
-        const maxH = Math.max(180, window.innerHeight - 86);
-        if (mode === 'nw' || mode === 'w') {
-          mbState.width = Math.max(260, Math.min(maxW, startW + (startX - mv.clientX)));
-        }
-        if (mode === 'nw' || mode === 'n') {
-          mbState.height = Math.max(160, Math.min(maxH, startH + (startY - mv.clientY)));
-        }
-        applyMiniBrowserGeometry();
+        });
       };
 
       const onUp = () => {
+        if (mbDragFinished) return;
+        mbDragFinished = true;
+        if (mbDragRaf) cancelAnimationFrame(mbDragRaf);
         try {
           handleEl.releasePointerCapture?.(pid);
         } catch {}
@@ -11582,6 +12121,7 @@
         window.removeEventListener('pointermove', onMove, true);
         window.removeEventListener('pointerup', onUp, true);
         window.removeEventListener('pointercancel', onUp, true);
+        handleEl.removeEventListener('lostpointercapture', onUp);
         try {
           if (resizingDocked) {
             localStorage.setItem('mdv-mb-dock-height', String(Math.round(mbState.dockHeight)));
@@ -11597,6 +12137,7 @@
       window.addEventListener('pointermove', onMove, true);
       window.addEventListener('pointerup', onUp, true);
       window.addEventListener('pointercancel', onUp, true);
+      handleEl.addEventListener('lostpointercapture', onUp);
     });
   });
 
@@ -11646,26 +12187,21 @@
 
     if (hasNativeMiniWebview && typeof MutationObserver !== 'undefined') {
       const overlayObserver = new MutationObserver(() => {
-        if (mbState.enabled) syncNativeMiniBrowserBounds();
+        if (mbState.enabled) scheduleSyncNativeMiniBrowserBounds();
       });
-      if (modalEl) {
-        overlayObserver.observe(modalEl, { attributes: true, attributeFilter: ['hidden', 'class'] });
+      const watchedOverlays = [
+        modalEl,
+        settingsPopoverEl,
+        homePopoverEl,
+        termWslPopoverEl,
+        termIbxPopoverEl,
+        termMorePopoverEl
+      ];
+      for (const ov of watchedOverlays) {
+        if (ov) {
+          overlayObserver.observe(ov, { attributes: true, attributeFilter: ['hidden'] });
+        }
       }
-      if (settingsPopoverEl) {
-        overlayObserver.observe(settingsPopoverEl, {
-          attributes: true,
-          attributeFilter: ['hidden', 'class']
-        });
-      }
-      document.addEventListener(
-        'click',
-        () => {
-          if (mbState.enabled) {
-            requestAnimationFrame(() => syncNativeMiniBrowserBounds());
-          }
-        },
-        true
-      );
     }
   } catch {}
 
@@ -14379,6 +14915,10 @@
         body: JSON.stringify({
           cwd,
           wslDistro: pane.wslDistro || undefined,
+          sessionId: pane.resumedClaudeSessionId || undefined,
+          excludeSessionIds: pane.resumedClaudeSessionId
+            ? undefined
+            : collectClaimedClaudeSessionIds({ excludePane: pane }),
           sinceMs: pane.claudeWatchSince || st.firstSeen,
           file: st.file || undefined,
           cursor: st.file ? st.cursor : undefined
@@ -14389,11 +14929,11 @@
       if (data.file) {
         st.file = data.file;
         st.cursor = data.cursor;
-        if (!pane.resumedClaudeSessionId && pane.claudeState !== 'none') {
+        if (!pane.resumedClaudeSessionId && (pane.claudeActive || pane.claudeState !== 'none')) {
           const sidM = String(data.file).match(
             /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
           );
-          if (sidM) {
+          if (sidM && !isClaudeSessionIdClaimedByOtherPane(pane, sidM[1])) {
             pane.resumedClaudeSessionId = sidM[1];
             scheduleSaveWorkspaceState();
           }
@@ -15732,11 +16272,38 @@
     }
   });
 
-  function applyPaneClaudeStateImmediate(pane, next) {
+  function applyPaneClaudeStateImmediate(pane, next, rawClaudeActive = undefined) {
     const prev = pane.claudeState;
-    if (prev === next) return;
-
+    const wasClaudeActive = Boolean(pane.claudeActive);
     const now = Date.now();
+    const hasExplicitAgentFlag = typeof rawClaudeActive === 'boolean';
+    const inStartupGrace = Boolean(
+      pane.pendingAutoResumeClaude ||
+        pane.hasQueuedClaudeStartup?.() ||
+        (!pane._backendConfirmedClaudeActive && pane.claudeAutoResumeGraceUntil > now)
+    );
+
+    let nextClaudeActive = wasClaudeActive;
+    if (pane.dedicatedInstabox) {
+      nextClaudeActive = false;
+    } else if (hasExplicitAgentFlag) {
+      if (rawClaudeActive) {
+        nextClaudeActive = true;
+        pane._backendConfirmedClaudeActive = true;
+        pane.claudeAutoResumeGraceUntil = 0;
+      } else if (!inStartupGrace) {
+        nextClaudeActive = false;
+      }
+    } else if (next !== 'none') {
+      nextClaudeActive = true;
+      pane._backendConfirmedClaudeActive = true;
+      pane.claudeAutoResumeGraceUntil = 0;
+    } else if (!inStartupGrace) {
+      nextClaudeActive = false;
+    }
+
+    if (prev === next && wasClaudeActive === nextClaudeActive) return;
+
     if (next === 'working') {
       if (prev !== 'working') {
         pane.workingSince = now;
@@ -15754,8 +16321,11 @@
     }
 
     pane.claudeState = next;
-    if (next === 'none') {
-      const hadClaude = prev !== 'none' || Boolean(pane.resumedClaudeSessionId);
+    pane.claudeActive = nextClaudeActive;
+
+    if (!nextClaudeActive && !inStartupGrace) {
+      const hadClaude = wasClaudeActive || Boolean(pane.resumedClaudeSessionId);
+      pane._backendConfirmedClaudeActive = false;
       pane.claudeWatchSince = 0;
       pane.claudeLaunchMode = '';
       pane.resumedClaudeSessionId = '';
@@ -15763,16 +16333,22 @@
       if (hadClaude) {
         scheduleSaveWorkspaceState();
       }
-    } else if (prev === 'none') {
+    } else if (nextClaudeActive) {
       if (!pane.claudeWatchSince) {
-        pane.claudeWatchSince = Date.now();
+        pane.claudeWatchSince = now;
       }
-      scheduleSaveWorkspaceState();
-      if (!pane.taskMeta && !pane.worktreeMeta) {
+      if (!wasClaudeActive) {
+        scheduleSaveWorkspaceState();
+      }
+      if ((!wasClaudeActive || prev === 'none') && !pane.taskMeta && !pane.worktreeMeta) {
         schedulePaneClaudeSessionProbe(pane, [480, 2100]);
       }
       if (!pane.resumedClaudeSessionId) {
-        schedulePaneClaudeSessionIdTrack(pane, [900, 3200]);
+        if (!wasClaudeActive || prev === 'none') {
+          schedulePaneClaudeSessionIdTrack(pane, [800, 2600, 6000]);
+        } else if (prev === 'working' && next === 'waiting') {
+          schedulePaneClaudeSessionIdTrack(pane, [250, 1500]);
+        }
       }
     }
     syncPaneActivityBadge(pane);
@@ -15786,7 +16362,7 @@
     }
   }
 
-  function setPaneClaudeState(pane, rawState) {
+  function setPaneClaudeState(pane, rawState, rawClaudeActive = undefined) {
     if (!pane) return;
     const next = rawState === 'working' || rawState === 'waiting' ? rawState : 'none';
     if (pane.stateStabilizeTimer) {
@@ -15795,26 +16371,30 @@
     }
     if (next === 'working') {
       pane.lastWorkingAt = Date.now();
-      applyPaneClaudeStateImmediate(pane, 'working');
+      applyPaneClaudeStateImmediate(pane, 'working', rawClaudeActive);
       return;
     }
     if (next === 'none') {
-      applyPaneClaudeStateImmediate(pane, 'none');
+      applyPaneClaudeStateImmediate(pane, 'none', rawClaudeActive);
       return;
     }
     // Transition to 'waiting': if the pane was very recently 'working', debounce briefly (700ms)
     // so rapid subagent / secondary-task handoffs never flash 'Esperando' <-> 'En ejecución' in the UI!
     if (pane.claudeState === 'working') {
+      if (rawClaudeActive === true && !pane.claudeActive) {
+        pane.claudeActive = true;
+        scheduleSaveWorkspaceState();
+      }
       const sinceWorking = Date.now() - (pane.lastWorkingAt || 0);
       if (sinceWorking < 950) {
         pane.stateStabilizeTimer = setTimeout(() => {
           pane.stateStabilizeTimer = 0;
-          applyPaneClaudeStateImmediate(pane, 'waiting');
+          applyPaneClaudeStateImmediate(pane, 'waiting', rawClaudeActive);
         }, 700);
         return;
       }
     }
-    applyPaneClaudeStateImmediate(pane, 'waiting');
+    applyPaneClaudeStateImmediate(pane, 'waiting', rawClaudeActive);
   }
 
   function renderTaskPrsHtml(taskId) {
@@ -16877,7 +17457,10 @@
 
     // 1. If a terminal is already running this exact Claude session, reveal/focus & promote it!
     for (const p of termPanes.values()) {
-      if (p.resumedClaudeSessionId === rawSid && p.claudeState !== 'none') {
+      if (
+        p.resumedClaudeSessionId === rawSid &&
+        (p.claudeActive || p.claudeState !== 'none' || p.pendingAutoResumeClaude)
+      ) {
         if (!p.taskMeta && !p.worktreeMeta) {
           associateExistingPaneWithTask(p, task);
         }
@@ -16919,7 +17502,9 @@
       !existingPane.worktreeMeta &&
       !existingPane.dedicatedInstabox &&
       !existingPane.instabox &&
+      !existingPane.claudeActive &&
       existingPane.claudeState === 'none' &&
+      !existingPane.pendingAutoResumeClaude &&
       sameWsl
     ) {
       existingPane.resumedClaudeSessionId = rawSid;
@@ -21513,7 +22098,11 @@
       // Capture any still-unresolved Claude session IDs right before persisting & restarting
       const pendingSidLookups = [];
       for (const p of termPanes.values()) {
-        if (p.claudeState !== 'none' && !p.resumedClaudeSessionId && !p.dedicatedInstabox) {
+        if (
+          (p.claudeActive || p.claudeState !== 'none') &&
+          !p.resumedClaudeSessionId &&
+          !p.dedicatedInstabox
+        ) {
           pendingSidLookups.push(resolveClaudeSessionIdForPane(p));
         }
       }
@@ -21959,6 +22548,9 @@
         remoteCwd: parsedLiveIbx?.remotePath || '',
         taskMeta: liveTaskMeta
       });
+      if (live.claudeActive) {
+        orphanPane.claudeActive = true;
+      }
       attachPaneToTermTree(orphanPane, 'vertical');
       if (liveTaskMeta?.id) {
         if (isGoogleCalendarItemKey(liveTaskMeta.id)) {
@@ -22114,6 +22706,23 @@
       firstTermLeaf(termRootTree);
     focusedTermPaneId = initialLeaf ? initialLeaf.id : null;
     syncActiveTabRecordFromGlobals();
+
+    // Pre-seed claimed auto-resume session IDs across all restored tabs & hidden panes BEFORE booting
+    // WebSockets so a fallback `--continue` lookup can never steal another restored pane's saved UUID!
+    claimedAutoResumeSessionIds.clear();
+    claimedAutoResumeCwds.clear();
+    for (const tp of termPanes.values()) {
+      const preSid = String(tp.pendingAutoResumeClaude?.sessionId || '').trim();
+      if (preSid && /^[A-Za-z0-9._-]+$/.test(preSid)) {
+        claimedAutoResumeSessionIds.add(preSid);
+        const preCwd =
+          (!tp.instabox && !parseInstaboxUri(tp.liveCwd) && tp.liveCwd) ||
+          (!tp.instabox && tp.cwd) ||
+          '';
+        const normPreCwd = normalizeComparablePath(preCwd);
+        if (normPreCwd) claimedAutoResumeCwds.add(normPreCwd);
+      }
+    }
 
     for (const tp of termPanes.values()) {
       tp.boot();

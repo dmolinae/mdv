@@ -1038,3 +1038,1254 @@ test('full app.js boots end-to-end in native WebView mode and spawns root termin
   getEl('mdv-mb-dock-btn').click();
   getEl('mdv-mb-close-btn').click();
 });
+
+test('attachFastCanvasRenderer preserves Glyph Sprite Atlas across resizes/repaints and rebuilds on DPR or fontSize change', () => {
+  const fnStart = src.indexOf('function attachFastCanvasRenderer(term)');
+  const fnEnd = src.indexOf('function searchTerminalBuffer(buf, query');
+  assert.ok(fnStart > 0 && fnEnd > fnStart, 'Expected attachFastCanvasRenderer in assets/app.js');
+
+  let fillTextCalls = 0;
+  let drawImageCalls = 0;
+  let measureTextCalls = 0;
+  const createdCanvases = [];
+  const winMock = { devicePixelRatio: 2 };
+
+  function makeMockCanvas() {
+    const listeners = new Map();
+    const ctx = {
+      font: '',
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      globalAlpha: 1,
+      textBaseline: 'alphabetic',
+      imageSmoothingEnabled: true,
+      fillRect() {},
+      strokeRect() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      rect() {},
+      clip() {},
+      measureText() {
+        measureTextCalls++;
+        const pxMatch = /(\d+(?:\.\d+)?)px/.exec(this.font);
+        const px = pxMatch ? Number(pxMatch[1]) : 14;
+        return {
+          width: px * 0.62,
+          fontBoundingBoxAscent: px * 0.85,
+          fontBoundingBoxDescent: px * 0.22
+        };
+      },
+      fillText() {
+        fillTextCalls++;
+      },
+      drawImage() {
+        drawImageCalls++;
+      }
+    };
+    const c = {
+      width: 0,
+      height: 0,
+      className: '',
+      style: {},
+      setAttribute() {},
+      getContext() { return ctx; },
+      addEventListener(t, fn) { listeners.set(t, fn); },
+      removeEventListener(t) { listeners.delete(t); },
+      remove() {},
+      _ctx: ctx,
+      _listeners: listeners
+    };
+    createdCanvases.push(c);
+    return c;
+  }
+
+  const docMock = {
+    createElement(tag) {
+      if (tag === 'canvas') return makeMockCanvas();
+      return { style: {}, appendChild() {}, setAttribute() {}, remove() {} };
+    }
+  };
+
+  const attachFastCanvasRenderer = new Function(
+    'window',
+    'document',
+    'setInterval',
+    'clearInterval',
+    `${src.slice(fnStart, fnEnd)}; return attachFastCanvasRenderer;`
+  )(winMock, docMock, () => 1, () => {});
+
+  class FakeCell {
+    constructor() {
+      this._ch = ' ';
+    }
+    getWidth() { return 1; }
+    isInvisible() { return false; }
+    getChars() { return this._ch; }
+    getBgColorMode() { return 0; }
+    getFgColorMode() { return 0; }
+    getBgColor() { return 0; }
+    getFgColor() { return 0; }
+    isInverse() { return false; }
+    isBold() { return false; }
+    isItalic() { return false; }
+    isDim() { return false; }
+    isUnderline() { return false; }
+    isStrikethrough() { return false; }
+    isOverline() { return false; }
+  }
+
+  const lineText = 'claude --resume "session-macos"';
+  const fakeLine = {
+    loadCell(col, cell) {
+      cell._ch = col < lineText.length ? lineText[col] : ' ';
+    }
+  };
+  let optionChangeCb = null;
+  const bufferService = {
+    cols: 80,
+    rows: 24,
+    buffer: {
+      ybase: 0,
+      ydisp: 0,
+      y: 0,
+      x: 0,
+      _nullCell: new FakeCell(),
+      lines: { get: (r) => (r === 0 ? fakeLine : null) }
+    }
+  };
+  const optionsService = {
+    rawOptions: {
+      fontSize: 14,
+      fontFamily: 'Menlo, monospace',
+      fontWeight: 'normal',
+      fontWeightBold: 'bold',
+      lineHeight: 1.16,
+      letterSpacing: 0,
+      cursorBlink: false
+    },
+    onOptionChange(fn) {
+      optionChangeCb = fn;
+      return { dispose() {} };
+    }
+  };
+  const renderService = {
+    _isPaused: true,
+    _needsFullRefresh: true,
+    _registerIntersectionObserver() { throw new Error('Should be neutralized'); },
+    _handleIntersectionChange() { throw new Error('Should be neutralized'); },
+    setRenderer(r) { this._renderer = r; }
+  };
+  const screenElement = {
+    style: {},
+    children: [],
+    appendChild(c) { this.children.push(c); }
+  };
+  const term = {
+    _core: {
+      _renderService: renderService,
+      screenElement,
+      _bufferService: bufferService,
+      _charSizeService: { width: 9, height: 18 },
+      optionsService,
+      _coreService: { isCursorHidden: false, isCursorInitialized: true },
+      _coreBrowserService: { dpr: 2, isFocused: true },
+      _themeService: {
+        colors: {
+          background: { css: '#1a1b26' },
+          foreground: { css: '#c0caf5' },
+          cursor: { css: '#7aa2f7' },
+          cursorAccent: { css: '#1a1b26' },
+          ansi: []
+        },
+        onChangeColors() { return { dispose() {} }; }
+      }
+    }
+  };
+
+  const renderer = attachFastCanvasRenderer(term);
+  assert.ok(renderer, 'Expected fastRenderer instance');
+  assert.strictEqual(term._mdvFastRenderer, renderer);
+  assert.strictEqual(renderService._isPaused, false, 'Should wake paused RenderService immediately');
+  assert.strictEqual(renderService._needsFullRefresh, false);
+
+  // Initial paint populates the Glyph Sprite Atlas
+  renderer.paintViewport();
+  const warmGlyphCount = renderer.getAtlasGlyphCount();
+  assert.ok(warmGlyphCount >= 10, `Expected warm glyph atlas >= 10 glyphs, got ${warmGlyphCount}`);
+  const warmFillCalls = fillTextCalls;
+  const warmMeasureCalls = measureTextCalls;
+  assert.ok(warmFillCalls >= 10);
+
+  // Resize terminal grid (80x24 -> 132x40) + forceRepaint + paintViewport:
+  // Glyph Sprite Atlas MUST be preserved with ZERO new fillText or measureText calls!
+  bufferService.cols = 132;
+  bufferService.rows = 40;
+  renderer.handleResize();
+  renderer.forceRepaint();
+  renderService._isPaused = true;
+  renderService._needsFullRefresh = true;
+  renderer.paintViewport();
+
+  assert.strictEqual(renderService._isPaused, false);
+  assert.strictEqual(renderService._needsFullRefresh, false);
+  assert.strictEqual(
+    renderer.getAtlasGlyphCount(),
+    warmGlyphCount,
+    'Glyph Sprite Atlas must NOT be wiped on cols/rows resize or forceRepaint'
+  );
+  assert.strictEqual(
+    fillTextCalls,
+    warmFillCalls,
+    'Resizing/repainting with warm atlas must perform 0 slow fillText rasterizations'
+  );
+  assert.strictEqual(
+    measureTextCalls,
+    warmMeasureCalls,
+    'Resizing/repainting with unchanged font & DPR must perform 0 measureText calls'
+  );
+  assert.ok(drawImageCalls > warmGlyphCount * 2, 'Expected fast drawImage sprite blits');
+  const mainCanvas = createdCanvases[0];
+  assert.strictEqual(mainCanvas._ctx.imageSmoothingEnabled, false, 'Canvas resize must keep imageSmoothingEnabled=false');
+
+  // Moving window from Retina (dpr=2) to external display (dpr=1) MUST rebuild metrics & re-rasterize cleanly
+  const prevCanvasW = mainCanvas.width;
+  winMock.devicePixelRatio = 1;
+  assert.strictEqual(renderer.needsCanvasSync(), true);
+  renderer.paintViewport();
+  assert.ok(mainCanvas.width < prevCanvasW, 'Canvas device width must shrink when moving from 2x Retina to 1x');
+  assert.ok(fillTextCalls > warmFillCalls, 'DPR change must re-rasterize glyphs at new pixel ratio');
+
+  // Changing fontSize MUST also rebuild font metrics
+  const fillBeforeFontChange = fillTextCalls;
+  optionsService.rawOptions.fontSize = 16;
+  optionChangeCb('fontSize');
+  assert.ok(fillTextCalls > fillBeforeFontChange, 'fontSize change must rebuild atlas at new font size');
+  renderer.dispose();
+});
+
+test('full app.js boots cleanly on macOS native mode, handles Space/focus restore, Option+Enter, CONNECTING unpause race, and split pointercancel', () => {
+  const vm = require('node:vm');
+
+  function makeMockElement(tag = 'div', id = '') {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id,
+      isConnected: true,
+      hidden:
+        id === 'mdv-modal' ||
+        id === 'mdv-settings-popover' ||
+        id === 'mdv-mini-browser' ||
+        id === 'mdv-side-dock-slot',
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      disabled: false,
+      checked: false,
+      options: [],
+      selectedIndex: 0,
+      clientWidth: 840,
+      clientHeight: 760,
+      offsetWidth: 840,
+      offsetHeight: 760,
+      children,
+      firstElementChild: null,
+      lastElementChild: null,
+      parentNode: null,
+      parentElement: null,
+      dataset: {},
+      style: {
+        setProperty(k, v) { this[k] = v; },
+        removeProperty(k) { delete this[k]; },
+        getPropertyValue(k) { return this[k] || ''; }
+      },
+      classList: {
+        add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, force) {
+          const next = force === undefined ? !classes.has(c) : Boolean(force);
+          if (next) classes.add(c);
+          else classes.delete(c);
+          return next;
+        },
+        contains(c) { return classes.has(c); }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentElement = el;
+          child.parentNode = el;
+          child.isConnected = true;
+          children.push(child);
+          el.firstElementChild = children[0] || null;
+          el.lastElementChild = children[children.length - 1] || null;
+        }
+        return child;
+      },
+      append(...nodes) { nodes.forEach((n) => this.appendChild(n)); },
+      prepend(...nodes) { nodes.forEach((n) => this.appendChild(n)); },
+      after() {},
+      before() {},
+      insertAdjacentElement(_pos, node) { return node; },
+      insertAdjacentHTML() {},
+      insertBefore(child) { return this.appendChild(child); },
+      replaceWith() {},
+      remove() {},
+      focus() {},
+      blur() {},
+      select() {},
+      click() {
+        (listeners.get('click') || []).forEach((fn) =>
+          fn({ preventDefault() {}, stopPropagation() {}, target: el })
+        );
+      },
+      dispatchMockEvent(type, extra = {}) {
+        (listeners.get(type) || []).forEach((fn) =>
+          fn({
+            type,
+            pointerId: 1,
+            clientX: 700,
+            clientY: 400,
+            preventDefault() {},
+            stopPropagation() {},
+            target: el,
+            ...extra
+          })
+        );
+      },
+      matches() { return false; },
+      closest(sel) {
+        if (sel === '[data-ws-tab]' && attrs.has('data-ws-tab')) return el;
+        return null;
+      },
+      querySelector() { return makeMockElement('div'); },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, right: 840, bottom: 760, width: 840, height: 760 };
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type);
+        if (arr) {
+          const idx = arr.indexOf(fn);
+          if (idx >= 0) arr.splice(idx, 1);
+        }
+      },
+      scrollIntoView() {},
+      setPointerCapture() {},
+      releasePointerCapture() {},
+      contains() { return true; }
+    };
+    return el;
+  }
+
+  const elementsById = new Map();
+  const getEl = (id) => {
+    if (!elementsById.has(id)) elementsById.set(id, makeMockElement('div', id));
+    return elementsById.get(id);
+  };
+
+  const createdTerminals = [];
+  const createdSockets = [];
+  const resizeObservers = [];
+  const winListeners = new Map();
+  const storage = new Map();
+
+  class MockMacTerminal {
+    constructor() {
+      this.textarea = makeMockElement('textarea');
+      this.element = null;
+      this.cols = 80;
+      this.rows = 24;
+      this.options = {};
+      this.keyHandler = null;
+      this.dataListeners = [];
+      this.resizeCount = 0;
+      this.buffer = {
+        active: {
+          type: 'normal',
+          viewportY: 0,
+          baseY: 0,
+          cursorY: 0,
+          cursorX: 0,
+          length: 24,
+          getLine: () => ({ isWrapped: false, translateToString: () => '' })
+        }
+      };
+      createdTerminals.push(this);
+    }
+    loadAddon(addon) { this._fitAddon = addon; addon._term = this; }
+    open() { this.element = makeMockElement('div'); }
+    focus() {}
+    blur() {}
+    write(_d, cb) { if (typeof cb === 'function') cb(); }
+    clear() {}
+    reset() {}
+    refresh() {}
+    resize(c, r) {
+      this.cols = c;
+      this.rows = r;
+      this.resizeCount++;
+    }
+    hasSelection() { return false; }
+    getSelection() { return ''; }
+    clearSelection() {}
+    select() {}
+    scrollLines() {}
+    scrollToBottom() {}
+    scrollToLine() {}
+    attachCustomKeyEventHandler(fn) { this.keyHandler = fn; }
+    onData(fn) {
+      this.dataListeners.push(fn);
+      return { dispose() {} };
+    }
+    onResize() { return { dispose() {} }; }
+    onTitleChange() { return { dispose() {} }; }
+    onScroll() { return { dispose() {} }; }
+    onSelectionChange() { return { dispose() {} }; }
+    registerLinkProvider() { return { dispose() {} }; }
+    registerDecoration() { return { onRender() {}, dispose() {} }; }
+    dispose() {}
+  }
+
+  class MockFitAddon {
+    fit() {
+      if (this._term) {
+        this._term.resize(96, 30);
+      }
+    }
+  }
+
+  class MockConnectingWebSocket {
+    constructor(url) {
+      this.url = url;
+      // Keep background tab socket in CONNECTING (0) to test the unpause race!
+      this.readyState = url.includes('paused=1') ? 0 : 1;
+      this.sent = [];
+      createdSockets.push(this);
+    }
+    send(payload) {
+      this.sent.push(payload);
+    }
+    close() {
+      this.readyState = 3;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  MockConnectingWebSocket.CONNECTING = 0;
+  MockConnectingWebSocket.OPEN = 1;
+  MockConnectingWebSocket.CLOSING = 2;
+  MockConnectingWebSocket.CLOSED = 3;
+
+  const docObj = {
+    title: 'mdv',
+    visibilityState: 'visible',
+    activeElement: null,
+    fullscreenElement: null,
+    fonts: {
+      load: () => Promise.resolve([]),
+      ready: Promise.resolve()
+    },
+    documentElement: makeMockElement('html'),
+    head: makeMockElement('head'),
+    body: makeMockElement('body'),
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeMockElement(tag); },
+    createDocumentFragment() { return makeMockElement('fragment'); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    Set,
+    Map,
+    WeakMap,
+    WeakSet,
+    Promise,
+    JSON,
+    Math,
+    Date,
+    RegExp,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Error,
+    TypeError,
+    ReferenceError,
+    SyntaxError,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => { fn(0); return 1; },
+    cancelAnimationFrame: () => {},
+    queueMicrotask: (fn) => fn(),
+    performance: { now: () => 100 },
+    navigator: {
+      platform: 'MacIntel',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15',
+      clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve('hola mac') }
+    },
+    location: {
+      protocol: 'http:',
+      host: '127.0.0.1:41235',
+      hostname: '127.0.0.1',
+      origin: 'http://127.0.0.1:41235',
+      href: 'http://127.0.0.1:41235/',
+      reload() {}
+    },
+    screen: { availWidth: 1728, availHeight: 1117, availLeft: 0, availTop: 0 },
+    innerWidth: 1440,
+    innerHeight: 900,
+    outerWidth: 1440,
+    outerHeight: 900,
+    devicePixelRatio: 2,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k)
+    },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    fetch: () =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ ok: true, results: [] }),
+        text: () => Promise.resolve('')
+      }),
+    WebSocket: MockConnectingWebSocket,
+    EventSource: class { close() {} addEventListener() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class {
+      constructor(cb) {
+        this.cb = cb;
+        resizeObservers.push(this);
+      }
+      observe() {}
+      disconnect() {}
+    },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    AbortController: class { constructor() { this.signal = {}; } abort() {} },
+    CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+    Event: class { constructor(t) { this.type = t; } },
+    AudioContext: class {},
+    Notification: { permission: 'denied' },
+    CSS: { escape: (s) => String(s) },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    moveTo() {},
+    resizeTo() {},
+    open() {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+    dispatchEvent() {},
+    focus() {},
+    blur() {},
+    Terminal: MockMacTerminal,
+    FitAddon: { FitAddon: MockFitAddon },
+    OverlayScrollbarsGlobal: null,
+    hljs: null,
+    mermaid: null,
+    fzf: null,
+    document: docObj,
+    __MDV_NATIVE_MAC__: true,
+    __MDV_NATIVE_MINI_WEBVIEW__: true,
+    __MDV_CLIPBOARD_READY__: true,
+    __MDV_INITIAL__: {
+      platform: 'macos',
+      appVersion: '2.11.3',
+      defaultTheme: 'tokyo',
+      defaultUiScale: 100,
+      defaultFontPt: 11,
+      defaultTermFont: 'monospace',
+      defaultMusicWidget: false,
+      defaultMiniBrowser: false,
+      dirMode: true,
+      currentFile: '',
+      splitFile: '',
+      livePtySessions: ['term-1', 'term-2'],
+      savedWorkspaceState: {
+        version: 4,
+        activeTabId: 'tab-1',
+        tabs: [
+          {
+            id: 'tab-1',
+            title: 'Principal',
+            customTitle: true,
+            focusedTermPaneId: 'term-1',
+            termTree: { type: 'pane', id: 'term-1', cwd: '/Users/dev/project' }
+          },
+          {
+            id: 'tab-2',
+            title: 'Backend',
+            customTitle: true,
+            focusedTermPaneId: 'term-2',
+            termTree: { type: 'pane', id: 'term-2', cwd: '/Users/dev/project/api' }
+          }
+        ],
+        hiddenTerms: []
+      }
+    },
+    ipc: { postMessage() {} }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+
+  vm.runInNewContext(src, sandbox, { filename: 'assets/app.js' });
+
+  assert.strictEqual(createdTerminals.length, 2, 'Expected both restored macOS tabs to boot terminals');
+  const ws1 = createdSockets.find((s) => s.url.includes('session_id=term-1'));
+  const ws2 = createdSockets.find((s) => s.url.includes('session_id=term-2'));
+  assert.ok(ws1 && ws2, 'Expected PTY WebSockets for term-1 and term-2');
+  assert.ok(ws2.url.includes('paused=1'), 'Background tab term-2 should start paused');
+  assert.strictEqual(ws2.readyState, 0, 'ws2 starts in CONNECTING state');
+
+  // 1) Mark term-1 shell ready and verify macOS Option+Enter sends ESC+CR (\x1b\r)
+  ws1.onmessage?.({ data: JSON.stringify({ type: 'ready', shellReady: true, hasReplay: false }) });
+  const term1 = createdTerminals[0];
+  assert.strictEqual(typeof term1.keyHandler, 'function');
+  const keepDefault = term1.keyHandler({
+    type: 'keydown',
+    key: 'Enter',
+    code: 'Enter',
+    altKey: true,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    isComposing: false,
+    preventDefault() {},
+    stopPropagation() {}
+  });
+  assert.strictEqual(keepDefault, false, 'macOS Option+Enter should be handled by custom key handler');
+  const sentBytes = ws1.sent.find((p) => p instanceof Uint8Array || ArrayBuffer.isView(p));
+  assert.ok(sentBytes, 'Expected binary keystroke frame sent for Option+Enter');
+  assert.strictEqual(new TextDecoder().decode(sentBytes), '\x1b\r');
+
+  // 2) Switch to Tab 2 while ws2 is STILL in WebSocket.CONNECTING (readyState === 0),
+  // then fire ws2.onopen() -> it MUST immediately flush {"type":"pause","paused":false}!
+  const tabEl2 = makeMockElement('div');
+  tabEl2.setAttribute('data-ws-tab', 'tab-2');
+  const tabClickListeners = [];
+  // Trigger cycleWorkspaceTab via macOS Cmd+Shift+] or click on #mdv-term-tabs
+  getEl('mdv-term-tabs').dispatchMockEvent('click', { target: tabEl2 });
+  assert.strictEqual(ws2.sent.length, 0, 'Cannot send while still CONNECTING');
+  ws2.readyState = 1;
+  ws2.onopen?.();
+  assert.ok(
+    ws2.sent.some((m) => typeof m === 'string' && m.includes('"type":"pause"') && m.includes('"paused":false')),
+    `Expected CONNECTING->OPEN socket to flush pause:false immediately, got: ${JSON.stringify(ws2.sent)}`
+  );
+
+  // 3) Exercise macOS native window focus / Space switch & Dock restore without errors
+  sandbox.__mdvOnNativeWindowRestore(false);
+  sandbox.__mdvOnNativeWindowRestore(true);
+  (winListeners.get('focus') || []).forEach((fn) => fn());
+
+  // 4) Exercise pointerdown -> pointercancel on #mdv-zone-resizer (e.g. macOS 3-finger Mission Control swipe mid-drag)
+  // and verify isDraggingSplit resets cleanly so ResizeObserver still fits terminals!
+  const zoneResizer = getEl('mdv-zone-resizer');
+  zoneResizer.dispatchMockEvent('pointerdown');
+  assert.strictEqual(zoneResizer.classList.contains('is-dragging'), true);
+  zoneResizer.dispatchMockEvent('pointercancel');
+  assert.strictEqual(
+    zoneResizer.classList.contains('is-dragging'),
+    false,
+    'pointercancel must clean up split dragging state'
+  );
+  const term2 = createdTerminals[1];
+  const prevResizeCount = term2.resizeCount;
+  term2._fitAddon.fit = () => term2.resize(110, 34);
+  resizeObservers.forEach((ro) => ro.cb());
+  assert.ok(
+    term2.resizeCount > prevResizeCount,
+    'ResizeObserver must NOT stay frozen after pointercancel on split resizer'
+  );
+});
+
+test('Claude session preservation: multi-pane same-CWD disambiguation, background tabs, startup race safety, and npm run dev isolation', async () => {
+  const createdSockets = [];
+  const resolveRequests = [];
+  const savedSnapshots = [];
+
+  function makeClassList(initial = []) {
+    const set = new Set(initial);
+    return {
+      add(...cls) { cls.forEach((c) => c && set.add(c)); },
+      remove(...cls) { cls.forEach((c) => set.delete(c)); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (set.has(c)) { set.delete(c); return false; }
+          set.add(c); return true;
+        }
+        if (force) set.add(c); else set.delete(c);
+        return Boolean(force);
+      },
+      contains(c) { return set.has(c); }
+    };
+  }
+
+  function makeMockElement(tag = 'div', id = '') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      hidden: false,
+      disabled: false,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      classList: makeClassList(),
+      children: [],
+      parentElement: null,
+      parentNode: null,
+      firstElementChild: null,
+      isConnected: true,
+      clientWidth: 900,
+      clientHeight: 600,
+      offsetWidth: 900,
+      offsetHeight: 600,
+      scrollTop: 0,
+      scrollHeight: 600,
+      options: [],
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener() {},
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentElement = el;
+          child.parentNode = el;
+          el.children.push(child);
+          el.firstElementChild = el.children[0] || null;
+        }
+        return child;
+      },
+      append(...nodes) { nodes.forEach((n) => el.appendChild(n)); },
+      insertBefore(node) { return el.appendChild(node); },
+      insertAdjacentElement(_pos, node) { return node; },
+      replaceWith() {},
+      replaceChildren(...nodes) { el.children = []; nodes.forEach((n) => el.appendChild(n)); },
+      remove() {},
+      focus() {},
+      blur() {},
+      select() {},
+      click() {},
+      contains() { return false; },
+      closest() { return null; },
+      matches() { return false; },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, right: 900, bottom: 600, width: 900, height: 600 };
+      },
+      querySelector(sel) {
+        if (sel === '.mdv-fast-canvas') return null;
+        return makeMockElement('div');
+      },
+      querySelectorAll() { return []; }
+    };
+    return el;
+  }
+
+  const elementsById = new Map();
+  const getEl = (id) => {
+    if (!elementsById.has(id)) {
+      const tag = id.endsWith('-select') ? 'select' : 'div';
+      const el = makeMockElement(tag, id);
+      if (
+        id.includes('popover') ||
+        id === 'mdv-modal' ||
+        id === 'mdv-mini-browser' ||
+        id === 'mdv-music-widget' ||
+        id === 'mdv-search-bar'
+      ) {
+        el.hidden = true;
+      }
+      elementsById.set(id, el);
+    }
+    return elementsById.get(id);
+  };
+
+  class MockTerminal {
+    constructor(opts = {}) {
+      this.options = { ...opts };
+      this.cols = 90;
+      this.rows = 28;
+      this.element = null;
+      this.textarea = makeMockElement('textarea');
+      this.buffer = {
+        active: {
+          type: 'normal',
+          viewportY: 0,
+          baseY: 0,
+          cursorX: 0,
+          cursorY: 0,
+          length: 28,
+          getNullCell: () => ({
+            getWidth: () => 1,
+            getChars: () => ' ',
+            getCode: () => 32,
+            isInvisible: () => false,
+            isBgDefault: () => true,
+            isFgDefault: () => true,
+            isFgRGB: () => false,
+            isBgRGB: () => false,
+            isFgPalette: () => false,
+            isBgPalette: () => false,
+            isInverse: () => false,
+            isBold: () => false,
+            isItalic: () => false,
+            isDim: () => false,
+            isUnderline: () => false,
+            isStrikethrough: () => false,
+            getFgColor: () => 0,
+            getBgColor: () => 0
+          }),
+          getLine: () => ({ isWrapped: false, length: 90, translateToString: () => '' })
+        }
+      };
+    }
+    loadAddon() {}
+    open(parent) { this.element = parent || makeMockElement('div'); }
+    write(data, cb) { if (typeof cb === 'function') cb(); }
+    writeln() {}
+    reset() {}
+    clear() {}
+    paste() {}
+    focus() {}
+    blur() {}
+    hasSelection() { return false; }
+    getSelection() { return ''; }
+    clearSelection() {}
+    resize(c, r) { this.cols = c; this.rows = r; }
+    scrollLines() {}
+    scrollToBottom() {}
+    registerLinkProvider() { return { dispose() {} }; }
+    attachCustomKeyEventHandler() {}
+    onData() { return { dispose() {} }; }
+    onTitleChange() { return { dispose() {} }; }
+    onWriteParsed() { return { dispose() {} }; }
+    dispose() {}
+  }
+
+  class MockFitAddon { fit() {} }
+
+  class MockWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1; // OPEN
+      this.sent = [];
+      createdSockets.push(this);
+    }
+    send(payload) { this.sent.push(payload); }
+    close() { this.readyState = 3; }
+  }
+  MockWebSocket.CONNECTING = 0;
+  MockWebSocket.OPEN = 1;
+  MockWebSocket.CLOSING = 2;
+  MockWebSocket.CLOSED = 3;
+
+  // Fake backend session index with 3 distinct sessions in the SAME `/Users/dev/Fintree` CWD:
+  const backendSessions = [
+    {
+      sid: '11111111-1111-1111-1111-111111111111',
+      cwd: '/Users/dev/Fintree',
+      taskCode: 'DEV-101',
+      updatedAt: 3000
+    },
+    {
+      sid: '22222222-2222-2222-2222-222222222222',
+      cwd: '/Users/dev/Fintree',
+      taskCode: '',
+      updatedAt: 2000
+    },
+    {
+      sid: '33333333-3333-3333-3333-333333333333',
+      cwd: '/Users/dev/Fintree',
+      taskCode: 'DEV-202',
+      updatedAt: 1000
+    }
+  ];
+
+  const pendingTimers = [];
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Promise,
+    Set,
+    Map,
+    WeakMap,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    Uint8Array,
+    Uint32Array,
+    ArrayBuffer,
+    DataView,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+     CSS: { escape: (s) => String(s) },
+    devicePixelRatio: 2,
+    innerWidth: 1440,
+    innerHeight: 900,
+    outerWidth: 1440,
+    outerHeight: 900,
+    screen: { availWidth: 1440, availHeight: 900, availLeft: 0, availTop: 0 },
+    performance: { now: () => Date.now() },
+    location: {
+      protocol: 'http:',
+      host: '127.0.0.1:43210',
+      origin: 'http://127.0.0.1:43210',
+      pathname: '/',
+      search: '',
+      hash: '',
+      href: 'http://127.0.0.1:43210/',
+      reload() {}
+    },
+    history: { pushState() {}, replaceState() {} },
+    navigator: {
+      platform: 'MacIntel',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5)',
+      clipboard: { writeText: async () => {}, readText: async () => '' }
+    },
+    localStorage: {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {}
+    },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    requestAnimationFrame: (cb) => { cb(16); return 1; },
+    cancelAnimationFrame: () => {},
+    setTimeout: (cb, ms) => {
+      const entry = { id: pendingTimers.length + 1, cb, ms, cleared: false };
+      pendingTimers.push(entry);
+      return entry.id;
+    },
+    clearTimeout: (id) => {
+      const hit = pendingTimers.find((t) => t.id === id);
+      if (hit) hit.cleared = true;
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('/api/workspace-state') && opts.method === 'POST') {
+        savedSnapshots.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (u.includes('/api/clickup/resolve-claude-session')) {
+        const body = JSON.parse(opts.body || '{}');
+        resolveRequests.push(body);
+        const excl = new Set((body.excludeSessionIds || []).map((s) => s.toLowerCase()));
+        const taskCodes = new Set(
+          (body.knownTasks || []).map((t) => String(t.code || '').toUpperCase()).filter(Boolean)
+        );
+        let match = null;
+        if (taskCodes.size > 0) {
+          match = backendSessions.find(
+            (s) => !excl.has(s.sid.toLowerCase()) && taskCodes.has(s.taskCode)
+          );
+        }
+        if (!match) {
+          match = backendSessions.find((s) => !excl.has(s.sid.toLowerCase())) || null;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            foundSession: Boolean(match),
+            sessionId: match ? match.sid : null
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '' };
+    },
+    WebSocket: MockWebSocket,
+    EventSource: class { close() {} addEventListener() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    Event: class { constructor(t) { this.type = t; } },
+    CustomEvent: class { constructor(t) { this.type = t; } },
+    NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+    HTMLDetailsElement: class {},
+    Terminal: MockTerminal,
+    FitAddon: { FitAddon: MockFitAddon },
+    addEventListener() {},
+    removeEventListener() {},
+    moveTo() {},
+    resizeTo() {},
+    getComputedStyle: () => ({
+      paddingTop: '0',
+      paddingBottom: '0',
+      paddingLeft: '0',
+      paddingRight: '0',
+      getPropertyValue: () => ''
+    }),
+    document: {
+      title: 'mdv',
+      visibilityState: 'visible',
+      hidden: false,
+      activeElement: null,
+      documentElement: Object.assign(makeMockElement('html'), {
+        setAttribute() {},
+        getAttribute: () => 'tokyo'
+      }),
+      body: makeMockElement('body'),
+      fonts: { load: async () => [], ready: Promise.resolve() },
+      getElementById: getEl,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: (tag) => makeMockElement(tag),
+      createDocumentFragment: () => makeMockElement('fragment'),
+      createTextNode: (t) => ({ nodeValue: t, textContent: t }),
+      createTreeWalker: () => ({ nextNode: () => null }),
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    __MDV_NATIVE_MAC__: true,
+    __MDV_INITIAL__: {
+      appVersion: '2.11.3',
+      platform: 'macos',
+      workspaceDir: '/Users/dev/Fintree',
+      workspaceName: 'Fintree',
+      localLaunchDir: '/Users/dev/Fintree',
+      dirMode: true,
+      defaultTheme: 'tokyo',
+      defaultZoom: 100,
+      defaultUiScale: 100,
+      defaultFontPt: 11,
+      defaultTermFont: 'iosevka',
+      savedWorkspaceState: {
+        version: 2,
+        activeTabId: 'tab-1',
+        tabs: [
+          {
+            id: 'tab-1',
+            title: 'Terminales',
+            focusedTermPaneId: 'term-1',
+            termTree: {
+              type: 'split',
+              direction: 'vertical',
+              ratio: 0.5,
+              first: {
+                type: 'pane',
+                id: 'term-1',
+                cwd: '/Users/dev/Fintree',
+                claudeActive: true,
+                claudeSessionId: '11111111-1111-1111-1111-111111111111'
+              },
+              second: {
+                type: 'pane',
+                id: 'term-2',
+                cwd: '/Users/dev/Fintree',
+                claudeActive: true,
+                claudeSessionId: ''
+              }
+            }
+          },
+          {
+            id: 'tab-2',
+            title: 'DEV-202',
+            focusedTermPaneId: 'term-3',
+            termTree: {
+              type: 'pane',
+              id: 'term-3',
+              cwd: '/Users/dev/Fintree',
+              taskMeta: { id: 'cu202', code: 'DEV-202', name: 'Fix webhook retries' },
+              claudeActive: true,
+              claudeSessionId: ''
+            }
+          }
+        ],
+        hiddenTerms: [
+          {
+            id: 'term-4',
+            tabId: 'tab-1',
+            cwd: '/Users/dev/Fintree',
+            taskMeta: { id: 'cu404', code: 'DEV-404', name: 'Dev server' },
+            claudeActive: false,
+            claudeSessionId: ''
+          }
+        ]
+      }
+    },
+    ipc: { postMessage() {} }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+
+  const vm = require('vm');
+  vm.runInNewContext(src, sandbox, { filename: 'assets/app.js' });
+
+  const ws1 = createdSockets.find((s) => s.url.includes('session_id=term-1'));
+  const ws2 = createdSockets.find((s) => s.url.includes('session_id=term-2'));
+  const ws3 = createdSockets.find((s) => s.url.includes('session_id=term-3'));
+  const ws4 = createdSockets.find((s) => s.url.includes('session_id=term-4'));
+  assert.ok(ws1 && ws2 && ws3 && ws4, 'Expected all 4 terminals across active/parked/hidden to boot');
+
+  // Deliberately fire `ready` on term-2 and term-3 BEFORE term-1 to prove pre-seeding protects term-1's UUID!
+  // Also send `claudeState: "none", claudeActive: false` on initial fresh shell boot to test startup grace!
+  ws2.onmessage?.({
+    data: JSON.stringify({
+      type: 'ready',
+      shellReady: true,
+      hasReplay: false,
+      claudeState: 'none',
+      claudeActive: false,
+      cwd: '/Users/dev/Fintree'
+    })
+  });
+  ws3.onmessage?.({
+    data: JSON.stringify({
+      type: 'ready',
+      shellReady: true,
+      hasReplay: false,
+      claudeState: 'none',
+      claudeActive: false,
+      cwd: '/Users/dev/Fintree'
+    })
+  });
+  ws1.onmessage?.({
+    data: JSON.stringify({
+      type: 'ready',
+      shellReady: true,
+      hasReplay: false,
+      claudeState: 'none',
+      claudeActive: false,
+      cwd: '/Users/dev/Fintree'
+    })
+  });
+  ws4.onmessage?.({
+    data: JSON.stringify({
+      type: 'ready',
+      shellReady: true,
+      hasReplay: false,
+      claudeState: 'none',
+      claudeActive: false,
+      cwd: '/Users/dev/Fintree'
+    })
+  });
+
+  // Let async serialized auto-resume resolution complete AND flush any scheduled 120ms workspace save timers
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  for (const t of [...pendingTimers]) {
+    if (!t.cleared && t.ms <= 200) {
+      t.cleared = true;
+      t.cb();
+    }
+  }
+  await new Promise((r) => setImmediate(r));
+
+  const decodeSent = (ws) =>
+    ws.sent
+      .filter((p) => p instanceof Uint8Array || ArrayBuffer.isView(p))
+      .map((p) => new TextDecoder().decode(p))
+      .join('');
+
+  assert.ok(
+    decodeSent(ws1).includes('claude --resume "11111111-1111-1111-1111-111111111111"\r'),
+    `term-1 must resume 1111..., got: ${JSON.stringify(decodeSent(ws1))}`
+  );
+  assert.ok(
+    decodeSent(ws2).includes('claude --resume "22222222-2222-2222-2222-222222222222"\r'),
+    `term-2 in same CWD must disambiguate to 2222... instead of colliding on --continue, got: ${JSON.stringify(decodeSent(ws2))}`
+  );
+  assert.ok(
+    decodeSent(ws3).includes('claude --resume "33333333-3333-3333-3333-333333333333"\r'),
+    `term-3 (parked Tab 2 task DEV-202) must resume its task session 3333..., got: ${JSON.stringify(decodeSent(ws3))}`
+  );
+  assert.strictEqual(decodeSent(ws4), '', 'term-4 (claudeActive: false) must NOT auto-run claude');
+
+  // Simulate `npm run dev` running in term-4 (`state: 'working', claudeActive: false`):
+  ws4.onmessage?.({
+    data: JSON.stringify({ type: 'claude_state', state: 'working', claudeActive: false })
+  });
+
+  // Simulate Claude confirming active in term-1, term-2, term-3:
+  ws1.onmessage?.({
+    data: JSON.stringify({ type: 'claude_state', state: 'waiting', claudeActive: true })
+  });
+  ws2.onmessage?.({
+    data: JSON.stringify({ type: 'claude_state', state: 'working', claudeActive: true })
+  });
+  ws3.onmessage?.({
+    data: JSON.stringify({ type: 'claude_state', state: 'waiting', claudeActive: true })
+  });
+
+  // Trigger native close flush and inspect the persisted workspace-state snapshot
+  await sandbox.__mdvFlushBeforeNativeClose();
+  assert.ok(savedSnapshots.length > 0, 'Expected workspace-state to be persisted');
+  const latestSnap = savedSnapshots[savedSnapshots.length - 1];
+
+  const tab1First = latestSnap.tabs[0].termTree.first;
+  const tab1Second = latestSnap.tabs[0].termTree.second;
+  const tab2Root = latestSnap.tabs[1].termTree;
+  const hidden4 = latestSnap.hiddenTerms.find((h) => h.id === 'term-4');
+
+  assert.strictEqual(tab1First.claudeActive, true);
+  assert.strictEqual(tab1First.claudeSessionId, '11111111-1111-1111-1111-111111111111');
+  assert.strictEqual(tab1Second.claudeActive, true);
+  assert.strictEqual(tab1Second.claudeSessionId, '22222222-2222-2222-2222-222222222222');
+  assert.strictEqual(tab2Root.claudeActive, true);
+  assert.strictEqual(tab2Root.claudeSessionId, '33333333-3333-3333-3333-333333333333');
+  assert.strictEqual(
+    hidden4.claudeActive,
+    false,
+    'Generic foreground command (`npm run dev` with claudeActive:false) must NOT persist claudeActive:true'
+  );
+});

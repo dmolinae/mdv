@@ -7865,9 +7865,10 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   border-radius: 11px;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
-  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.58);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.44);
   overflow: hidden;
   user-select: none;
+  contain: layout style paint;
 }
 
 .mdv-mini-browser.is-docked {
@@ -8008,6 +8009,13 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   overflow: hidden;
 }
 
+.mdv-mini-browser.is-borderless .mdv-mb-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
 .mdv-mini-browser.is-borderless:not(.is-topbar-peek):not(:focus-within) .mdv-mb-topbar {
   height: 0;
   min-height: 0;
@@ -8102,6 +8110,7 @@ html.is-native-win:not([data-win-maximized="true"]) .mdv-win-resize-ring {
   background: #080a0f;
   display: flex;
   flex-direction: column;
+  contain: layout style paint;
 }
 
 .mdv-mb-frame {

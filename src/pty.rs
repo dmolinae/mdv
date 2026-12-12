@@ -89,13 +89,16 @@ pub struct LivePtySnapshot {
     pub cwd: String,
     pub wsl_distro: Option<String>,
     pub claude_state: String,
+    #[serde(default)]
+    pub claude_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_meta: Option<LiveTaskMeta>,
 }
 
 struct ClaudeTracker {
     state: ClaudeState,
-    claude_alive: bool,
+    proc_claude_alive: bool,
+    cli_claude_active: bool,
     osc_hint: Option<ClaudeState>,
     shell_cmd_running: bool,
     cmd_started_at: Instant,
@@ -494,7 +497,8 @@ impl ClaudeTracker {
             .unwrap_or_else(Instant::now);
         Self {
             state: ClaudeState::None,
-            claude_alive: false,
+            proc_claude_alive: false,
+            cli_claude_active: false,
             osc_hint: None,
             shell_cmd_running: false,
             cmd_started_at: past,
@@ -562,6 +566,10 @@ impl ClaudeTracker {
         self.vis_line_dirty = false;
     }
 
+    fn is_claude_agent(&self) -> bool {
+        self.proc_claude_alive || self.osc_hint.is_some() || self.cli_claude_active
+    }
+
     fn mark_shell_prompt_seen(&mut self, now: Instant) {
         self.shell_cmd_running = false;
         self.awaiting_interactive_input = false;
@@ -569,8 +577,22 @@ impl ClaudeTracker {
         self.saw_any_prompt = true;
         self.last_prompt_seen_at = now;
         self.stream_ticks_since_idle = 0;
-        if !self.claude_alive {
+        if !self.proc_claude_alive
+            && self.osc_hint.is_none()
+            && now.duration_since(self.cmd_started_at) >= Duration::from_millis(1800)
+        {
+            self.cli_claude_active = false;
+        }
+    }
+
+    fn mark_authoritative_shell_prompt_seen(&mut self, now: Instant) {
+        self.mark_shell_prompt_seen(now);
+        if !self.proc_claude_alive
+            && now.duration_since(self.last_osc_working_at) >= Duration::from_millis(1200)
+            && now.duration_since(self.cmd_started_at) >= Duration::from_millis(1800)
+        {
             self.osc_hint = None;
+            self.cli_claude_active = false;
         }
     }
 
@@ -595,8 +617,7 @@ impl ClaudeTracker {
     fn is_tracking_busy(&self) -> bool {
         self.state != ClaudeState::None
             || self.shell_cmd_running
-            || self.osc_hint.is_some()
-            || self.claude_alive
+            || self.is_claude_agent()
     }
 
     fn enter_instabox(&mut self, box_name: String, remote_home: String) {
@@ -613,7 +634,7 @@ impl ClaudeTracker {
             let is_a = rest_133.starts_with(b"A");
             let is_b = rest_133.starts_with(b"B");
             if is_a || is_b {
-                self.mark_shell_prompt_seen(now);
+                self.mark_authoritative_shell_prompt_seen(now);
                 if is_b {
                     self.saw_visible_prompt_end = true;
                 }
@@ -627,7 +648,7 @@ impl ClaudeTracker {
                 self.active_instabox = None;
                 self.remote_ident_seen = None;
             }
-            self.mark_shell_prompt_seen(now);
+            self.mark_authoritative_shell_prompt_seen(now);
             if let Some(p) = normalize_cwd_path(&text, self.wsl_distro.as_deref()) {
                 self.pending_osc_cwd = Some(p.to_string_lossy().to_string());
             }
@@ -644,7 +665,7 @@ impl ClaudeTracker {
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| encoded_path.to_string());
 
-                    self.mark_shell_prompt_seen(now);
+                    self.mark_authoritative_shell_prompt_seen(now);
 
                     if !self.dedicated_instabox && self.active_instabox.is_none() {
                         if let Some(auto_box) =
@@ -710,10 +731,12 @@ impl ClaudeTracker {
             Some('\u{2733}') => {
                 // Claude Code '✳' title when idle / waiting for user response or approval.
                 // Guard against interleaved subagent / secondary-task titles: if a braille spinner
-                // (OSC or visible TUI) was emitted < 1.5s ago, do NOT prematurely drop to Waiting!
+                // (OSC or visible TUI) was emitted < 1.5s ago while already tracking Claude, do NOT prematurely drop to Waiting!
                 self.shell_cmd_running = false;
-                if now.duration_since(self.last_osc_working_at) >= Duration::from_millis(1500)
-                    && now.duration_since(self.last_tui_spinner_at) >= Duration::from_millis(1500)
+                if self.osc_hint.is_none()
+                    || (now.duration_since(self.last_osc_working_at) >= Duration::from_millis(1500)
+                        && now.duration_since(self.last_tui_spinner_at)
+                            >= Duration::from_millis(1500))
                 {
                     if self.osc_hint != Some(ClaudeState::Waiting) {
                         self.stream_ticks_since_idle = 0;
@@ -739,7 +762,7 @@ impl ClaudeTracker {
 
                 // 2. Parse both `user@host: ~/dir` (Bash) and `user@host:~/dir` (Oh-My-Zsh, no space after `:`)
                 if let Some((shell_user, host, dir_part)) = parse_osc_prompt_title(&title) {
-                    self.mark_shell_prompt_seen(now);
+                    self.mark_authoritative_shell_prompt_seen(now);
                     let ident = format!("{}@{}", shell_user, host);
                     let host_ibx = extract_instabox_from_hostname(host, &self.local_hostname);
 
@@ -1043,7 +1066,7 @@ impl ClaudeTracker {
                         self.remote_ident_seen = None;
                         self.saw_remote_prompt = false;
                     }
-                    self.mark_shell_prompt_seen(now);
+                    self.mark_authoritative_shell_prompt_seen(now);
                     if !is_newline {
                         self.saw_visible_prompt_end = true;
                     }
@@ -1422,7 +1445,7 @@ impl ClaudeTracker {
             self.last_enter_at = now;
             self.last_output_at = now;
             self.awaiting_interactive_input = false;
-            if self.claude_alive || self.osc_hint.is_some() {
+            if self.is_claude_agent() {
                 self.osc_hint = Some(ClaudeState::Working);
                 self.last_osc_working_at = now;
             }
@@ -1432,8 +1455,8 @@ impl ClaudeTracker {
     }
 
     fn evaluate(&mut self, now: Instant) -> ClaudeState {
-        // 1. Explicit AI agent state (`osc_hint` from Claude Code spinner / '✳' or Linux `/proc` `claude` process)
-        if self.claude_alive || self.osc_hint.is_some() {
+        // 1. Explicit AI agent state (`osc_hint` from Claude Code spinner / '✳', CLI invocation, or Linux `/proc` `claude` process)
+        if self.is_claude_agent() {
             let first_seen = *self.first_seen_at.get_or_insert(now);
             if (self.osc_hint != Some(ClaudeState::Waiting)
                 && now.duration_since(first_seen) < Duration::from_millis(1200))
@@ -1850,10 +1873,138 @@ impl TaskPtyEnv {
     }
 }
 
+fn parse_claude_shell_command(raw_line: &str) -> Option<(Option<String>, bool)> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let segments: Vec<&str> = trimmed
+        .split([';', '\n'])
+        .flat_map(|s| s.split("&&"))
+        .flat_map(|s| s.split("||"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for seg in segments.into_iter().rev() {
+        let mut tokens: Vec<String> = Vec::new();
+        let bytes = seg.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                let mut cur = String::new();
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                    }
+                    if let Some(ch) = seg[i..].chars().next() {
+                        cur.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                }
+                tokens.push(cur);
+            } else if bytes[i] == b'\'' {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                tokens.push(seg[start..i].to_string());
+                if i < bytes.len() && bytes[i] == b'\'' {
+                    i += 1;
+                }
+            } else {
+                let start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                tokens.push(seg[start..i].to_string());
+            }
+        }
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let t = tokens[idx].as_str();
+            let is_env_assign = t
+                .split_once('=')
+                .map(|(k, _)| {
+                    !k.is_empty()
+                        && k.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !k.as_bytes()[0].is_ascii_digit()
+                })
+                .unwrap_or(false);
+            if matches!(t, "env" | "command" | "exec") || is_env_assign {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if idx < tokens.len()
+            && matches!(
+                tokens[idx].to_ascii_lowercase().as_str(),
+                "npx" | "bunx" | "pnpx"
+            )
+        {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+        }
+        if idx >= tokens.len() {
+            continue;
+        }
+        let bin = tokens[idx]
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_claude_bin = bin == "claude"
+            || bin == "claude.exe"
+            || bin == "claude.cmd"
+            || tokens[idx]
+                .to_ascii_lowercase()
+                .contains("@anthropic-ai/claude-code");
+        if !is_claude_bin {
+            continue;
+        }
+        let tail = &tokens[idx..];
+        for arg in tail.iter().skip(1) {
+            if matches!(
+                arg.as_str(),
+                "-v" | "--version" | "-h" | "--help" | "-p" | "--print" | "mcp" | "config"
+                    | "update" | "doctor" | "install" | "plugin" | "auth"
+            ) {
+                return None;
+            }
+        }
+        if let Some((resume_opt, is_cont)) = parse_claude_argv_hint(tail) {
+            return Some((resume_opt, is_cont));
+        }
+        return Some((None, false));
+    }
+    None
+}
+
 #[derive(Clone)]
 enum PtyEvent {
     Output(Vec<u8>),
-    ClaudeState(ClaudeState),
+    ClaudeState(ClaudeState, bool),
     CwdChanged(String),
     ShellReady,
     Exited,
@@ -1877,6 +2028,7 @@ pub struct PtySession {
     child: Mutex<Box<dyn Child + Send + Sync>>,
     history: Mutex<VecDeque<u8>>,
     claude_tracker: Mutex<ClaudeTracker>,
+    last_claude_cli_hint: Mutex<Option<(Option<String>, bool)>>,
     input_line_buf: Mutex<Vec<u8>>,
     pending_remote_cd: Mutex<Option<String>>,
     in_instabox_fast: AtomicBool,
@@ -1998,6 +2150,9 @@ impl PtySession {
         }
         if let Ok(mut tr) = self.claude_tracker.lock() {
             tr.reset_for_retarget(Instant::now(), reset_remote_prompt);
+        }
+        if let Ok(mut hint) = self.last_claude_cli_hint.lock() {
+            *hint = None;
         }
         self.write_input(cmd.as_bytes());
     }
@@ -2164,11 +2319,11 @@ impl PtySession {
         }
     }
 
-    fn current_claude_state(&self) -> ClaudeState {
+    fn current_claude_state(&self) -> (ClaudeState, bool) {
         self.claude_tracker
             .lock()
-            .map(|t| t.state)
-            .unwrap_or(ClaudeState::None)
+            .map(|t| (t.state, t.is_claude_agent()))
+            .unwrap_or((ClaudeState::None, false))
     }
 
     fn current_cwd_string(&self) -> String {
@@ -2258,19 +2413,21 @@ impl PtySession {
                     tr.last_bg_stream_at = now;
                 }
                 let next = tr.evaluate(now);
+                let agent_active = tr.is_claude_agent();
                 if next != tr.state {
                     tr.state = next;
-                    changed = Some(next);
+                    changed = Some((next, agent_active));
                 }
                 self.busy_fast
                     .store(tr.is_tracking_busy(), Ordering::Relaxed);
             }
-            if let Some(next) = changed {
-                let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
+            if let Some((next, agent_active)) = changed {
+                let _ = self.output_tx.send(PtyEvent::ClaudeState(next, agent_active));
             }
             return;
         }
         let mut changed = None;
+        let mut clear_cli_hint = false;
         let mut osc_cwd = None;
         let mut exited_ibx_via_osc = false;
         let mut ready_for_remote_cd = false;
@@ -2279,6 +2436,7 @@ impl PtySession {
         if let Ok(mut tr) = self.claude_tracker.lock() {
             let was_ibx = tr.active_instabox.is_some();
             let was_alt = tr.in_alt_screen;
+            let was_agent = tr.is_claude_agent();
             let now = Instant::now();
             let last_ms = self.last_input_ms.load(Ordering::Relaxed);
             if last_ms > 0 {
@@ -2312,25 +2470,25 @@ impl PtySession {
             if tr.saw_visible_prompt_end || tr.saw_any_prompt {
                 ready_for_local_retarget = true;
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = self.shell_pid;
-                tr.claude_alive = tr.osc_hint.is_some();
-                self.claude_alive_fast
-                    .store(tr.claude_alive, Ordering::Relaxed);
-            }
-            #[cfg(target_os = "linux")]
-            if tr.active_instabox.is_some() && tr.osc_hint.is_some() {
-                tr.claude_alive = true;
-                self.claude_alive_fast.store(true, Ordering::Relaxed);
+            let _ = self.shell_pid;
+            let now_agent = tr.is_claude_agent();
+            self.claude_alive_fast
+                .store(now_agent, Ordering::Relaxed);
+            if was_agent && !now_agent {
+                clear_cli_hint = true;
             }
             let next = tr.evaluate(now);
-            if next != tr.state {
+            if next != tr.state || was_agent != now_agent {
                 tr.state = next;
-                changed = Some(next);
+                changed = Some((next, now_agent));
             }
             self.busy_fast
                 .store(tr.is_tracking_busy(), Ordering::Relaxed);
+        }
+        if clear_cli_hint {
+            if let Ok(mut hint) = self.last_claude_cli_hint.lock() {
+                *hint = None;
+            }
         }
         if entered_alt_screen {
             if let Ok(mut buf) = self.input_line_buf.lock() {
@@ -2369,8 +2527,8 @@ impl PtySession {
             #[cfg(target_os = "linux")]
             self.refresh_cwd_from_proc();
         }
-        if let Some(next) = changed {
-            let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
+        if let Some((next, agent_active)) = changed {
+            let _ = self.output_tx.send(PtyEvent::ClaudeState(next, agent_active));
         }
     }
 
@@ -2416,7 +2574,7 @@ impl PtySession {
                         0x08 | 0x7f => {
                             buf.pop();
                         }
-                        c if c >= 0x20 && buf.len() < 220 => {
+                        c if c >= 0x20 && buf.len() < 1024 => {
                             buf.push(c);
                         }
                         _ => {}
@@ -2437,9 +2595,18 @@ impl PtySession {
         {
             return;
         }
+        let parsed_claude_cmd = submitted_cmd_line
+            .as_deref()
+            .and_then(parse_claude_shell_command);
+        if let Some(ref cli_hint) = parsed_claude_cmd {
+            if let Ok(mut g) = self.last_claude_cli_hint.lock() {
+                *g = Some(cli_hint.clone());
+            }
+        }
         let mut changed = None;
         let mut immediate_cwd = None;
         if let Ok(mut tr) = self.claude_tracker.lock() {
+            let was_agent = tr.is_claude_agent();
             let now = Instant::now();
             if let Some(box_name) = submitted_ibx {
                 let home = instabox_mgr.known_home_for_box(&box_name);
@@ -2447,13 +2614,18 @@ impl PtySession {
                 tr.enter_instabox(box_name, home);
                 self.in_instabox_fast.store(true, Ordering::Relaxed);
             } else if let Some(ref cmd_line) = submitted_cmd_line {
+                if parsed_claude_cmd.is_some() {
+                    tr.cli_claude_active = true;
+                }
                 tr.note_command_submitted(cmd_line, now);
             }
             tr.ingest_input(data, now);
+            let now_agent = tr.is_claude_agent();
+            self.claude_alive_fast.store(now_agent, Ordering::Relaxed);
             let next = tr.evaluate(now);
-            if next != tr.state {
+            if next != tr.state || was_agent != now_agent {
                 tr.state = next;
-                changed = Some(next);
+                changed = Some((next, now_agent));
             }
             self.busy_fast
                 .store(tr.is_tracking_busy(), Ordering::Relaxed);
@@ -2461,8 +2633,8 @@ impl PtySession {
         if let Some(cwd_val) = immediate_cwd {
             self.update_cwd_str(cwd_val);
         }
-        if let Some(next) = changed {
-            let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
+        if let Some((next, agent_active)) = changed {
+            let _ = self.output_tx.send(PtyEvent::ClaudeState(next, agent_active));
         }
     }
 
@@ -2488,9 +2660,11 @@ impl PtySession {
             return;
         }
         let mut changed = None;
+        let mut clear_cli_hint = false;
         let mut entered_cwd = None;
         let mut exited_ibx = false;
         if let Ok(mut tr) = self.claude_tracker.lock() {
+            let was_agent = tr.is_claude_agent();
             let now = Instant::now();
             if let Some((local_claude, proc_ibx, has_any_child)) = scan_res {
                 if !tr.dedicated_instabox {
@@ -2530,32 +2704,43 @@ impl PtySession {
                         tr.awaiting_interactive_input = false;
                     }
                 }
-                let alive = if tr.active_instabox.is_some() || self.wsl_distro.is_some() {
-                    local_claude || tr.osc_hint.is_some()
-                } else {
-                    local_claude
-                };
-                tr.claude_alive = alive;
-                self.claude_alive_fast.store(alive, Ordering::Relaxed);
-                if !alive && tr.active_instabox.is_none() && self.wsl_distro.is_none() {
-                    tr.osc_hint = None;
+                tr.proc_claude_alive = local_claude;
+                if !local_claude && tr.active_instabox.is_none() && self.wsl_distro.is_none() {
+                    let since_submit = now.duration_since(tr.cmd_started_at);
+                    let starting_grace = tr.cli_claude_active
+                        && (since_submit < Duration::from_millis(1800)
+                            || (has_any_child && since_submit < Duration::from_secs(8)));
+                    if !starting_grace {
+                        tr.osc_hint = None;
+                        tr.cli_claude_active = false;
+                    }
                 }
             }
+            let now_agent = tr.is_claude_agent();
+            self.claude_alive_fast.store(now_agent, Ordering::Relaxed);
+            if was_agent && !now_agent {
+                clear_cli_hint = true;
+            }
             let next = tr.evaluate(now);
-            if next != tr.state {
+            if next != tr.state || was_agent != now_agent {
                 tr.state = next;
-                changed = Some(next);
+                changed = Some((next, now_agent));
             }
             self.busy_fast
                 .store(tr.is_tracking_busy(), Ordering::Relaxed);
+        }
+        if clear_cli_hint {
+            if let Ok(mut hint) = self.last_claude_cli_hint.lock() {
+                *hint = None;
+            }
         }
         if let Some(cwd_val) = entered_cwd {
             self.update_cwd_str(cwd_val);
         } else if exited_ibx {
             self.refresh_cwd_from_proc();
         }
-        if let Some(next) = changed {
-            let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
+        if let Some((next, agent_active)) = changed {
+            let _ = self.output_tx.send(PtyEvent::ClaudeState(next, agent_active));
         }
     }
 
@@ -2570,21 +2755,31 @@ impl PtySession {
             return;
         }
         let mut changed = None;
+        let mut clear_cli_hint = false;
         if let Ok(mut tr) = self.claude_tracker.lock() {
             let _ = self.shell_pid;
-            tr.claude_alive = tr.osc_hint.is_some();
-            self.claude_alive_fast
-                .store(tr.claude_alive, Ordering::Relaxed);
+            let was_agent = tr.is_claude_agent();
             let next = tr.evaluate(Instant::now());
-            if next != tr.state {
+            let now_agent = tr.is_claude_agent();
+            self.claude_alive_fast
+                .store(now_agent, Ordering::Relaxed);
+            if was_agent && !now_agent {
+                clear_cli_hint = true;
+            }
+            if next != tr.state || was_agent != now_agent {
                 tr.state = next;
-                changed = Some(next);
+                changed = Some((next, now_agent));
             }
             self.busy_fast
                 .store(tr.is_tracking_busy(), Ordering::Relaxed);
         }
-        if let Some(next) = changed {
-            let _ = self.output_tx.send(PtyEvent::ClaudeState(next));
+        if clear_cli_hint {
+            if let Ok(mut hint) = self.last_claude_cli_hint.lock() {
+                *hint = None;
+            }
+        }
+        if let Some((next, agent_active)) = changed {
+            let _ = self.output_tx.send(PtyEvent::ClaudeState(next, agent_active));
         }
     }
 
@@ -2847,11 +3042,13 @@ impl PtyManager {
         if let Ok(map) = self.sessions.lock() {
             for sess in map.values() {
                 if !sess.exited.load(Ordering::Relaxed) {
+                    let (st, claude_active) = sess.current_claude_state();
                     out.push(LivePtySnapshot {
                         id: sess.session_id(),
                         cwd: sess.current_cwd_string(),
                         wsl_distro: sess.wsl_distro(),
-                        claude_state: sess.current_claude_state().as_str().to_string(),
+                        claude_state: st.as_str().to_string(),
+                        claude_active,
                         task_meta: sess.task_meta(),
                     });
                 }
@@ -2862,16 +3059,16 @@ impl PtyManager {
     }
 
     /// Inspects any live `claude` child process under `session_id`'s shell on Linux/WSL
-    /// to extract `--resume <arg>` / `-r <arg>` / `--session-id <arg>` or `--continue` / `-c`.
+    /// or the submitted CLI invocation on Windows/macOS/Linux to extract
+    /// `--resume <arg>` / `-r <arg>` / `--session-id <arg>` or `--continue` / `-c`.
     pub fn detect_claude_cli_hint(&self, session_id: &str) -> Option<(Option<String>, bool)> {
+        let sess = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).cloned())?;
         #[cfg(target_os = "linux")]
-        {
-            let sess = self
-                .sessions
-                .lock()
-                .ok()
-                .and_then(|m| m.get(session_id).cloned())?;
-            let root_pid = sess.shell_pid?;
+        if let Some(root_pid) = sess.shell_pid {
             let mut pid_cache = HashMap::with_capacity(128);
             let children_map = build_proc_children_map(&mut pid_cache);
             let mut queue = VecDeque::new();
@@ -2900,13 +3097,15 @@ impl PtyManager {
                     return Some(hint);
                 }
             }
-            None
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = session_id;
-            None
+        if let Ok(guard) = sess.last_claude_cli_hint.lock() {
+            if let Some((ref q, is_cont)) = *guard {
+                if q.is_some() || is_cont {
+                    return Some((q.clone(), is_cont));
+                }
+            }
         }
+        None
     }
 
     pub fn kill_session(&self, session_id: &str) -> bool {
@@ -3274,7 +3473,8 @@ impl PtyManager {
                 remote_home,
                 active_wsl_distro,
             )),
-            input_line_buf: Mutex::new(Vec::with_capacity(64)),
+            last_claude_cli_hint: Mutex::new(None),
+            input_line_buf: Mutex::new(Vec::with_capacity(128)),
             pending_remote_cd: Mutex::new(pending_cd),
             in_instabox_fast: AtomicBool::new(is_ded_ibx),
             claude_alive_fast: AtomicBool::new(false),
@@ -5282,6 +5482,7 @@ pub async fn handle_pty_ws(
             "prewarmed": false,
             "hasReplay": false,
             "claudeState": "none",
+            "claudeActive": false,
             "cwd": "",
         })
         .to_string();
@@ -5326,7 +5527,7 @@ pub async fn handle_pty_ws(
     };
 
     let will_send_replay = !initial_paused && !history_snapshot.is_empty();
-    let initial_claude_state = session.current_claude_state();
+    let (initial_claude_state, initial_claude_active) = session.current_claude_state();
     let initial_cwd = session.current_cwd_string();
     let (init_ibx, init_rpath) = match parse_instabox_spec(&initial_cwd) {
         Some((b, p)) => (Some(b), Some(p)),
@@ -5340,6 +5541,7 @@ pub async fn handle_pty_ws(
         "shellReady": initial_shell_ready,
         "hasReplay": will_send_replay,
         "claudeState": initial_claude_state.as_str(),
+        "claudeActive": initial_claude_active,
         "cwd": initial_cwd,
         "instabox": init_ibx,
         "remotePath": init_rpath,
@@ -5384,7 +5586,7 @@ pub async fn handle_pty_ws(
 
     let send_task = tokio::spawn(async move {
         let mut is_paused = *pause_rx.borrow();
-        let mut pending_claude_state: Option<ClaudeState> = None;
+        let mut pending_claude_state: Option<(ClaudeState, bool)> = None;
         let mut pending_cwd: Option<String> = None;
         let mut sent_shell_ready = initial_shell_ready;
         let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
@@ -5393,10 +5595,11 @@ pub async fn handle_pty_ws(
         ping_interval.tick().await;
 
         loop {
-            if let Some(st) = pending_claude_state.take() {
+            if let Some((st, claude_active)) = pending_claude_state.take() {
                 let payload = serde_json::json!({
                     "type": "claude_state",
                     "state": st.as_str(),
+                    "claudeActive": claude_active,
                 })
                 .to_string();
                 if ws_sender.send(Message::Text(payload)).await.is_err() {
@@ -5440,7 +5643,9 @@ pub async fn handle_pty_ws(
                                 if !snap.is_empty() && ws_sender.send(Message::Binary(snap)).await.is_err() {
                                     break;
                                 }
-                                sess_for_send.nudge_sigwinch();
+                                if sess_for_send.in_alt_screen_fast.load(Ordering::Relaxed) {
+                                    sess_for_send.nudge_sigwinch();
+                                }
                             }
                         }
                         _ => break,
@@ -5473,9 +5678,21 @@ pub async fn handle_pty_ws(
                         if !snap.is_empty() && ws_sender.send(Message::Binary(snap)).await.is_err() {
                             break;
                         }
+                        if !sent_shell_ready && sess_for_send.is_shell_ready() {
+                            sent_shell_ready = true;
+                            if ws_sender
+                                .send(Message::Text(r#"{"type":"shell_ready"}"#.to_string()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         pending_claude_state = Some(sess_for_send.current_claude_state());
                         pending_cwd = Some(sess_for_send.current_cwd_string());
-                        sess_for_send.nudge_sigwinch();
+                        if sess_for_send.in_alt_screen_fast.load(Ordering::Relaxed) {
+                            sess_for_send.nudge_sigwinch();
+                        }
                     }
                     is_paused = next_paused;
                 }
@@ -5496,8 +5713,8 @@ pub async fn handle_pty_ws(
                                     Ok(PtyEvent::Output(more)) => {
                                         batch.extend_from_slice(&more);
                                     }
-                                    Ok(PtyEvent::ClaudeState(st)) => {
-                                        pending_claude_state = Some(st);
+                                    Ok(PtyEvent::ClaudeState(st, claude_active)) => {
+                                        pending_claude_state = Some((st, claude_active));
                                     }
                                     Ok(PtyEvent::CwdChanged(cwd_val)) => {
                                         pending_cwd = Some(cwd_val);
@@ -5535,10 +5752,11 @@ pub async fn handle_pty_ws(
                                 break;
                             }
                         }
-                        Ok(PtyEvent::ClaudeState(st)) => {
+                        Ok(PtyEvent::ClaudeState(st, claude_active)) => {
                             let payload = serde_json::json!({
                                 "type": "claude_state",
                                 "state": st.as_str(),
+                                "claudeActive": claude_active,
                             })
                             .to_string();
                             if ws_sender.send(Message::Text(payload)).await.is_err() {
@@ -5571,6 +5789,16 @@ pub async fn handle_pty_ws(
                             break;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if !sent_shell_ready && sess_for_send.is_shell_ready() {
+                                sent_shell_ready = true;
+                                if ws_sender
+                                    .send(Message::Text(r#"{"type":"shell_ready"}"#.to_string()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                             if !is_paused {
                                 // Recover cleanly from extreme output burst (>16 MiB) by syncing latest ring buffer
                                 let snap: Vec<u8> = sess_for_send
@@ -6444,5 +6672,60 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
 
         let closed = b"\x1b[?2026hFrame\x1b[?2026l";
         assert_eq!(strip_terminal_queries_for_replay(closed), b"Frame");
+    }
+
+    #[test]
+    fn parses_claude_shell_commands_and_resets_agent_state_on_authoritative_prompt() {
+        assert_eq!(
+            parse_claude_shell_command("claude"),
+            Some((None, false))
+        );
+        assert_eq!(
+            parse_claude_shell_command(r#"claude "Contexto tarea DEV-101""#),
+            Some((None, false))
+        );
+        assert_eq!(
+            parse_claude_shell_command(r#"cd -- '/home/dev/repo' && claude --resume "af25739e-8572""#),
+            Some((Some("af25739e-8572".to_string()), false))
+        );
+        assert_eq!(
+            parse_claude_shell_command("FOO=1 npx -y @anthropic-ai/claude-code -c"),
+            Some((None, true))
+        );
+        assert_eq!(parse_claude_shell_command("claude --version"), None);
+        assert_eq!(parse_claude_shell_command(r#"claude -p "quick print""#), None);
+        assert_eq!(parse_claude_shell_command("claude mcp list"), None);
+        assert_eq!(parse_claude_shell_command("npm run dev"), None);
+
+        let t0 = Instant::now();
+        let mut tr = ClaudeTracker::new(None, "/Users/dev".into(), None);
+
+        // 1. Generic `npm run dev` marks Working for UI pill, but `is_claude_agent()` MUST stay false!
+        tr.note_command_submitted("npm run dev", t0);
+        tr.ingest_input(b"\r", t0);
+        assert_eq!(tr.evaluate(t0 + Duration::from_millis(500)), ClaudeState::Working);
+        assert!(!tr.is_claude_agent());
+        // macOS Zsh OSC 7 prompt returns -> idle
+        tr.ingest_output(b"\x1b]7;file://MacBook-Pro.local/Users/dev/project\x07% ", t0 + Duration::from_secs(1));
+        assert_eq!(tr.evaluate(t0 + Duration::from_secs(1)), ClaudeState::None);
+
+        // 2. Claude Code starts on macOS / Windows WSL (`proc_claude_alive == false`)
+        let t1 = t0 + Duration::from_secs(2);
+        tr.cli_claude_active = true;
+        tr.ingest_output("\x1b]0;\u{2733} Claude Code\x07".as_bytes(), t1);
+        assert!(tr.is_claude_agent());
+        assert_eq!(tr.evaluate(t1 + Duration::from_secs(2)), ClaudeState::Waiting);
+
+        // Claude TUI renders `> ` prompt or code block ending in `$`: MUST NOT clear `is_claude_agent()`!
+        tr.ingest_output(b"\r\n> ", t1 + Duration::from_secs(3));
+        assert!(tr.is_claude_agent());
+        assert_eq!(tr.evaluate(t1 + Duration::from_secs(3)), ClaudeState::Waiting);
+
+        // 3. User exits Claude (`/exit`), macOS Zsh emits OSC 7 (or OSC 133;A / user@host:dir):
+        //    MUST cleanly reset `is_claude_agent()` to false and `ClaudeState` to `None`!
+        let t2 = t1 + Duration::from_secs(5);
+        tr.ingest_output(b"\x1b]7;file://MacBook-Pro.local/Users/dev/project\x07", t2);
+        assert!(!tr.is_claude_agent());
+        assert_eq!(tr.evaluate(t2), ClaudeState::None);
     }
 }

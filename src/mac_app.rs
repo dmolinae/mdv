@@ -79,7 +79,7 @@ fn try_build_mini_webview(
         .with_clipboard(true)
         .with_focused(false)
         .with_accept_first_mouse(true)
-        .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
+        .with_background_throttling(BackgroundThrottlingPolicy::Throttle)
         .with_background_color((8, 10, 15, 255))
         .with_user_agent(mini_webview::MAC_SAFARI_USER_AGENT)
         .with_initialization_script(init_js)
@@ -377,15 +377,17 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                 ..
             } => {
                 let is_min = window.is_minimized();
-                if was_minimized && !is_min {
-                    was_minimized = false;
+                let from_min = was_minimized && !is_min;
+                was_minimized = is_min;
+                if !is_min {
                     if let Some(ref wv) = webview_opt {
-                        let _ = wv.evaluate_script(
-                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(true);",
-                        );
+                        let js = if from_min {
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(true);"
+                        } else {
+                            "if (window.__mdvOnNativeWindowRestore) window.__mdvOnNativeWindowRestore(false);"
+                        };
+                        let _ = wv.evaluate_script(js);
                     }
-                } else {
-                    was_minimized = is_min;
                 }
             }
             Event::WindowEvent {
@@ -401,7 +403,7 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                         if wv.evaluate_script(flush_js).is_ok() {
                             let fallback_proxy = close_proxy.clone();
                             let _ = std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(320));
+                                std::thread::sleep(std::time::Duration::from_millis(550));
                                 let _ = fallback_proxy.send_event(UserEvent::ForceClose);
                             });
                             return;
@@ -524,10 +526,8 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                 }
                 MiniBrowserCmd::Close => {
                     mini_bounds.visible = false;
-                    if let Some(ref mwv) = mini_webview_opt {
-                        let _ = mwv.set_visible(false);
-                        let _ = mwv.load_url("about:blank");
-                    }
+                    // Destroy child WKWebView & release its WebContent process completely when closed!
+                    let _ = mini_webview_opt.take();
                     if let Some(ref wv) = webview_opt {
                         let _ = wv.focus();
                     }

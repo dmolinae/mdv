@@ -15,8 +15,8 @@ use tao::{
     window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder},
 };
 use wry::{
-    http::Request, NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
-    WebViewBuilderExtWindows,
+    http::Request, MemoryUsageLevel, NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView,
+    WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
 static ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
@@ -157,6 +157,7 @@ fn compute_win_mini_rect(window: &Window, b: &MiniViewportBounds) -> Rect {
 
 fn try_build_mini_webview(
     window: &Window,
+    main_webview: Option<&WebView>,
     web_context: &mut WebContext,
     initial_url: &str,
     bounds: Rect,
@@ -170,7 +171,19 @@ fn try_build_mini_webview(
     let title_proxy = proxy.clone();
     let new_win_proxy = proxy;
 
-    WebViewBuilder::new_with_web_context(web_context)
+    // Share the main WebView2 `ICoreWebView2Environment` with an isolated `"mini"` profile so
+    // both WebViews share ONE Chromium GPU process & Viz compositor queue (avoiding dual-GPU-process
+    // DXGI/DWM contention that slows down terminal 2D Canvas rendering) while keeping cookies,
+    // storage, cache, and cross-origin site-isolated renderer processes completely separated!
+    let builder = if let Some(main_wv) = main_webview {
+        WebViewBuilder::new()
+            .with_environment(main_wv.environment())
+            .with_profile_name("mini")
+    } else {
+        WebViewBuilder::new_with_web_context(web_context)
+    };
+
+    builder
         .with_url(initial_url)
         .with_bounds(bounds)
         .with_visible(visible)
@@ -349,6 +362,7 @@ fn try_build_webview(
     WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(target_url)
         .with_background_color((15, 17, 26, 255))
+        .with_autoplay(true)
         .with_clipboard(true)
         .with_browser_accelerator_keys(false)
         .with_initialization_script(init_script)
@@ -519,7 +533,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                         if wv.evaluate_script(flush_js).is_ok() {
                             let fallback_proxy = close_proxy.clone();
                             let _ = std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(320));
+                                std::thread::sleep(std::time::Duration::from_millis(550));
                                 let _ = fallback_proxy.send_event(UserEvent::ForceClose);
                             });
                             return;
@@ -571,11 +585,20 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                 }
                 UserEvent::MiniBrowser(cmd) => match cmd {
                     MiniBrowserCmd::SetBounds(b) => {
+                        let prev_parked = mini_bounds.parked;
                         mini_bounds = b;
                         if let Some(ref mwv) = mini_webview_opt {
                             if !b.visible {
                                 let _ = mwv.set_visible(false);
+                                let _ = mwv.set_memory_usage_level(MemoryUsageLevel::Low);
                             } else {
+                                if b.parked != prev_parked {
+                                    let _ = mwv.set_memory_usage_level(if b.parked {
+                                        MemoryUsageLevel::Low
+                                    } else {
+                                        MemoryUsageLevel::Normal
+                                    });
+                                }
                                 let rect = compute_win_mini_rect(&window, &b);
                                 let _ = mwv.set_bounds(rect);
                                 let _ = mwv.set_visible(true);
@@ -585,6 +608,11 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                     MiniBrowserCmd::Navigate { cinema, url } => {
                         mini_cinema_mode = cinema;
                         if let Some(ref mwv) = mini_webview_opt {
+                            let _ = mwv.set_memory_usage_level(if mini_bounds.parked {
+                                MemoryUsageLevel::Low
+                            } else {
+                                MemoryUsageLevel::Normal
+                            });
                             let c_js = format!(
                                 "if (window.__mdvSetCinemaMode) window.__mdvSetCinemaMode({});",
                                 if cinema { "true" } else { "false" }
@@ -600,6 +628,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                             let rect = compute_win_mini_rect(&window, &mini_bounds);
                             let built = try_build_mini_webview(
                                 &window,
+                                webview_opt.as_ref(),
                                 &mut mini_web_context,
                                 &url,
                                 rect,
@@ -614,6 +643,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                                 mini_web_context = WebContext::new(Some(fb));
                                 try_build_mini_webview(
                                     &window,
+                                    None,
                                     &mut mini_web_context,
                                     &url,
                                     rect,
@@ -623,6 +653,9 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                                 )
                             });
                             if let Ok(mwv) = built {
+                                if mini_bounds.parked {
+                                    let _ = mwv.set_memory_usage_level(MemoryUsageLevel::Low);
+                                }
                                 mini_webview_opt = Some(mwv);
                             }
                         }
@@ -654,10 +687,8 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                     }
                     MiniBrowserCmd::Close => {
                         mini_bounds.visible = false;
-                        if let Some(ref mwv) = mini_webview_opt {
-                            let _ = mwv.set_visible(false);
-                            let _ = mwv.load_url("about:blank");
-                        }
+                        // Completely drop & destroy the child WebView HWND + renderer process when closed!
+                        let _ = mini_webview_opt.take();
                         if let Some(ref wv) = webview_opt {
                             let _ = wv.focus();
                         }

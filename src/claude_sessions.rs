@@ -42,6 +42,8 @@ pub struct ResolveClaudeSessionRequest {
     pub osc_title: Option<String>,
     #[serde(default)]
     pub known_tasks: Vec<TaskClaudeQueryItem>,
+    #[serde(default)]
+    pub exclude_session_ids: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -1499,6 +1501,7 @@ fn clean_claude_osc_title(raw: &str) -> Option<String> {
             s = stripped.trim();
         }
     }
+    s = s.trim_end_matches('…').trim_end_matches("...").trim();
     let low = s.to_ascii_lowercase();
     if s.len() < 5
         || matches!(
@@ -1556,6 +1559,57 @@ fn rank_known_tasks_for_signals(
     hits.into_iter().map(|(_, _, id)| id).collect()
 }
 
+fn best_task_tier_for_session(
+    signals: &SessionMatchSignals,
+    known_tasks: &[TaskClaudeQueryItem],
+) -> Option<u8> {
+    let mut best: Option<u8> = None;
+    for task in known_tasks.iter().take(200) {
+        let tid = task.id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        let id_up = tid.to_ascii_uppercase();
+        let code_up = task
+            .code
+            .as_deref()
+            .map(|c| c.trim().trim_start_matches('#').to_ascii_uppercase())
+            .filter(|c| c.len() >= 3 && c != &id_up);
+        if let Some(tier) = signals.match_tier(&id_up, code_up.as_deref()) {
+            best = Some(best.map(|b| b.min(tier)).unwrap_or(tier));
+        }
+    }
+    best
+}
+
+fn osc_title_matches_session(sess: &IndexedClaudeSession, clean_osc: &str) -> bool {
+    let trunc_osc = truncate_chars(clean_osc, 96);
+    if sess.title.eq_ignore_ascii_case(clean_osc) || sess.title.eq_ignore_ascii_case(&trunc_osc) {
+        return true;
+    }
+    if let Some(ref lp) = sess.last_prompt {
+        if lp.eq_ignore_ascii_case(clean_osc) || lp.eq_ignore_ascii_case(&trunc_osc) {
+            return true;
+        }
+    }
+    // Claude TUI truncates OSC 0 titles to terminal column width (~40-65 cols), whereas
+    // JSONL `sess.title` is stored up to 96 chars: allow prefix match when >= 10 chars!
+    if clean_osc.chars().count() >= 10 {
+        let osc_low = clean_osc.to_ascii_lowercase();
+        let title_low = sess.title.to_ascii_lowercase();
+        if title_low.starts_with(&osc_low) || osc_low.starts_with(title_low.trim_end_matches('…')) {
+            return true;
+        }
+        if let Some(ref lp) = sess.last_prompt {
+            let lp_low = lp.to_ascii_lowercase();
+            if lp_low.starts_with(&osc_low) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn resolve_claude_session_against_index(
     all_sessions: &[IndexedClaudeSession],
     req: &ResolveClaudeSessionRequest,
@@ -1567,6 +1621,14 @@ fn resolve_claude_session_against_index(
         .as_deref()
         .map(|s| s.trim().trim_matches('"').trim_matches('\'').trim())
         .filter(|s| !s.is_empty());
+    let excluded: HashSet<String> = req
+        .exclude_session_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_excluded = |sid: &str| excluded.contains(&sid.to_ascii_lowercase());
+    let clean_osc_opt = req.osc_title.as_deref().and_then(clean_claude_osc_title);
 
     let mut chosen: Option<(&IndexedClaudeSession, &'static str)> = None;
 
@@ -1630,10 +1692,35 @@ fn resolve_claude_session_against_index(
             }
         }
     } else if req.is_continue {
-        if has_req_cwd {
+        // 1. If the pane belongs to a known ClickUp task, prefer the task's own unclaimed session
+        //    (preventing two task terminals in the same Home repo from colliding on generic CWD recency!).
+        if !req.known_tasks.is_empty() {
+            if let Some(task_hit) = all_sessions
+                .iter()
+                .filter(|s| !is_excluded(&s.session_id))
+                .filter_map(|s| {
+                    let tier = best_task_tier_for_session(&s.signals, &req.known_tasks)?;
+                    let cwd_ok = !has_req_cwd || session_cwd_matches_request(&s.raw_cwd, req_cwd);
+                    if !cwd_ok && tier > 2 {
+                        return None;
+                    }
+                    Some((s, cwd_ok, std::cmp::Reverse(tier), s.updated_at))
+                })
+                .max_by_key(|&(_, cwd_ok, rev_tier, updated)| (cwd_ok, rev_tier, updated))
+                .map(|(s, _, _, _)| s)
+            {
+                chosen = Some((task_hit, "continue_task"));
+            }
+        }
+
+        // 2. Otherwise pick the most recent unclaimed session in `req_cwd`
+        if chosen.is_none() && has_req_cwd {
             if let Some(latest_in_cwd) = all_sessions
                 .iter()
-                .filter(|s| session_cwd_matches_request(&s.raw_cwd, req_cwd))
+                .filter(|s| {
+                    !is_excluded(&s.session_id)
+                        && session_cwd_matches_request(&s.raw_cwd, req_cwd)
+                })
                 .max_by_key(|s| s.updated_at)
             {
                 chosen = Some((latest_in_cwd, "continue_cwd"));
@@ -1641,36 +1728,75 @@ fn resolve_claude_session_against_index(
         }
     } else {
         // Interactive `claude --resume` picker / `/resume` / active Claude process:
-        // A) Newly touched `.jsonl` / `history.jsonl` entry since Claude launched in this pane
+        // A) Newly touched `.jsonl` / `history.jsonl` entry since Claude launched in this pane,
+        //    excluding sessions already claimed by sibling open panes in the same directory!
         if let Some(since_ms) = req.active_since_ms.filter(|&ms| ms > 0) {
-            let threshold = since_ms.saturating_sub(2500);
+            let threshold = since_ms.saturating_sub(4000);
             if let Some(recent_in_cwd) = all_sessions
                 .iter()
                 .filter(|s| {
-                    s.updated_at >= threshold
+                    !is_excluded(&s.session_id)
+                        && s.updated_at >= threshold
                         && (!has_req_cwd || session_cwd_matches_request(&s.raw_cwd, req_cwd))
                 })
-                .max_by_key(|s| s.updated_at)
+                .max_by_key(|s| {
+                    let task_rank = if !req.known_tasks.is_empty() {
+                        best_task_tier_for_session(&s.signals, &req.known_tasks)
+                            .map(|tier| 10u8.saturating_sub(tier))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let osc_match = clean_osc_opt
+                        .as_deref()
+                        .map(|osc| osc_title_matches_session(s, osc))
+                        .unwrap_or(false);
+                    (task_rank, osc_match, s.updated_at)
+                })
             {
                 chosen = Some((recent_in_cwd, "active_recent"));
             }
         }
 
-        // B) OSC terminal title emitted by Claude TUI matching a session title in this CWD
+        // B) OSC terminal title emitted by Claude TUI matching an unclaimed session title in this CWD
         if chosen.is_none() {
-            if let Some(clean_osc) = req.osc_title.as_deref().and_then(clean_claude_osc_title) {
-                let trunc_osc = truncate_chars(&clean_osc, 96);
+            if let Some(ref clean_osc) = clean_osc_opt {
                 if let Some(osc_hit) = all_sessions
                     .iter()
                     .filter(|s| {
-                        (!has_req_cwd || session_cwd_matches_request(&s.raw_cwd, req_cwd))
-                            && (s.title.eq_ignore_ascii_case(&clean_osc)
-                                || s.title.eq_ignore_ascii_case(&trunc_osc))
+                        !is_excluded(&s.session_id)
+                            && (!has_req_cwd || session_cwd_matches_request(&s.raw_cwd, req_cwd))
+                            && osc_title_matches_session(s, clean_osc)
                     })
                     .max_by_key(|s| s.updated_at)
                 {
                     chosen = Some((osc_hit, "osc_title"));
                 }
+            }
+        }
+
+        // C) Task-associated pane fallback when `active_since_ms` was not set or predated a quiet resume
+        if chosen.is_none() && !req.known_tasks.is_empty() {
+            let min_ts = req
+                .active_since_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| ms.saturating_sub(60_000))
+                .unwrap_or(0);
+            if let Some(task_hit) = all_sessions
+                .iter()
+                .filter(|s| {
+                    !is_excluded(&s.session_id)
+                        && s.updated_at >= min_ts
+                        && (!has_req_cwd || session_cwd_matches_request(&s.raw_cwd, req_cwd))
+                })
+                .filter_map(|s| {
+                    let tier = best_task_tier_for_session(&s.signals, &req.known_tasks)?;
+                    Some((s, std::cmp::Reverse(tier), s.updated_at))
+                })
+                .max_by_key(|&(_, rev_tier, updated)| (rev_tier, updated))
+                .map(|(s, _, _)| s)
+            {
+                chosen = Some((task_hit, "active_task"));
             }
         }
     }
@@ -1772,6 +1898,11 @@ pub async fn api_resolve_claude_session_handler(
 pub struct MdActivityRequest {
     pub cwd: Option<String>,
     pub wsl_distro: Option<String>,
+    /// ID exacto de la sesión de Claude asociada a este pane (evita mezclar 2 panes en el mismo CWD).
+    pub session_id: Option<String>,
+    /// IDs de sesiones ya reclamadas por otros panes abiertos.
+    #[serde(default)]
+    pub exclude_session_ids: Vec<String>,
     /// Solo eventos con timestamp >= este valor (inicio de Claude en ese pane).
     #[serde(default)]
     pub since_ms: u64,
@@ -2160,13 +2291,49 @@ struct ActiveSessionFile {
     raw_cwd: String,
 }
 
-/// `.jsonl` más reciente (por mtime) cuyo cwd coincide con el del pane.
+/// `.jsonl` de la sesión exacta del pane (`session_id`) o el más reciente no reclamado cuyo cwd coincide.
 fn find_active_session_file(
     runtime: &ClaudeSessionsRuntime,
     roots: &[(Option<String>, PathBuf)],
     req_cwd: &str,
     since_ms: u64,
+    explicit_session_id: Option<&str>,
+    exclude_session_ids: &[String],
 ) -> Option<ActiveSessionFile> {
+    let want_sid = explicit_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(sid) = want_sid {
+        let target_fname = format!("{}.jsonl", sid);
+        for (distro, claude_dir) in roots {
+            let Ok(proj_entries) = fs::read_dir(claude_dir.join("projects")) else {
+                continue;
+            };
+            for proj in proj_entries.flatten() {
+                if !proj.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let cand = proj.path().join(&target_fname);
+                if cand.is_file() {
+                    let raw_cwd =
+                        jsonl_file_cwd(runtime, &cand).unwrap_or_else(|| req_cwd.to_string());
+                    return Some(ActiveSessionFile {
+                        path: cand,
+                        wsl_distro: distro.clone(),
+                        raw_cwd,
+                    });
+                }
+            }
+        }
+        return None;
+    }
+
+    let excluded: HashSet<String> = exclude_session_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let mut candidates: Vec<(u64, PathBuf, Option<String>)> = Vec::new();
     for (distro, claude_dir) in roots {
         let Ok(proj_entries) = fs::read_dir(claude_dir.join("projects")) else {
@@ -2187,6 +2354,15 @@ fn find_active_session_file(
                 let name = f.file_name().to_string_lossy().to_string();
                 if name.starts_with("agent-") || name.starts_with('.') {
                     continue;
+                }
+                if !excluded.is_empty() {
+                    let stem_low = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if excluded.contains(&stem_low) {
+                        continue;
+                    }
                 }
                 let mtime = system_time_to_ms(f.metadata().ok().and_then(|m| m.modified().ok()));
                 if mtime.saturating_add(5_000) < since_ms {
@@ -2223,7 +2399,14 @@ fn scan_md_activity(
             ..Default::default()
         };
     }
-    let Some(active) = find_active_session_file(runtime, roots, req_cwd, req.since_ms) else {
+    let Some(active) = find_active_session_file(
+        runtime,
+        roots,
+        req_cwd,
+        req.since_ms,
+        req.session_id.as_deref(),
+        &req.exclude_session_ids,
+    ) else {
         return MdActivityResponse {
             ok: true,
             ..Default::default()
@@ -2795,5 +2978,180 @@ mod tests {
             cwd_as_linux_path(r"\\wsl.localhost\Ubuntu\home\dani\proj"),
             "/home/dani/proj"
         );
+    }
+
+    #[test]
+    fn disambiguates_multiple_claude_panes_in_same_cwd_with_exclusions_tasks_and_truncated_osc() {
+        let mut sig_101 = SessionMatchSignals::default();
+        sig_101.user_code_tokens.insert("DEV-101".to_string());
+
+        let mut sig_102 = SessionMatchSignals::default();
+        sig_102.user_code_tokens.insert("DEV-102".to_string());
+
+        let all = vec![
+            IndexedClaudeSession {
+                session_id: "11111111-1111-1111-1111-111111111111".to_string(),
+                title: "Revisar estado de DEV-101 en Fintree".to_string(),
+                last_prompt: None,
+                raw_cwd: "/home/dev/code/fintree".to_string(),
+                wsl_distro: Some("Ubuntu-24.04".to_string()),
+                git_branch: Some("main".to_string()),
+                updated_at: 1_000_000,
+                message_count: 3,
+                signals: sig_101,
+            },
+            IndexedClaudeSession {
+                session_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                title: "Implementar endpoint para DEV-102".to_string(),
+                last_prompt: None,
+                raw_cwd: "/home/dev/code/fintree".to_string(),
+                wsl_distro: Some("Ubuntu-24.04".to_string()),
+                git_branch: Some("main".to_string()),
+                updated_at: 2_000_000,
+                message_count: 5,
+                signals: sig_102,
+            },
+            IndexedClaudeSession {
+                session_id: "33333333-3333-3333-3333-333333333333".to_string(),
+                title: "Refactorizar el modulo de pagos internacionales con soporte multimoneda".to_string(),
+                last_prompt: None,
+                raw_cwd: "/home/dev/code/fintree".to_string(),
+                wsl_distro: Some("Ubuntu-24.04".to_string()),
+                git_branch: Some("main".to_string()),
+                updated_at: 3_000_000,
+                message_count: 2,
+                signals: SessionMatchSignals::default(),
+            },
+        ];
+
+        // 1. `is_continue` for ClickUp task DEV-101 in shared CWD picks DEV-101's session (not the newer plain session!)
+        let r_task_101 = resolve_claude_session_against_index(
+            &all,
+            &ResolveClaudeSessionRequest {
+                is_continue: true,
+                cwd: Some("/home/dev/code/fintree".into()),
+                known_tasks: vec![TaskClaudeQueryItem {
+                    id: "cu101".into(),
+                    code: Some("DEV-101".into()),
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(r_task_101.found_session);
+        assert_eq!(
+            r_task_101.session_id.as_deref(),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
+
+        // 2. Two plain terminals in same CWD: first claims 3333..., second passes exclude_session_ids and gets 2222...
+        let r_plain_a = resolve_claude_session_against_index(
+            &all,
+            &ResolveClaudeSessionRequest {
+                is_continue: true,
+                cwd: Some("/home/dev/code/fintree".into()),
+                exclude_session_ids: vec!["11111111-1111-1111-1111-111111111111".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            r_plain_a.session_id.as_deref(),
+            Some("33333333-3333-3333-3333-333333333333")
+        );
+
+        let r_plain_b = resolve_claude_session_against_index(
+            &all,
+            &ResolveClaudeSessionRequest {
+                is_continue: true,
+                cwd: Some("/home/dev/code/fintree".into()),
+                exclude_session_ids: vec![
+                    "11111111-1111-1111-1111-111111111111".into(),
+                    "33333333-3333-3333-3333-333333333333".into(),
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            r_plain_b.session_id.as_deref(),
+            Some("22222222-2222-2222-2222-222222222222")
+        );
+
+        // 3. Narrow split-pane OSC title truncated by Claude TUI (`…`) matches full 71-char session title
+        let r_trunc_osc = resolve_claude_session_against_index(
+            &all,
+            &ResolveClaudeSessionRequest {
+                cwd: Some("/home/dev/code/fintree".into()),
+                osc_title: Some("✳ Refactorizar el modulo de pagos intern…".into()),
+                ..Default::default()
+            },
+        );
+        assert!(r_trunc_osc.found_session);
+        assert_eq!(
+            r_trunc_osc.session_id.as_deref(),
+            Some("33333333-3333-3333-3333-333333333333")
+        );
+
+        // 4. `scan_md_activity` with explicit `session_id` or `exclude_session_ids` never mixes two sessions in same CWD
+        let tmp = std::env::temp_dir().join(format!(
+            "mdv-md-multi-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let claude = tmp.join(".claude");
+        let proj = claude.join("projects").join("-home-dev-fintree");
+        fs::create_dir_all(&proj).unwrap();
+
+        let f1 = proj.join("11111111-1111-1111-1111-111111111111.jsonl");
+        let f2 = proj.join("22222222-2222-2222-2222-222222222222.jsonl");
+        let mk_doc = |md_name: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "cwd": "/home/dev/fintree",
+                    "timestamp": "2026-12-05T10:00:02.000Z",
+                    "message": { "role": "assistant", "content": [
+                        { "type": "tool_use", "name": "Write", "input": { "file_path": md_name } }
+                    ]}
+                })
+            )
+        };
+        fs::write(&f1, mk_doc("PLAN_ONE.md")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&f2, mk_doc("PLAN_TWO.md")).unwrap();
+
+        let rt = ClaudeSessionsRuntime::default();
+        let roots = vec![(None, claude)];
+
+        // Explicit session_id=1111... reads f1 even though f2 is newer!
+        let act1 = scan_md_activity(
+            &rt,
+            &roots,
+            &MdActivityRequest {
+                cwd: Some("/home/dev/fintree".into()),
+                session_id: Some("11111111-1111-1111-1111-111111111111".into()),
+                ..Default::default()
+            },
+        );
+        assert!(act1.found);
+        assert!(act1.file.as_deref().unwrap_or("").contains("11111111"));
+        assert_eq!(act1.events[0].path, "/home/dev/fintree/PLAN_ONE.md");
+
+        // Excluding 2222... also lands on f1 without stealing 2222!
+        let act_excl = scan_md_activity(
+            &rt,
+            &roots,
+            &MdActivityRequest {
+                cwd: Some("/home/dev/fintree".into()),
+                exclude_session_ids: vec!["22222222-2222-2222-2222-222222222222".into()],
+                ..Default::default()
+            },
+        );
+        assert!(act_excl.found);
+        assert!(act_excl.file.as_deref().unwrap_or("").contains("11111111"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

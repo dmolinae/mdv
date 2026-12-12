@@ -213,6 +213,12 @@ pub fn build_mini_webview_init_script(initial_cinema: bool) -> String {
     html[data-mdv-yt-cinema="watch"] #comments,
     html[data-mdv-yt-cinema="watch"] #related,
     html[data-mdv-yt-cinema="watch"] #chat-container,
+    html[data-mdv-yt-cinema="watch"] ytd-live-chat-frame,
+    html[data-mdv-yt-cinema="watch"] #cinematics,
+    html[data-mdv-yt-cinema="watch"] #cinematics-container,
+    html[data-mdv-yt-cinema="watch"] ytd-cinematics,
+    html[data-mdv-yt-cinema="watch"] .ytp-cinematics,
+    html[data-mdv-yt-cinema="watch"] .ytp-cinematics-container,
     html[data-mdv-yt-cinema="watch"] ytd-merch-shelf-renderer,
     html[data-mdv-yt-cinema="watch"] ytd-miniplayer,
     html[data-mdv-yt-cinema="watch"] tp-yt-app-drawer,
@@ -301,12 +307,60 @@ pub fn build_mini_webview_init_script(initial_cinema: bool) -> String {
     }}
   }}
 
+  let lastQualityBucket = '';
+  function optimizeYouTubeBackgroundLoad(activeCinemaWatch) {{
+    try {{
+      // 1) Shut down YouTube Live Chat iframe WebSocket & 60fps Polymer ticker when hidden in cinema mode
+      const chatIframe = document.querySelector('ytd-live-chat-frame iframe#chatframe, iframe#chatframe');
+      if (chatIframe) {{
+        const curSrc = chatIframe.getAttribute('src') || '';
+        if (activeCinemaWatch) {{
+          if (curSrc && curSrc !== 'about:blank') {{
+            chatIframe.setAttribute('data-mdv-orig-src', curSrc);
+            chatIframe.setAttribute('src', 'about:blank');
+          }}
+        }} else if (curSrc === 'about:blank') {{
+          const orig = chatIframe.getAttribute('data-mdv-orig-src');
+          if (orig) {{
+            chatIframe.removeAttribute('data-mdv-orig-src');
+            chatIframe.setAttribute('src', orig);
+          }}
+        }}
+      }}
+      // 2) Strip hidden Ambient Mode (`#cinematics`) canvases so YouTube stops its 60fps GPU blur shader loop
+      if (activeCinemaWatch) {{
+        const cin = document.getElementById('cinematics');
+        if (cin && cin.firstChild) {{
+          cin.textContent = '';
+        }}
+      }}
+      // 3) Match max video decode resolution to mini-player viewport height so YouTube doesn't decode 1440p60/4K60
+      // VP9/AV1 inside a 420x236 box and starve the main terminal GPU compositor!
+      const mp = document.getElementById('movie_player');
+      if (mp && typeof mp.setPlaybackQualityRange === 'function') {{
+        const vh = window.innerHeight || 300;
+        const bucket = !activeCinemaWatch || vh > 620 ? 'full' : vh <= 340 ? 'compact' : 'hd720';
+        if (bucket !== lastQualityBucket) {{
+          lastQualityBucket = bucket;
+          if (bucket === 'compact') {{
+            mp.setPlaybackQualityRange('small', 'large');
+          }} else if (bucket === 'hd720') {{
+            mp.setPlaybackQualityRange('small', 'hd720');
+          }} else {{
+            mp.setPlaybackQualityRange('default', 'highres');
+          }}
+        }}
+      }}
+    }} catch (_) {{}}
+  }}
+
   function notifyPlayerResize() {{
     try {{
       const mp = document.getElementById('movie_player');
       if (mp && typeof mp.setInternalSize === 'function') {{
         mp.setInternalSize();
       }}
+      optimizeYouTubeBackgroundLoad(Boolean(cinemaEnabled && detectYouTubeCinemaKind() === 'watch'));
       window.dispatchEvent(new Event('resize'));
     }} catch (_) {{}}
   }}
@@ -320,16 +374,21 @@ pub fn build_mini_webview_init_script(initial_cinema: bool) -> String {
       if (root.getAttribute('data-mdv-yt-cinema') !== kind) {{
         root.setAttribute('data-mdv-yt-cinema', kind);
         setTimeout(notifyPlayerResize, 30);
-        setTimeout(notifyPlayerResize, 220);
+        setTimeout(notifyPlayerResize, 260);
+        setTimeout(() => optimizeYouTubeBackgroundLoad(kind === 'watch'), 1400);
+      }} else {{
+        optimizeYouTubeBackgroundLoad(kind === 'watch');
       }}
     }} else if (root.hasAttribute('data-mdv-yt-cinema')) {{
       root.removeAttribute('data-mdv-yt-cinema');
+      optimizeYouTubeBackgroundLoad(false);
       setTimeout(notifyPlayerResize, 30);
     }}
   }}
 
   window.__mdvSetCinemaMode = function(on) {{
     cinemaEnabled = Boolean(on);
+    lastQualityBucket = '';
     try {{
       sessionStorage.setItem('__mdv_cinema', cinemaEnabled ? '1' : '0');
     }} catch (_) {{}}
@@ -337,37 +396,46 @@ pub fn build_mini_webview_init_script(initial_cinema: bool) -> String {
   }};
 
   let lastReportedUrl = '';
-  function reportUrlIfChanged() {{
+  function reportUrlIfChanged(forceLayout) {{
     const href = String(location.href || '');
-    if (href && href !== 'about:blank' && href !== lastReportedUrl) {{
+    const changed = Boolean(href && href !== 'about:blank' && href !== lastReportedUrl);
+    if (changed) {{
       lastReportedUrl = href;
+      lastQualityBucket = '';
       postHost('url:' + href);
     }}
-    applyCinemaLayout();
+    if (changed || forceLayout === true) {{
+      applyCinemaLayout();
+    }}
   }}
 
   document.addEventListener('DOMContentLoaded', () => {{
-    reportUrlIfChanged();
+    reportUrlIfChanged(true);
     setTimeout(notifyPlayerResize, 120);
   }});
   window.addEventListener('load', () => {{
-    reportUrlIfChanged();
-    setTimeout(notifyPlayerResize, 180);
+    reportUrlIfChanged(true);
+    setTimeout(notifyPlayerResize, 220);
+    setTimeout(() => optimizeYouTubeBackgroundLoad(Boolean(cinemaEnabled && detectYouTubeCinemaKind() === 'watch')), 1500);
   }});
   window.addEventListener('yt-navigate-finish', () => {{
-    reportUrlIfChanged();
+    reportUrlIfChanged(true);
     setTimeout(notifyPlayerResize, 90);
-    setTimeout(notifyPlayerResize, 350);
+    setTimeout(notifyPlayerResize, 450);
+    setTimeout(() => optimizeYouTubeBackgroundLoad(Boolean(cinemaEnabled && detectYouTubeCinemaKind() === 'watch')), 1600);
   }});
-  window.addEventListener('popstate', reportUrlIfChanged);
-  window.addEventListener('hashchange', reportUrlIfChanged);
-  setInterval(reportUrlIfChanged, 900);
+  window.addEventListener('resize', () => {{
+    optimizeYouTubeBackgroundLoad(Boolean(cinemaEnabled && detectYouTubeCinemaKind() === 'watch'));
+  }}, {{ passive: true }});
+  window.addEventListener('popstate', () => reportUrlIfChanged(true));
+  window.addEventListener('hashchange', () => reportUrlIfChanged(true));
+  setInterval(() => reportUrlIfChanged(false), 3000);
 
   let lastTopHoverSent = 0;
   window.addEventListener('mousemove', (ev) => {{
-    if (ev.clientY <= 16) {{
+    if (ev.clientY <= 14) {{
       const now = Date.now();
-      if (now - lastTopHoverSent > 160) {{
+      if (now - lastTopHoverSent > 350) {{
         lastTopHoverSent = now;
         postHost('top_hover');
       }}
