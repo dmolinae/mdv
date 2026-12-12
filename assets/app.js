@@ -20910,10 +20910,38 @@
     );
   }
 
+  function projectHasNonDefaultBranch(repoFullName) {
+    if (!repoFullName) return false;
+    const pMeta = Array.isArray(ghState.projects)
+      ? ghState.projects.find((p) => p.fullName === repoFullName)
+      : null;
+    if (pMeta && typeof pMeta.openBranchCount === 'number') {
+      return pMeta.openBranchCount > 0;
+    }
+    return getMergedAllGitHubBranches().some(
+      (x) => x.repoFullName === repoFullName && !x.isDefault
+    );
+  }
+
   function branchMatchesGitHubPrFilter(br, filterMode = ghState.prFilter) {
     if (githubItemHasOpenTerminal(br.itemKey)) return true;
     if (filterMode === 'all') return true;
-    if (br.isDefault) return false;
+    if (br.isDefault) {
+      if (filterMode === 'active' && !projectHasNonDefaultBranch(br.repoFullName)) {
+        if (ghState.projectFilter && ghState.projectFilter === br.repoFullName) {
+          return true;
+        }
+        const q = (ghSearchInput?.value || '').trim().toLowerCase();
+        if (
+          q.length >= 2 &&
+          (String(br.repo || '').toLowerCase().includes(q) ||
+            String(br.repoFullName || '').toLowerCase().includes(q))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
     if (filterMode === 'with_pr') {
       return Boolean(br.pr && br.pr.state === 'OPEN');
     }
@@ -21067,9 +21095,11 @@
     }
 
     const optionsHtml = [
-      `<option value="all"${ghState.projectFilter === 'all' ? ' selected' : ''}>Todos los proyectos</option>`,
+      `<option value="all"${ghState.projectFilter === 'all' ? ' selected' : ''}>Todos los proyectos (${projects.length})</option>`,
       ...projects.map((p) => {
-        const label = distinctOwners > 1 ? p.fullName : p.name;
+        const baseLabel = distinctOwners > 1 ? p.fullName : p.name;
+        const countSuffix = p.openBranchCount > 0 ? ` (${p.openBranchCount})` : '';
+        const label = `${baseLabel}${countSuffix}`;
         const sel = p.fullName === ghState.projectFilter ? ' selected' : '';
         return `<option value="${escapeHtmlAttr(p.fullName)}"${sel}>${escapeHtmlText(label)}</option>`;
       })

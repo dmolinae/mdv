@@ -1280,8 +1280,9 @@ fn scan_main_repos_at_root(root: &Path) -> Vec<DiscoveredWorkspaceRepo> {
     }
 
     let mut repos = Vec::new();
+    let mut seen_dirs = HashSet::new();
     if let Ok(entries) = fs::read_dir(&canon_root) {
-        for entry in entries.flatten().take(60) {
+        for entry in entries.flatten().take(300) {
             if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                 continue;
             }
@@ -1294,11 +1295,13 @@ fn scan_main_repos_at_root(root: &Path) -> Vec<DiscoveredWorkspaceRepo> {
             }
             let child_path = clean_canonical_path(&entry.path());
             if child_path.join(".git").is_dir() {
-                repos.push(DiscoveredWorkspaceRepo {
-                    name: child_name,
-                    repo_dir: child_path,
-                    tasks_base_root: canon_root.clone(),
-                });
+                if seen_dirs.insert(child_path.clone()) {
+                    repos.push(DiscoveredWorkspaceRepo {
+                        name: child_name,
+                        repo_dir: child_path,
+                        tasks_base_root: canon_root.clone(),
+                    });
+                }
             }
         }
     }
@@ -1316,9 +1319,11 @@ pub fn discover_workspace_git_repos(
             return;
         }
         if is_user_home_root(&p) {
-            let ft = p.join("Fintree");
-            if !candidates.contains(&ft) {
-                candidates.push(ft);
+            for sub in ["Fintree", "code", "projects", "repos", "dev"] {
+                let candidate_sub = p.join(sub);
+                if !candidates.contains(&candidate_sub) {
+                    candidates.push(candidate_sub);
+                }
             }
             return;
         }

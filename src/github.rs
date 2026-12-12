@@ -19,9 +19,9 @@ use crate::{load_user_config, update_user_config, workspace, AppState};
 
 const INDEX_CACHE_TTL: Duration = Duration::from_secs(25);
 const OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(25);
-const SCOPE_CACHE_TTL: Duration = Duration::from_secs(600);
-const MAX_OVERVIEW_REPOS: usize = 18;
-const REPO_GQL_BATCH_SIZE: usize = 6;
+const SCOPE_CACHE_TTL: Duration = Duration::from_secs(180);
+const MAX_DETAILED_OVERVIEW_REPOS: usize = 150;
+const REPO_GQL_BATCH_SIZE: usize = 4;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -54,15 +54,27 @@ pub struct GitHubViewerSummary {
 #[derive(Clone, Debug)]
 struct RemoteRepoStub {
     owner: String,
+    owner_is_org: bool,
     name: String,
     url: String,
+    has_default_branch: bool,
     default_branch: String,
+    default_commit_oid: String,
+    default_committed_date: Option<String>,
+    default_commit_message: String,
+    default_author_name: String,
+    default_author_email: String,
+    default_author_login: Option<String>,
+    default_author_user_name: Option<String>,
+    approx_branch_count: usize,
+    approx_open_pr_count: usize,
 }
 
 #[derive(Clone, Debug)]
 struct GitHubScope {
     viewer: GitHubViewerSummary,
     allowed_owners: HashSet<String>,
+    org_owners: HashSet<String>,
     qualifier_str: String,
     recent_repos: Vec<RemoteRepoStub>,
     fetched_at: Instant,
@@ -557,15 +569,26 @@ pub(crate) fn parse_github_repo_from_git_config(raw: &str) -> Vec<(String, Strin
     let mut seen = HashSet::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if !trimmed.contains("github.com") {
-            continue;
-        }
-        let Some(after) = trimmed.split("github.com").nth(1) else {
+        let low = trimmed.to_ascii_lowercase();
+        let Some(gh_pos) = low.find("github.com") else {
             continue;
         };
-        let stripped = after
-            .trim_start_matches([':', '/'])
+        let after_host = &trimmed[gh_pos + "github.com".len()..];
+        // Support standard URLs (`git@github.com:Owner/Repo.git`, `https://github.com/Owner/Repo`),
+        // custom SSH host aliases (`git@github.com-work:Owner/Repo.git`), and explicit SSH ports (`ssh://git@github.com:22/Owner/Repo.git`)
+        let Some(sep_idx) = after_host.find([':', '/']) else {
+            continue;
+        };
+        let mut stripped = after_host[sep_idx + 1..]
+            .trim_start_matches('/')
             .trim_end_matches(['"', '\'', ' ']);
+        if after_host.as_bytes()[sep_idx] == b':' {
+            if let Some((maybe_port, rest)) = stripped.split_once('/') {
+                if !maybe_port.is_empty() && maybe_port.bytes().all(|b| b.is_ascii_digit()) {
+                    stripped = rest;
+                }
+            }
+        }
         let mut parts = stripped.split('/');
         let Some(owner_raw) = parts.next() else {
             continue;
@@ -606,27 +629,110 @@ fn parse_github_owner_from_git_config(raw: &str) -> Vec<String> {
     owners
 }
 
-fn discover_local_git_owners(workspace_dir: &Path) -> Vec<String> {
+/// Resolves the common `.git` directory for either a normal repository (`.git/` dir)
+/// or a linked git worktree / submodule (`.git` file pointing to `gitdir: ...`).
+fn resolve_git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git).ok()?;
+        let gitdir_str = raw.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
+        let gitdir_path = if Path::new(gitdir_str).is_absolute() {
+            PathBuf::from(gitdir_str)
+        } else {
+            dir.join(gitdir_str)
+        };
+        if let Ok(common_raw) = fs::read_to_string(gitdir_path.join("commondir")) {
+            let c_trimmed = common_raw.trim();
+            if !c_trimmed.is_empty() {
+                let common = if Path::new(c_trimmed).is_absolute() {
+                    PathBuf::from(c_trimmed)
+                } else {
+                    gitdir_path.join(c_trimmed)
+                };
+                if common.is_dir() {
+                    return Some(workspace::clean_canonical_path(&common));
+                }
+            }
+        }
+        if gitdir_path.is_dir() {
+            return Some(workspace::clean_canonical_path(&gitdir_path));
+        }
+    }
+    None
+}
+
+fn map_live_pty_cwd_to_host_path(raw_cwd: &str, wsl_distro: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw_cwd.trim();
+    if trimmed.is_empty() || trimmed.starts_with("instabox://") {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if trimmed.starts_with('/') {
+            let distro = wsl_distro.map(str::trim).filter(|d| !d.is_empty())?;
+            let rel = trimmed.trim_start_matches('/').replace('/', "\\");
+            return Some(PathBuf::from(format!(r"\\wsl.localhost\{}\{}", distro, rel)));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = wsl_distro;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn collect_candidate_search_roots(
+    workspace_dir: &Path,
+    live_ptys: &[crate::pty::LivePtySnapshot],
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    push_root(workspace_dir.to_path_buf());
+    if let Some(par) = workspace_dir.parent() {
+        push_root(par.to_path_buf());
+    }
+    for snap in live_ptys {
+        if let Some(host_p) = map_live_pty_cwd_to_host_path(&snap.cwd, snap.wsl_distro.as_deref()) {
+            push_root(host_p.clone());
+            if let Some(par) = host_p.parent() {
+                push_root(par.to_path_buf());
+            }
+        }
+    }
+    roots
+}
+
+fn discover_local_git_owners(
+    workspace_dir: &Path,
+    live_ptys: &[crate::pty::LivePtySnapshot],
+) -> Vec<String> {
     let mut found = Vec::new();
     let mut check_dir = |dir: &Path| {
-        let git_cfg = dir.join(".git").join("config");
-        if let Ok(raw) = fs::read_to_string(git_cfg) {
-            for owner in parse_github_owner_from_git_config(&raw) {
-                if !found.iter().any(|x: &String| x.eq_ignore_ascii_case(&owner)) {
-                    found.push(owner);
+        if let Some(common_git) = resolve_git_common_dir(dir) {
+            if let Ok(raw) = fs::read_to_string(common_git.join("config")) {
+                for owner in parse_github_owner_from_git_config(&raw) {
+                    if !found.iter().any(|x: &String| x.eq_ignore_ascii_case(&owner)) {
+                        found.push(owner);
+                    }
                 }
             }
         }
     };
 
-    check_dir(workspace_dir);
-    if let Some(parent) = workspace_dir.parent() {
-        check_dir(parent);
-    }
-    if let Ok(entries) = fs::read_dir(workspace_dir) {
-        for entry in entries.flatten().take(40) {
-            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                check_dir(&entry.path());
+    for root in collect_candidate_search_roots(workspace_dir, live_ptys) {
+        check_dir(&root);
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten().take(120) {
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    check_dir(&entry.path());
+                }
             }
         }
     }
@@ -716,12 +822,57 @@ fn inspect_worktrees_from_dot_git(repo_dir: &Path) -> HashMap<String, String> {
     map
 }
 
-fn discover_local_workspace_repos_snapshot(workspace_dir: &Path) -> Vec<LocalRepoSnapshot> {
-    let discovered = workspace::discover_workspace_git_repos(workspace_dir, None);
+fn discover_local_workspace_repos_snapshot(
+    workspace_dir: &Path,
+    live_ptys: &[crate::pty::LivePtySnapshot],
+) -> Vec<LocalRepoSnapshot> {
+    let mut discovered = workspace::discover_workspace_git_repos(workspace_dir, None);
+    let mut seen_repo_dirs: HashSet<String> = discovered
+        .iter()
+        .map(|d| d.repo_dir.to_string_lossy().to_ascii_lowercase())
+        .collect();
+
+    for snap in live_ptys {
+        let Some(host_cwd) = map_live_pty_cwd_to_host_path(&snap.cwd, snap.wsl_distro.as_deref()) else {
+            continue;
+        };
+        // Check if terminal CWD is inside a linked worktree and add its main repo too
+        if let Some(common_git) = resolve_git_common_dir(&host_cwd) {
+            if let Some(main_repo_dir) = common_git.parent() {
+                if main_repo_dir.join(".git").is_dir() {
+                    let canon = workspace::clean_canonical_path(main_repo_dir);
+                    let key = canon.to_string_lossy().to_ascii_lowercase();
+                    if seen_repo_dirs.insert(key) {
+                        if let Some(name) = canon
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let base = canon.parent().map(Path::to_path_buf).unwrap_or_else(|| canon.clone());
+                            discovered.push(workspace::DiscoveredWorkspaceRepo {
+                                name,
+                                repo_dir: canon,
+                                tasks_base_root: base,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for extra in workspace::discover_workspace_git_repos(workspace_dir, Some(&host_cwd)) {
+            let key = extra.repo_dir.to_string_lossy().to_ascii_lowercase();
+            if seen_repo_dirs.insert(key) {
+                discovered.push(extra);
+            }
+        }
+    }
+
     let mut out = Vec::new();
 
-    for item in discovered.into_iter().take(24) {
-        let git_cfg_path = item.repo_dir.join(".git").join("config");
+    for item in discovered.into_iter().take(120) {
+        let git_cfg_path = resolve_git_common_dir(&item.repo_dir)
+            .map(|d| d.join("config"))
+            .unwrap_or_else(|| item.repo_dir.join(".git").join("config"));
         let raw_cfg = fs::read_to_string(&git_cfg_path).unwrap_or_default();
         let gh_pair = parse_github_repo_from_git_config(&raw_cfg).into_iter().next();
         let worktree_by_branch = inspect_worktrees_from_dot_git(&item.repo_dir);
@@ -805,6 +956,181 @@ fn discover_local_workspace_repos_snapshot(workspace_dir: &Path) -> Vec<LocalRep
     out
 }
 
+const REPO_STUB_FIELDS_FRAGMENT: &str = r#"fragment RepoStubFields on Repository {
+  name
+  url
+  isArchived
+  owner { login __typename }
+  defaultBranchRef {
+    name
+    target {
+      ... on Commit {
+        oid
+        committedDate
+        messageHeadline
+        author {
+          name
+          email
+        }
+      }
+    }
+  }
+  refs(refPrefix: "refs/heads/") { totalCount }
+  openPrCount: pullRequests(states: [OPEN]) { totalCount }
+}"#;
+
+fn build_viewer_repos_page_query(after: Option<&str>) -> String {
+    let after_arg = after
+        .map(|c| format!(", after: \"{}\"", escape_gql_string(c)))
+        .unwrap_or_default();
+    format!(
+        "query {{\n  viewer {{\n    login\n    name\n    repositories(first: 100{after}, affiliations: [OWNER, ORGANIZATION_MEMBER, COLLABORATOR], isArchived: false, orderBy: {{field: PUSHED_AT, direction: DESC}}) {{\n      pageInfo {{ hasNextPage endCursor }}\n      nodes {{ ...RepoStubFields }}\n    }}\n  }}\n}}\n{frag}",
+        after = after_arg,
+        frag = REPO_STUB_FIELDS_FRAGMENT,
+    )
+}
+
+fn build_owners_repos_batch_query(owners_with_cursors: &[(&str, Option<&str>)]) -> String {
+    let mut q = String::from("query {\n");
+    for (idx, (owner, after)) in owners_with_cursors.iter().enumerate() {
+        let after_arg = after
+            .map(|c| format!(", after: \"{}\"", escape_gql_string(c)))
+            .unwrap_or_default();
+        q.push_str(&format!(
+            "  o{idx}: repositoryOwner(login: \"{owner}\") {{\n    login\n    __typename\n    repositories(first: 100{after}, isArchived: false, orderBy: {{field: PUSHED_AT, direction: DESC}}) {{\n      pageInfo {{ hasNextPage endCursor }}\n      nodes {{ ...RepoStubFields }}\n    }}\n  }}\n",
+            idx = idx,
+            owner = escape_gql_string(owner),
+            after = after_arg,
+        ));
+    }
+    q.push_str("}\n");
+    q.push_str(REPO_STUB_FIELDS_FRAGMENT);
+    q
+}
+
+fn parse_repo_stub_node(repo_node: &serde_json::Value) -> Option<(RemoteRepoStub, &'static str)> {
+    if repo_node
+        .get("isArchived")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let owner_obj = repo_node.get("owner")?;
+    let ologin = owner_obj
+        .get("login")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let typename = if owner_obj
+        .get("__typename")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Organization")
+        == "User"
+    {
+        "User"
+    } else {
+        "Organization"
+    };
+    let rname = repo_node
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let rurl = repo_node
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://github.com/{}/{}", ologin, rname));
+
+    let def_ref_obj = repo_node.get("defaultBranchRef").filter(|v| !v.is_null());
+    let has_default_branch = def_ref_obj
+        .and_then(|d| d.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let default_branch = def_ref_obj
+        .and_then(|d| d.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("main")
+        .to_string();
+
+    let target = def_ref_obj.and_then(|d| d.get("target"));
+    let default_commit_oid = target
+        .and_then(|t| t.get("oid"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let default_committed_date = target
+        .and_then(|t| t.get("committedDate"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let default_commit_message = target
+        .and_then(|t| t.get("messageHeadline"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let author_obj = target.and_then(|t| t.get("author"));
+    let default_author_name = author_obj
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let default_author_email = author_obj
+        .and_then(|a| a.get("email"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let author_user = author_obj.and_then(|a| a.get("user"));
+    let default_author_login = author_user
+        .and_then(|u| u.get("login"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let default_author_user_name = author_user
+        .and_then(|u| u.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let approx_branch_count = repo_node
+        .get("refs")
+        .and_then(|r| r.get("totalCount"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(usize::from(has_default_branch));
+    let approx_open_pr_count = repo_node
+        .get("openPrCount")
+        .and_then(|r| r.get("totalCount"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(0);
+
+    Some((
+        RemoteRepoStub {
+            owner: ologin.to_string(),
+            owner_is_org: typename == "Organization",
+            name: rname.to_string(),
+            url: rurl,
+            has_default_branch,
+            default_branch,
+            default_commit_oid,
+            default_committed_date,
+            default_commit_message,
+            default_author_name,
+            default_author_email,
+            default_author_login,
+            default_author_user_name,
+            approx_branch_count,
+            approx_open_pr_count,
+        },
+        typename,
+    ))
+}
+
 async fn resolve_github_scope(state: &AppState, force_refresh: bool) -> Result<GitHubScope, String> {
     if !force_refresh {
         if let Ok(guard) = state.github.cached_scope.lock() {
@@ -816,26 +1142,30 @@ async fn resolve_github_scope(state: &AppState, force_refresh: bool) -> Result<G
         }
     }
 
-    // Uses ONLY `repo`-scoped fields (`viewer.repositories`) — never requires `read:org`!
-    let viewer_q = r#"query {
-  viewer {
-    login
-    name
-    repositories(first: 40, affiliations: [OWNER, ORGANIZATION_MEMBER, COLLABORATOR], isArchived: false, orderBy: {field: PUSHED_AT, direction: DESC}) {
-      nodes {
-        name
-        url
-        defaultBranchRef { name }
-        owner { login __typename }
+    let first_viewer_q = build_viewer_repos_page_query(None);
+    // Optional orgs query (succeeds when token has `read:org`, harmlessly ignored if classic PAT only has `repo`)
+    let orgs_q = "query { viewer { organizations(first: 50) { nodes { login } } } }";
+    // PR involvement probe (uses only `repo` scope and reveals orgs even if 0 org repos were in `viewer.repositories`!)
+    let involves_q = r#"query {
+  s: search(query: "is:pr involves:@me sort:updated-desc", type: ISSUE, first: 30) {
+    nodes {
+      ... on PullRequest {
+        repository { owner { login __typename } }
       }
     }
   }
 }"#;
 
     let ws_dir = state.workspace_dir();
-    let local_owners_fut = tokio::task::spawn_blocking(move || discover_local_git_owners(&ws_dir));
-    let (gql_res, local_owners_res) =
-        tokio::join!(github_graphql_request(state, viewer_q), local_owners_fut);
+    let live_ptys = state.pty_mgr.live_sessions_snapshot();
+    let local_owners_fut =
+        tokio::task::spawn_blocking(move || discover_local_git_owners(&ws_dir, &live_ptys));
+    let (gql_res, orgs_res, involves_res, local_owners_res) = tokio::join!(
+        github_graphql_request(state, &first_viewer_q),
+        github_graphql_request(state, orgs_q),
+        github_graphql_request(state, involves_q),
+        local_owners_fut
+    );
 
     let json = gql_res?;
     let viewer_node = json
@@ -856,72 +1186,221 @@ async fn resolve_github_scope(state: &AppState, force_refresh: bool) -> Result<G
         .trim()
         .to_string();
 
-    let mut allowed_owners = HashSet::new();
-    let mut qualifiers = Vec::new();
-    let mut recent_repos = Vec::new();
-
-    if !viewer_login.is_empty() {
-        allowed_owners.insert(viewer_login.to_ascii_lowercase());
-        qualifiers.push(format!("user:{}", viewer_login));
+    struct ScopeAccumulator {
+        viewer_login: String,
+        allowed_owners: HashSet<String>,
+        org_owners: HashSet<String>,
+        qualifiers: Vec<String>,
+        owners_to_expand: Vec<String>,
+        seen_expand_owners: HashSet<String>,
+        recent_repos: Vec<RemoteRepoStub>,
+        seen_repos_low: HashSet<String>,
     }
 
-    if let Some(nodes) = viewer_node
-        .get("repositories")
-        .and_then(|r| r.get("nodes"))
-        .and_then(|n| n.as_array())
-    {
-        for repo_node in nodes {
-            let Some(owner_obj) = repo_node.get("owner") else {
-                continue;
-            };
-            let Some(ologin) = owner_obj
-                .get("login")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if allowed_owners.insert(ologin.to_ascii_lowercase()) {
-                let typename = owner_obj
-                    .get("__typename")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Organization");
-                if typename == "User" {
-                    qualifiers.push(format!("user:{}", ologin));
+    impl ScopeAccumulator {
+        fn register_owner(&mut self, ologin: &str, typename: &str, expand_all_repos: bool) {
+            let trimmed = ologin.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            let is_org = typename != "User";
+            if is_org {
+                self.org_owners.insert(low.clone());
+            }
+            if self.allowed_owners.insert(low.clone()) {
+                if is_org {
+                    self.qualifiers.push(format!("org:{}", trimmed));
                 } else {
-                    qualifiers.push(format!("org:{}", ologin));
+                    self.qualifiers.push(format!("user:{}", trimmed));
                 }
             }
-            if let Some(rname) = repo_node
-                .get("name")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+            if expand_all_repos
+                && !trimmed.eq_ignore_ascii_case(&self.viewer_login)
+                && self.seen_expand_owners.insert(low)
             {
-                let rurl = repo_node
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("https://github.com/{}/{}", ologin, rname));
-                let def_branch = repo_node
-                    .get("defaultBranchRef")
-                    .and_then(|d| d.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("main")
-                    .to_string();
-                recent_repos.push(RemoteRepoStub {
-                    owner: ologin.to_string(),
-                    name: rname.to_string(),
-                    url: rurl,
-                    default_branch: def_branch,
-                });
+                self.owners_to_expand.push(trimmed.to_string());
+            }
+        }
+
+        fn ingest_repo_nodes(&mut self, nodes: &[serde_json::Value]) {
+            for repo_node in nodes {
+                if let Some((stub, typename)) = parse_repo_stub_node(repo_node) {
+                    self.register_owner(&stub.owner, typename, typename == "Organization");
+                    let key = format!(
+                        "{}/{}",
+                        stub.owner.to_ascii_lowercase(),
+                        stub.name.to_ascii_lowercase()
+                    );
+                    if self.seen_repos_low.insert(key) {
+                        self.recent_repos.push(stub);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut acc = ScopeAccumulator {
+        viewer_login: viewer_login.clone(),
+        allowed_owners: HashSet::new(),
+        org_owners: HashSet::new(),
+        qualifiers: Vec::new(),
+        owners_to_expand: Vec::new(),
+        seen_expand_owners: HashSet::new(),
+        recent_repos: Vec::new(),
+        seen_repos_low: HashSet::new(),
+    };
+
+    if !viewer_login.is_empty() {
+        acc.allowed_owners.insert(viewer_login.to_ascii_lowercase());
+        acc.qualifiers.push(format!("user:{}", viewer_login));
+    }
+
+    if let Some(repos_conn) = viewer_node.get("repositories") {
+        if let Some(nodes) = repos_conn.get("nodes").and_then(|n| n.as_array()) {
+            acc.ingest_repo_nodes(nodes);
+        }
+        let mut has_next = repos_conn
+            .get("pageInfo")
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut cursor = repos_conn
+            .get("pageInfo")
+            .and_then(|p| p.get("endCursor"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let mut page = 1usize;
+        while has_next && page < 3 {
+            let Some(ref cur) = cursor else { break };
+            let next_q = build_viewer_repos_page_query(Some(cur));
+            let Ok(next_json) = github_graphql_request(state, &next_q).await else {
+                break;
+            };
+            let Some(next_conn) = next_json
+                .get("data")
+                .and_then(|d| d.get("viewer"))
+                .and_then(|v| v.get("repositories"))
+            else {
+                break;
+            };
+            if let Some(nodes) = next_conn.get("nodes").and_then(|n| n.as_array()) {
+                acc.ingest_repo_nodes(nodes);
+            }
+            has_next = next_conn
+                .get("pageInfo")
+                .and_then(|p| p.get("hasNextPage"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            cursor = next_conn
+                .get("pageInfo")
+                .and_then(|p| p.get("endCursor"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            page += 1;
+        }
+    }
+
+    if let Ok(orgs_json) = orgs_res {
+        if let Some(nodes) = orgs_json
+            .get("data")
+            .and_then(|d| d.get("viewer"))
+            .and_then(|v| v.get("organizations"))
+            .and_then(|o| o.get("nodes"))
+            .and_then(|n| n.as_array())
+        {
+            for org_node in nodes {
+                if let Some(login) = org_node.get("login").and_then(|v| v.as_str()) {
+                    acc.register_owner(login, "Organization", true);
+                }
+            }
+        }
+    }
+
+    if let Ok(inv_json) = involves_res {
+        if let Some(nodes) = inv_json
+            .get("data")
+            .and_then(|d| d.get("s"))
+            .and_then(|s| s.get("nodes"))
+            .and_then(|n| n.as_array())
+        {
+            for pr_node in nodes {
+                if let Some(owner_obj) = pr_node
+                    .get("repository")
+                    .and_then(|r| r.get("owner"))
+                {
+                    if let Some(login) = owner_obj.get("login").and_then(|v| v.as_str()) {
+                        let tname = owner_obj
+                            .get("__typename")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Organization");
+                        acc.register_owner(login, tname, tname == "Organization");
+                    }
+                }
             }
         }
     }
 
     if let Ok(local_owners) = local_owners_res {
         for owner in local_owners {
-            if allowed_owners.insert(owner.to_ascii_lowercase()) {
-                qualifiers.push(format!("org:{}", owner));
+            if !owner.eq_ignore_ascii_case(&viewer_login) {
+                acc.register_owner(&owner, "Organization", true);
+            }
+        }
+    }
+
+    // Expand ALL repositories of every discovered organization / workspace owner (`repositoryOwner`
+    // uses only `repo` scope and includes internal org forks & repos omitted by `viewer.repositories`!)
+    let owners_snapshot = std::mem::take(&mut acc.owners_to_expand);
+    if !owners_snapshot.is_empty() {
+        for owner_chunk in owners_snapshot.chunks(6) {
+            let mut pending: Vec<(String, Option<String>)> =
+                owner_chunk.iter().map(|o| (o.clone(), None)).collect();
+            let mut page = 0usize;
+            while !pending.is_empty() && page < 3 {
+                let req_slice: Vec<(&str, Option<&str>)> = pending
+                    .iter()
+                    .map(|(o, c)| (o.as_str(), c.as_deref()))
+                    .collect();
+                let batch_q = build_owners_repos_batch_query(&req_slice);
+                let Ok(batch_json) = github_graphql_request(state, &batch_q).await else {
+                    break;
+                };
+                let Some(data_obj) = batch_json.get("data").and_then(|d| d.as_object()) else {
+                    break;
+                };
+                let mut next_pending: Vec<(String, Option<String>)> = Vec::new();
+                for (idx, (owner_name, _)) in pending.iter().enumerate() {
+                    let alias = format!("o{}", idx);
+                    let Some(owner_val) = data_obj.get(&alias).filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    let typename = owner_val
+                        .get("__typename")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Organization");
+                    acc.register_owner(owner_name, typename, false);
+                    if let Some(repos_conn) = owner_val.get("repositories") {
+                        if let Some(nodes) = repos_conn.get("nodes").and_then(|n| n.as_array()) {
+                            acc.ingest_repo_nodes(nodes);
+                        }
+                        let has_next = repos_conn
+                            .get("pageInfo")
+                            .and_then(|p| p.get("hasNextPage"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let end_cursor = repos_conn
+                            .get("pageInfo")
+                            .and_then(|p| p.get("endCursor"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        if has_next && end_cursor.is_some() {
+                            next_pending.push((owner_name.clone(), end_cursor));
+                        }
+                    }
+                }
+                pending = next_pending;
+                page += 1;
             }
         }
     }
@@ -931,9 +1410,10 @@ async fn resolve_github_scope(state: &AppState, force_refresh: bool) -> Result<G
             login: viewer_login,
             name: viewer_name,
         },
-        allowed_owners,
-        qualifier_str: qualifiers.join(" "),
-        recent_repos,
+        allowed_owners: acc.allowed_owners,
+        org_owners: acc.org_owners,
+        qualifier_str: acc.qualifiers.join(" "),
+        recent_repos: acc.recent_repos,
         fetched_at: Instant::now(),
     };
 
@@ -1307,6 +1787,27 @@ const REPO_PR_FIELDS_FRAGMENT: &str = r#"fragment RepoPrFields on PullRequest {
   }
 }"#;
 
+const CLOSED_REPO_PR_FIELDS_FRAGMENT: &str = r#"fragment ClosedRepoPrFields on PullRequest {
+  number
+  title
+  body
+  url
+  state
+  isDraft
+  reviewDecision
+  mergeable
+  headRefName
+  baseRefName
+  updatedAt
+  changedFiles
+  additions
+  deletions
+  author {
+    login
+    ... on User { name }
+  }
+}"#;
+
 /// Consulta GraphQL de una página de búsqueda de PRs.
 fn pr_search_query(search: &str, first: usize, after: Option<&str>) -> String {
     let after_arg = after
@@ -1331,7 +1832,7 @@ fn build_batched_repos_overview_query(repos: &[(String, String)]) -> String {
     isArchived
     owner {{ login }}
     defaultBranchRef {{ name }}
-    refs(refPrefix: "refs/heads/", first: 80, orderBy: {{field: TAG_COMMIT_DATE, direction: DESC}}) {{
+    refs(refPrefix: "refs/heads/", first: 100, orderBy: {{field: TAG_COMMIT_DATE, direction: DESC}}) {{
       totalCount
       nodes {{
         name
@@ -1349,11 +1850,11 @@ fn build_batched_repos_overview_query(repos: &[(String, String)]) -> String {
         }}
       }}
     }}
-    openPrs: pullRequests(states: [OPEN], first: 40, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+    openPrs: pullRequests(states: [OPEN], first: 80, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
       nodes {{ ...RepoPrFields }}
     }}
     closedPrs: pullRequests(states: [MERGED, CLOSED], first: 20, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
-      nodes {{ ...RepoPrFields }}
+      nodes {{ ...ClosedRepoPrFields }}
     }}
   }}
 "#,
@@ -1364,6 +1865,8 @@ fn build_batched_repos_overview_query(repos: &[(String, String)]) -> String {
     }
     q.push_str("}\n");
     q.push_str(REPO_PR_FIELDS_FRAGMENT);
+    q.push('\n');
+    q.push_str(CLOSED_REPO_PR_FIELDS_FRAGMENT);
     q
 }
 
@@ -1454,6 +1957,7 @@ struct TargetProjectCandidate {
     url: String,
     default_branch: String,
     local: Option<LocalRepoSnapshot>,
+    stub: Option<RemoteRepoStub>,
 }
 
 async fn ensure_overview_snapshot(
@@ -1476,14 +1980,16 @@ async fn ensure_overview_snapshot(
     }
 
     let ws_dir_for_scan = ws_dir.clone();
-    let local_repos =
-        tokio::task::spawn_blocking(move || discover_local_workspace_repos_snapshot(&ws_dir_for_scan))
-            .await
-            .unwrap_or_default();
+    let live_ptys = state.pty_mgr.live_sessions_snapshot();
+    let local_repos = tokio::task::spawn_blocking(move || {
+        discover_local_workspace_repos_snapshot(&ws_dir_for_scan, &live_ptys)
+    })
+    .await
+    .unwrap_or_default();
 
     let mut local_git_emails: HashSet<String> = HashSet::new();
     let mut local_git_names: HashSet<String> = HashSet::new();
-    let mut workspace_owners: HashSet<String> = HashSet::new();
+    let mut workspace_owners: HashSet<String> = scope.org_owners.clone();
     for lr in &local_repos {
         if let Some(ref em) = lr.git_user_email {
             local_git_emails.insert(em.to_ascii_lowercase());
@@ -1496,6 +2002,21 @@ async fn ensure_overview_snapshot(
         }
     }
 
+    let stub_by_full_low: HashMap<String, RemoteRepoStub> = scope
+        .recent_repos
+        .iter()
+        .map(|rr| {
+            (
+                format!(
+                    "{}/{}",
+                    rr.owner.to_ascii_lowercase(),
+                    rr.name.to_ascii_lowercase()
+                ),
+                rr.clone(),
+            )
+        })
+        .collect();
+
     let mut candidates: Vec<TargetProjectCandidate> = Vec::new();
     let mut seen_full: HashSet<String> = HashSet::new();
 
@@ -1503,13 +2024,23 @@ async fn ensure_overview_snapshot(
     for lr in &local_repos {
         if let (Some(ref owner), Some(ref name)) = (&lr.github_owner, &lr.github_repo) {
             let full_low = format!("{}/{}", owner.to_ascii_lowercase(), name.to_ascii_lowercase());
-            if seen_full.insert(full_low) {
+            if seen_full.insert(full_low.clone()) {
+                let matched_stub = stub_by_full_low.get(&full_low).cloned();
+                let def_branch = matched_stub
+                    .as_ref()
+                    .map(|s| s.default_branch.clone())
+                    .unwrap_or_else(|| "main".to_string());
+                let url = matched_stub
+                    .as_ref()
+                    .map(|s| s.url.clone())
+                    .unwrap_or_else(|| format!("https://github.com/{}/{}", owner, name));
                 candidates.push(TargetProjectCandidate {
                     owner: owner.clone(),
                     name: name.clone(),
-                    url: format!("https://github.com/{}/{}", owner, name),
-                    default_branch: "main".to_string(),
+                    url,
+                    default_branch: def_branch,
                     local: Some(lr.clone()),
+                    stub: matched_stub,
                 });
             }
         } else if !lr.branches.is_empty() {
@@ -1521,23 +2052,34 @@ async fn ensure_overview_snapshot(
                     url: String::new(),
                     default_branch: "main".to_string(),
                     local: Some(lr.clone()),
+                    stub: None,
                 });
             }
         }
     }
 
-    // 2. Add active remote repositories from the same workspace organization(s) first, then other viewer repos
-    let mut same_owner_remotes = Vec::new();
-    let mut other_remotes = Vec::new();
+    // 2. Include ALL remote repositories from organizations / workspace owners first, then personal/collab repos
+    let mut same_owner_active = Vec::new();
+    let mut other_active = Vec::new();
+    let mut same_owner_idle = Vec::new();
+    let mut other_idle = Vec::new();
     for rr in &scope.recent_repos {
-        if workspace_owners.contains(&rr.owner.to_ascii_lowercase()) {
-            same_owner_remotes.push(rr);
-        } else {
-            other_remotes.push(rr);
+        let is_ws_or_org = rr.owner_is_org || workspace_owners.contains(&rr.owner.to_ascii_lowercase());
+        let has_activity = rr.approx_branch_count > 1 || rr.approx_open_pr_count > 0;
+        match (is_ws_or_org, has_activity) {
+            (true, true) => same_owner_active.push(rr),
+            (false, true) => other_active.push(rr),
+            (true, false) => same_owner_idle.push(rr),
+            (false, false) => other_idle.push(rr),
         }
     }
-    for rr in same_owner_remotes.into_iter().chain(other_remotes.into_iter()) {
-        if candidates.len() >= MAX_OVERVIEW_REPOS {
+    for rr in same_owner_active
+        .into_iter()
+        .chain(other_active.into_iter())
+        .chain(same_owner_idle.into_iter())
+        .chain(other_idle.into_iter())
+    {
+        if candidates.len() >= 400 {
             break;
         }
         let full_low = format!(
@@ -1552,14 +2094,24 @@ async fn ensure_overview_snapshot(
                 url: rr.url.clone(),
                 default_branch: rr.default_branch.clone(),
                 local: None,
+                stub: Some(rr.clone()),
             });
         }
     }
 
-    // 3. Fetch open branches + open/recent PRs in parallel batches of 6 repositories
+    // 3. Fetch full open branches + open/recent PRs ONLY for repositories that are local OR have >1 branch
+    //    or >=1 open PR (1-branch idle remote repos already have their defaultBranchRef commit in `cand.stub`!).
     let pairs: Vec<(String, String)> = candidates
         .iter()
-        .filter(|c| c.owner != "local")
+        .filter(|c| {
+            c.owner != "local"
+                && (c.local.is_some()
+                    || c.stub
+                        .as_ref()
+                        .map(|s| s.approx_branch_count > 1 || s.approx_open_pr_count > 0)
+                        .unwrap_or(true))
+        })
+        .take(MAX_DETAILED_OVERVIEW_REPOS)
         .map(|c| (c.owner.clone(), c.name.clone()))
         .collect();
 
@@ -1576,12 +2128,13 @@ async fn ensure_overview_snapshot(
     let mut repo_json_by_full_low: HashMap<String, serde_json::Value> = HashMap::new();
     let mut any_gql_ok = pairs.is_empty();
     let mut first_err: Option<String> = None;
+    let mut retry_single_pairs: Vec<(String, String)> = Vec::new();
 
     for (chunk_vec, res) in batch_results {
         match res {
             Ok(json) => {
-                any_gql_ok = true;
                 if let Some(data_obj) = json.get("data").and_then(|d| d.as_object()) {
+                    any_gql_ok = true;
                     for (idx, (ow, nm)) in chunk_vec.iter().enumerate() {
                         let alias = format!("r{}", idx);
                         if let Some(repo_val) = data_obj.get(&alias) {
@@ -1593,17 +2146,49 @@ async fn ensure_overview_snapshot(
                             }
                         }
                     }
+                } else if chunk_vec.len() > 1 {
+                    retry_single_pairs.extend(chunk_vec);
                 }
             }
             Err(e) => {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
+                if chunk_vec.len() > 1 {
+                    retry_single_pairs.extend(chunk_vec);
+                }
             }
         }
     }
 
-    if !any_gql_ok && local_repos.is_empty() {
+    // Resilient fallback: if any batch failed (e.g. transient GitHub 502 on one large repo),
+    // retry its repositories individually so sibling repositories in that batch are never lost!
+    if !retry_single_pairs.is_empty() {
+        let single_futs = retry_single_pairs.into_iter().map(|pair| async move {
+            let single_vec = vec![pair];
+            let gql = build_batched_repos_overview_query(&single_vec);
+            let res = github_graphql_request(state, &gql).await;
+            (single_vec, res)
+        });
+        for (single_vec, res) in join_all(single_futs).await {
+            if let Ok(json) = res {
+                if let Some(repo_val) = json
+                    .get("data")
+                    .and_then(|d| d.get("r0"))
+                    .filter(|v| !v.is_null())
+                {
+                    any_gql_ok = true;
+                    let (ow, nm) = &single_vec[0];
+                    repo_json_by_full_low.insert(
+                        format!("{}/{}", ow.to_ascii_lowercase(), nm.to_ascii_lowercase()),
+                        repo_val.clone(),
+                    );
+                }
+            }
+        }
+    }
+
+    if !any_gql_ok && local_repos.is_empty() && scope.recent_repos.is_empty() {
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -1997,6 +2582,57 @@ async fn ensure_overview_snapshot(
             }
         }
 
+        // D) 1-branch idle remote repositories (where full GraphQL ref expansion wasn't needed)
+        //    synthesize their default branch directly from `cand.stub` in 0 extra API calls!
+        if seen_branch_names.is_empty() {
+            if let Some(ref stub) = cand.stub {
+                if stub.has_default_branch {
+                    let bname = default_branch.clone();
+                    seen_branch_names.insert(bname.clone());
+                    let (author_key, author_login, author_name, author_initials, is_mine) =
+                        resolve_author(
+                            None,
+                            stub.default_author_login.as_deref(),
+                            stub.default_author_user_name.as_deref(),
+                            &stub.default_author_name,
+                            &stub.default_author_email,
+                        );
+                    let encoded_ref = encode_github_ref_path(&bname);
+                    let is_local = local_branch_map.contains_key(&bname);
+                    let local_wt = cand
+                        .local
+                        .as_ref()
+                        .and_then(|l| l.worktree_by_branch.get(&bname).cloned());
+                    let task_codes = extract_task_codes_from_text(&bname);
+                    repo_branches.push(GitHubBranchSummary {
+                        item_key: format!("gh:{}#{}", full_name, bname),
+                        owner: owner.clone(),
+                        repo: repo_name.clone(),
+                        repo_full_name: full_name.clone(),
+                        repo_url: repo_url.clone(),
+                        name: bname,
+                        branch_url: format!("{}/tree/{}", repo_url, encoded_ref),
+                        create_pr_url: format!("{}/compare/{}?expand=1", repo_url, encoded_ref),
+                        is_default: true,
+                        is_remote: true,
+                        is_local,
+                        local_repo_path: local_repo_path.clone(),
+                        local_worktree_path: local_wt,
+                        commit_oid: stub.default_commit_oid.clone(),
+                        committed_date: stub.default_committed_date.clone(),
+                        commit_message: stub.default_commit_message.clone(),
+                        author_key,
+                        author_login,
+                        author_name,
+                        author_initials,
+                        is_mine,
+                        task_codes,
+                        pr: None,
+                    });
+                }
+            }
+        }
+
         // Sort branches within project: non-default first, OPEN PRs first, then Sin PR, then MERGED/CLOSED, then most recent
         repo_branches.sort_by(|a, b| {
             a.is_default
@@ -2037,8 +2673,8 @@ async fn ensure_overview_snapshot(
             .filter(|b| b.pr.as_ref().map(|p| p.state == "OPEN").unwrap_or(false))
             .count();
 
-        // Skip remote-only repos that have 0 non-default open branches and 0 open PRs so the panel stays clean
-        if cand.local.is_none() && open_branch_count == 0 && open_pr_count == 0 {
+        // Only skip completely empty uninitialized repositories (0 branches and 0 PRs and not local)
+        if cand.local.is_none() && total_branch_count == 0 && open_pr_count == 0 {
             continue;
         }
 
@@ -2057,18 +2693,24 @@ async fn ensure_overview_snapshot(
         all_branches.extend(repo_branches);
     }
 
-    // Sort projects: local workspace projects first, then those with open branches/PRs, then alphabetical
+    // Sort projects: local workspace projects first, then active projects (prioritizing org/workspace owners),
+    // then 1-branch org/workspace projects, then 1-branch personal/collab projects, then alphabetical
     let mut project_order: HashMap<String, usize> = HashMap::new();
     projects.sort_by(|a, b| {
+        let a_active = a.open_branch_count > 0 || a.open_pr_count > 0;
+        let b_active = b.open_branch_count > 0 || b.open_pr_count > 0;
+        let a_org = workspace_owners.contains(&a.owner.to_ascii_lowercase());
+        let b_org = workspace_owners.contains(&b.owner.to_ascii_lowercase());
         b.is_local_workspace
             .cmp(&a.is_local_workspace)
-            .then_with(|| (b.open_branch_count > 0).cmp(&(a.open_branch_count > 0)))
+            .then_with(|| b_active.cmp(&a_active))
+            .then_with(|| b_org.cmp(&a_org))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     for (idx, p) in projects.iter().enumerate() {
         project_order.insert(p.full_name.clone(), idx);
     }
-    all_branches.sort_by_key(|b| project_order.get(&b.repo_full_name).copied().unwrap_or(999));
+    all_branches.sort_by_key(|b| project_order.get(&b.repo_full_name).copied().unwrap_or(9999));
 
     // Build team authors summary across non-default branches
     let mut author_map: HashMap<String, GitHubAuthorSummary> = HashMap::new();
@@ -2217,14 +2859,46 @@ pub async fn api_github_status_handler(State(state): State<Arc<AppState>>) -> Re
         .into_response();
     };
 
-    match resolve_github_scope(&state, false).await {
-        Ok(scope) => Json(serde_json::json!({
-            "connected": true,
-            "hasSavedToken": has_saved,
-            "tokenSource": src,
-            "viewer": scope.viewer,
-        }))
-        .into_response(),
+    if let Ok(guard) = state.github.cached_scope.lock() {
+        if let Some(ref sc) = *guard {
+            return Json(serde_json::json!({
+                "connected": true,
+                "hasSavedToken": has_saved,
+                "tokenSource": src,
+                "viewer": sc.viewer,
+            }))
+            .into_response();
+        }
+    }
+
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let _ = resolve_github_scope(&state_bg, false).await;
+    });
+
+    match github_graphql_request(&state, "query { viewer { login name } }").await {
+        Ok(json) => {
+            let v_obj = json.get("data").and_then(|d| d.get("viewer"));
+            let login = v_obj
+                .and_then(|v| v.get("login"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = v_obj
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Json(serde_json::json!({
+                "connected": true,
+                "hasSavedToken": has_saved,
+                "tokenSource": src,
+                "viewer": { "login": login, "name": name },
+            }))
+            .into_response()
+        }
         Err(err) => Json(serde_json::json!({
             "connected": false,
             "hasSavedToken": has_saved,
@@ -2688,6 +3362,10 @@ mod tests {
     url = git@github.com:Fintree-Org/sieteav2.git
 [remote "upstream"]
     url = https://github.com/dmolinae/mdv
+[remote "work"]
+    url = git@github.com-fintree:FintreeHQ/client-manager.git
+[remote "sshport"]
+    url = ssh://git@github.com:22/FintreeHQ/dev-workspace.git
 "#;
         let pairs = parse_github_repo_from_git_config(raw);
         assert_eq!(
@@ -2695,8 +3373,71 @@ mod tests {
             vec![
                 ("Fintree-Org".to_string(), "sieteav2".to_string()),
                 ("dmolinae".to_string(), "mdv".to_string()),
+                ("FintreeHQ".to_string(), "client-manager".to_string()),
+                ("FintreeHQ".to_string(), "dev-workspace".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn builds_owner_expansion_and_lightweight_closed_pr_queries_and_resolves_worktree_gitfile() {
+        let oq = build_owners_repos_batch_query(&[("FintreeHQ", None), ("TeamSophia2", Some("cur1"))]);
+        assert!(oq.contains("o0: repositoryOwner(login: \"FintreeHQ\")"));
+        assert!(oq.contains("o1: repositoryOwner(login: \"TeamSophia2\")"));
+        assert!(oq.contains("after: \"cur1\""));
+        assert!(oq.contains("...RepoStubFields"));
+
+        let bq = build_batched_repos_overview_query(&[("FintreeHQ".into(), "sietea".into())]);
+        assert!(bq.contains("refs(refPrefix: \"refs/heads/\", first: 100"));
+        assert!(bq.contains("openPrs: pullRequests(states: [OPEN], first: 80"));
+        assert!(bq.contains("nodes { ...ClosedRepoPrFields }"));
+
+        let node = serde_json::json!({
+            "name": "web",
+            "url": "https://github.com/FintreeHQ/web",
+            "isArchived": false,
+            "owner": { "login": "FintreeHQ", "__typename": "Organization" },
+            "defaultBranchRef": {
+                "name": "main",
+                "target": {
+                    "oid": "abcdef1234567",
+                    "committedDate": "2026-12-10T10:00:00Z",
+                    "messageHeadline": "feat: initial web",
+                    "author": {
+                        "name": "Daniel Molina",
+                        "email": "daniel@fintree.cl",
+                        "user": { "login": "dmolinae", "name": "Daniel Molina" }
+                    }
+                }
+            },
+            "refs": { "totalCount": 1 },
+            "openPrCount": { "totalCount": 0 }
+        });
+        let (stub, tname) = parse_repo_stub_node(&node).expect("valid repo stub");
+        assert_eq!(tname, "Organization");
+        assert!(stub.owner_is_org);
+        assert!(stub.has_default_branch);
+        assert_eq!(stub.default_branch, "main");
+        assert_eq!(stub.approx_branch_count, 1);
+        assert_eq!(stub.approx_open_pr_count, 0);
+
+        // Worktree `.git` file resolution via `commondir`
+        let tmp = std::env::temp_dir().join(format!("mdv-gh-wt-{}", std::process::id()));
+        let main_git = tmp.join("main-repo").join(".git");
+        let wt_git_admin = main_git.join("worktrees").join("DEV-100");
+        let wt_checkout = tmp.join("work").join("DEV-100").join("main-repo");
+        fs::create_dir_all(&wt_git_admin).unwrap();
+        fs::create_dir_all(&wt_checkout).unwrap();
+        fs::write(main_git.join("config"), "[remote \"origin\"]\nurl = git@github.com:FintreeHQ/sietea.git\n").unwrap();
+        fs::write(wt_git_admin.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt_checkout.join(".git"),
+            format!("gitdir: {}\n", wt_git_admin.to_string_lossy()),
+        )
+        .unwrap();
+        let resolved = resolve_git_common_dir(&wt_checkout).expect("should resolve common .git dir");
+        assert!(resolved.join("config").is_file());
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

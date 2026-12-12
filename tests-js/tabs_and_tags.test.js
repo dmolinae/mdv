@@ -432,6 +432,47 @@ test('GitHub tab filters branches by project, PR state, own vs team, and collaps
   assert.strictEqual(h.toggleGitHubGroupCollapsed('project:org/sietea'), true);
   assert.deepStrictEqual(JSON.parse(h.storage.get('mdv-gh-collapsed-groups')), ['project:org/sietea']);
   assert.strictEqual(h.toggleGitHubGroupCollapsed('project:org/sietea'), false);
+
+  // 1-branch idle project (`org/web` with only `main`): hidden in default 'active' feed so feed stays clean,
+  // but immediately visible when selected in project dropdown OR searched by project name!
+  const bIdleOnlyDefault = {
+    itemKey: 'gh:org/web#main',
+    repo: 'web',
+    repoFullName: 'org/web',
+    name: 'main',
+    isDefault: true,
+    isMine: true,
+    authorKey: 'login:dmolinae',
+    authorLogin: 'dmolinae',
+    authorName: 'Daniel Molina',
+    authorInitials: 'DM',
+    taskCodes: [],
+    pr: null
+  };
+  h.ghState.projects = [
+    { fullName: 'org/sietea', name: 'sietea', owner: 'org', openBranchCount: 1 },
+    { fullName: 'org/dashboard', name: 'dashboard', owner: 'org', openBranchCount: 1 },
+    { fullName: 'org/web', name: 'web', owner: 'org', openBranchCount: 0 }
+  ];
+  h.ghState.branches.push(bIdleOnlyDefault);
+  h.ghState.projectFilter = 'all';
+  h.ghState.prFilter = 'active';
+  assert.strictEqual(
+    h.getFilteredGitHubBranches().some((b) => b.repoFullName === 'org/web'),
+    false
+  );
+  h.ghState.projectFilter = 'org/web';
+  assert.deepStrictEqual(
+    h.getFilteredGitHubBranches().map((b) => b.itemKey),
+    ['gh:org/web#main']
+  );
+  h.ghState.projectFilter = 'all';
+  h.setSearch('web');
+  assert.deepStrictEqual(
+    h.getFilteredGitHubBranches().map((b) => b.itemKey),
+    ['gh:org/web#main']
+  );
+  h.setSearch('');
 });
 
 test('directional pane movement rebalances contiguous axes evenly without swapping', () => {
