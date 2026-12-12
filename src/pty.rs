@@ -1169,8 +1169,9 @@ impl ClaudeTracker {
             }
         }
 
-        // 5. Detect interactive confirmation / password prompts while a command is running
-        if !is_newline && self.shell_cmd_running {
+        // 5. Detect interactive confirmation / password / SSH passphrase prompts (both during
+        //    `.bashrc`/`.zshrc` startup like `keychain` / `ssh-add` / `oh-my-zsh` AND running commands)
+        if !is_newline {
             let low = trimmed.to_ascii_lowercase();
             if low.ends_with("[y/n]")
                 || low.ends_with("[y/n]:")
@@ -1178,7 +1179,7 @@ impl ClaudeTracker {
                 || low.ends_with("(y/n)?")
                 || low.ends_with("(yes/no)?")
                 || low.ends_with("password:")
-                || low.contains("passphrase for")
+                || low.contains("passphrase")
                 || low.ends_with("continue?")
             {
                 self.awaiting_interactive_input = true;
@@ -2191,24 +2192,19 @@ impl PtySession {
 
         let elapsed_retarget_ms =
             monotonic_millis().saturating_sub(self.retarget_started_ms.load(Ordering::Acquire));
-        let deferred_cmd = if let Ok(mut pend) = self.pending_retarget_cmd.lock() {
-            if pend.is_some() && elapsed_retarget_ms > 1800 {
-                pend.take()
-            } else if pend.is_some() {
-                return false;
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(cmd) = deferred_cmd {
-            self.activate_retarget_now(&cmd, false);
+        if self
+            .pending_retarget_cmd
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+        {
+            // Never inject a deferred retarget command on a blind timer while `.bashrc`/`.zshrc`
+            // (e.g. `keychain` lock or `ssh-add` passphrase prompt) is still running!
             return false;
         }
 
         if self.retarget_suppress_output.load(Ordering::Acquire) {
-            if elapsed_retarget_ms <= 650 {
+            if elapsed_retarget_ms <= 2500 {
                 return false;
             }
             self.retarget_suppress_output.store(false, Ordering::Release);
@@ -2226,10 +2222,15 @@ impl PtySession {
             return false;
         }
 
+        let is_standby = self.is_standby.load(Ordering::Relaxed);
         let ready = if let Ok(tr) = self.claude_tracker.lock() {
             let now = Instant::now();
             let age = now.duration_since(tr.session_created_at);
-            if tr.dedicated_instabox {
+            if tr.awaiting_interactive_input {
+                // `.bashrc`/`.zshrc` is waiting on user input (`Enter passphrase for ...:`, `[Y/n]`, etc.):
+                // NEVER declare `shell_ready` or flush queued commands into the passphrase prompt!
+                false
+            } else if tr.dedicated_instabox {
                 (tr.saw_remote_prompt
                     && (tr.saw_visible_prompt_end
                         || (now.duration_since(tr.last_prompt_seen_at)
@@ -2242,12 +2243,12 @@ impl PtySession {
                     || age >= Duration::from_secs(12)
             } else if has_child_proc == Some(true)
                 && !tr.saw_visible_prompt_end
-                && age < Duration::from_millis(3500)
+                && (is_standby || age < Duration::from_secs(12))
             {
                 false
             } else {
                 let quiet_dur = now.duration_since(tr.last_raw_chunk_at);
-                tr.saw_visible_prompt_end
+                let prompt_ready = tr.saw_visible_prompt_end
                     || (tr.saw_any_prompt
                         && tr.saw_printable_output
                         && now.duration_since(tr.last_prompt_seen_at) >= Duration::from_millis(140)
@@ -2255,13 +2256,17 @@ impl PtySession {
                     || (tr.saw_any_prompt
                         && age >= Duration::from_millis(650)
                         && now.duration_since(tr.last_prompt_seen_at) >= Duration::from_millis(450)
-                        && quiet_dur >= Duration::from_millis(450))
-                    || (tr.saw_printable_output
-                        && has_child_proc != Some(true)
-                        && age >= Duration::from_millis(400)
-                        && quiet_dur >= Duration::from_millis(480))
-                    || (has_child_proc != Some(true) && age >= Duration::from_millis(3200))
-                    || age >= Duration::from_millis(4500)
+                        && quiet_dur >= Duration::from_millis(450));
+                if is_standby {
+                    // Background standby shells MUST have emitted an authoritative shell prompt
+                    // before they can ever be marked `is_shell_ready()` or claimed for retargeting!
+                    prompt_ready
+                } else {
+                    prompt_ready
+                        || (has_child_proc != Some(true)
+                            && age >= Duration::from_secs(12)
+                            && quiet_dur >= Duration::from_millis(2500))
+                }
             }
         } else {
             false
@@ -3516,7 +3521,7 @@ impl PtyManager {
                                     let elapsed_ms = monotonic_millis().saturating_sub(
                                         sess_reader.retarget_started_ms.load(Ordering::Acquire),
                                     );
-                                    if elapsed_ms > 650 {
+                                    if elapsed_ms > 2500 {
                                         sess_reader
                                             .retarget_suppress_output
                                             .store(false, Ordering::Release);
@@ -3639,11 +3644,9 @@ impl PtyManager {
         let cwd_str = cwd.to_string_lossy().into_owned();
         let cwd_key = normalize_standby_cwd_key(&cwd_str);
         let distro_key = predict_standby_distro_key(&cwd, wsl_distro.as_deref());
-        let desired_depth = if self.is_primary_pool_entry(&cwd_key, &distro_key) {
-            2usize
-        } else {
-            1usize
-        };
+        // Keep 1 warm standby shell per target (avoiding 2 simultaneous startup shells fighting
+        // over `~/.keychain/*-lock` or `.zcompdump` locks on cold app launch!).
+        let desired_depth = 1usize;
 
         if let Ok(mut pool) = self.standby_pool.lock() {
             pool.retain(|e| !e.session.exited.load(Ordering::Relaxed));
@@ -3867,7 +3870,7 @@ impl PtyManager {
                         evicted.push(pool.remove(i).session);
                     }
                 }
-                // Tier 1: Exact CWD + Distro match (preferring already shell-ready entry)
+                // Tier 1: Exact CWD + Distro match (zero stdin injection: `needs_retarget = false`!)
                 let tier1_pos = pool
                     .iter()
                     .position(|e| {
@@ -3894,7 +3897,9 @@ impl PtyManager {
                     claimed = Some((pool.remove(pos), false));
                 } else {
                     // Tier 2: Any warm shell in the exact same distro_key -> retarget CWD invisibly!
-                    // Prefer an already shell-ready non-primary entry, then any shell-ready entry, then any matching distro entry.
+                    // STRICT INVARIANT: ONLY claim a standby shell that is ALREADY `is_shell_ready() == true`!
+                    // Never inject `export ...; cd ...; printf ...__mdv_rt__` into a shell whose `.bashrc`/`.zshrc`
+                    // is still booting (e.g. waiting on `keychain` lock or prompting `Enter passphrase` for SSH)!
                     let tier2_pos = pool
                         .iter()
                         .position(|e| {
@@ -3906,8 +3911,7 @@ impl PtyManager {
                             pool.iter().position(|e| {
                                 e.distro_key == req_distro_key && e.session.is_shell_ready()
                             })
-                        })
-                        .or_else(|| pool.iter().position(|e| e.distro_key == req_distro_key));
+                        });
                     if let Some(pos) = tier2_pos {
                         claimed = Some((pool.remove(pos), true));
                     }
@@ -4001,7 +4005,7 @@ impl PtyManager {
                 cols,
                 rows,
                 Arc::clone(instabox_mgr),
-                Duration::ZERO,
+                Duration::from_millis(350),
             );
         }
 
@@ -6727,5 +6731,137 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{c3333333-3333-
         tr.ingest_output(b"\x1b]7;file://MacBook-Pro.local/Users/dev/project\x07", t2);
         assert!(!tr.is_claude_agent());
         assert_eq!(tr.evaluate(t2), ClaudeState::None);
+    }
+
+    #[test]
+    fn keychain_passphrase_startup_never_leaks_retarget_or_premature_shell_ready() {
+        // Part 1: `.bashrc` running `keychain` -> `Waiting 5 seconds for lock...` -> `Enter passphrase for ...:`
+        let t0 = Instant::now();
+        let mut tr = ClaudeTracker::new(None, "/home/daniel".into(), Some("Ubuntu".into()));
+        tr.ingest_output(
+            b"\r\n * keychain 2.8.5 ~ http://www.funtoo.org\r\n * Waiting 5 seconds for lock...\r\n",
+            t0,
+        );
+        assert!(tr.saw_printable_output);
+        assert!(!tr.saw_any_prompt);
+        assert!(!tr.saw_visible_prompt_end);
+
+        // Next `keychain` / `ssh-add` prompts for passphrase while `shell_cmd_running == false`
+        let t1 = t0 + Duration::from_secs(5);
+        tr.ingest_output(
+            b" * Found existing ssh-agent: 1718\r\n\r\nEnter passphrase for /home/daniel/.ssh/id_rsa: ",
+            t1,
+        );
+        assert!(
+            tr.awaiting_interactive_input,
+            "startup `Enter passphrase` prompt must mark `awaiting_interactive_input`"
+        );
+        assert!(!tr.saw_visible_prompt_end);
+
+        // User submits passphrase -> real prompt appears -> `awaiting_interactive_input` clears and prompt is ready!
+        let t2 = t1 + Duration::from_secs(4);
+        tr.ingest_input(b"my-passphrase\r", t2);
+        assert!(!tr.awaiting_interactive_input);
+        tr.ingest_output(b"\r\ndaniel@wsl:~/Fintree$ ", t2 + Duration::from_millis(40));
+        assert!(tr.saw_visible_prompt_end);
+        assert!(!tr.awaiting_interactive_input);
+
+        // Part 2: An unready standby shell in `standby_pool` (simulating `.bashrc` still blocked in `keychain`)
+        // MUST NOT be claimed via Tier-2 retarget when opening a ClickUp task worktree terminal!
+        let (reload_tx, _) = broadcast::channel::<String>(8);
+        let ibx_mgr = Arc::new(InstaboxManager::new(reload_tx));
+        let pty_mgr = Arc::new(PtyManager::default());
+
+        let base_tmp = std::env::temp_dir().join(format!("__mdv_kc_test_{}__", std::process::id()));
+        let dir_a = base_tmp.join("Fintree");
+        let dir_wt = base_tmp.join("worktree_DEV_4444");
+        let _ = std::fs::create_dir_all(&dir_a);
+        let _ = std::fs::create_dir_all(&dir_wt);
+
+        // Insert a standby shell whose `shell_ready` is explicitly `false` (still inside `.bashrc` / `keychain`)
+        let unready_standby = pty_mgr
+            .spawn_raw_session(
+                "__standby_kc",
+                true,
+                dir_a.clone(),
+                90,
+                26,
+                TaskPtyEnv::default(),
+                &ibx_mgr,
+            )
+            .expect("spawn standby");
+        unready_standby.shell_ready.store(false, Ordering::SeqCst);
+        if let Ok(mut tr_sb) = unready_standby.claude_tracker.lock() {
+            tr_sb.awaiting_interactive_input = true;
+        }
+        if let Ok(mut pool) = pty_mgr.standby_pool.lock() {
+            pool.push(StandbyEntry {
+                session: Arc::clone(&unready_standby),
+                spawn_cwd: dir_a.clone(),
+                spawn_wsl: None,
+                spawn_cwd_key: normalize_standby_cwd_key(&dir_a.to_string_lossy()),
+                distro_key: predict_standby_distro_key(&dir_a, None),
+                created_at: Instant::now(),
+                created_wall: SystemTime::now(),
+            });
+        }
+
+        // Open ClickUp task terminal `DEV-4444` in `dir_wt`: must spawn directly via OS `cwd` + `env`,
+        // NEVER claiming the unready standby shell and NEVER injecting `export ... __mdv_rt__`!
+        let (sess_task, reattached, _) = pty_mgr
+            .get_or_create(
+                "term-dev-4444",
+                dir_wt.clone(),
+                90,
+                26,
+                TaskPtyEnv {
+                    id: Some("86e30erzx".into()),
+                    code: Some("DEV-4444".into()),
+                    name: Some("Multiple agrupacion BancoCategoria MFO".into()),
+                    url: Some("https://app.clickup.com/t/86e30erzx".into()),
+                    ..Default::default()
+                },
+                &ibx_mgr,
+            )
+            .expect("task terminal should spawn directly");
+        assert!(!reattached);
+        assert!(
+            !sess_task.was_standby.load(Ordering::Acquire),
+            "must NOT claim an unready standby shell blocked on keychain/passphrase"
+        );
+        assert!(!sess_task.has_pending_retarget());
+
+        let ready_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < ready_deadline && !sess_task.is_shell_ready() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Verify `PWD` and `CLICKUP_TASK_CODE` were set natively via OS spawn without any `__mdv_rt__` injection!
+        sess_task.write_input(b" printf 'CWD=%s|CODE=%s\\n' \"$PWD\" \"$CLICKUP_TASK_CODE\"\r");
+        let verify_deadline = Instant::now() + Duration::from_secs(3);
+        let expected = format!("CWD={}|CODE=DEV-4444", dir_wt.to_string_lossy());
+        let mut found = false;
+        while Instant::now() < verify_deadline {
+            let hist: Vec<u8> = sess_task
+                .history
+                .lock()
+                .map(|h| h.iter().copied().collect())
+                .unwrap_or_default();
+            let txt = String::from_utf8_lossy(&hist);
+            assert!(
+                !txt.contains("__mdv_rt__") && !txt.contains("export CLICKUP_TASK_ID="),
+                "retarget command must never appear in cold-spawned task terminal: {:?}",
+                txt
+            );
+            if txt.contains(&expected) {
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(found, "task terminal must start in {:?} with CLICKUP_TASK_CODE=DEV-4444", dir_wt);
+
+        pty_mgr.kill_all();
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

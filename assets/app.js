@@ -6643,6 +6643,59 @@
       pendingInputQueue.push(entry);
     };
 
+    const isBufferAwaitingInteractiveStartup = () => {
+      try {
+        const buf = term?.buffer?.active;
+        if (!buf || typeof buf.getLine !== 'function') return false;
+        const maxRow = Math.min(
+          (buf.baseY || 0) + (buf.cursorY || 0) + 2,
+          Math.max(0, (buf.length || 1) - 1)
+        );
+        let checked = 0;
+        for (let r = maxRow; r >= 0 && checked < 5; r--) {
+          const lineObj = buf.getLine(r);
+          if (!lineObj) continue;
+          const txt = String(lineObj.translateToString(true) || '').trim();
+          if (!txt) continue;
+          checked++;
+          const low = txt.toLowerCase();
+          if (
+            low.includes('passphrase') ||
+            low.endsWith('password:') ||
+            low.endsWith('[y/n]') ||
+            low.endsWith('[y/n]:') ||
+            low.endsWith('(y/n)') ||
+            low.endsWith('(y/n)?') ||
+            low.endsWith('(yes/no)?') ||
+            low.endsWith('continue?') ||
+            (low.includes('waiting') && low.includes('for lock'))
+          ) {
+            return true;
+          }
+          // Only inspect the latest non-empty prompt line so older scrollback doesn't false-trigger
+          break;
+        }
+      } catch {}
+      return false;
+    };
+
+    const hasQueuedStartupCmdOrPaste = () =>
+      pendingInputQueue.some((it) => it.kind === 'cmd' || it.kind === 'paste');
+
+    const flushRawPendingInputOnly = () => {
+      if (disposed || !ws || ws.readyState !== WebSocket.OPEN || pendingInputQueue.length === 0) {
+        return;
+      }
+      for (let i = 0; i < pendingInputQueue.length; ) {
+        if (pendingInputQueue[i]?.kind === 'raw') {
+          const [item] = pendingInputQueue.splice(i, 1);
+          if (item?.data) sendRawInput(item.data);
+        } else {
+          i++;
+        }
+      }
+    };
+
     const flushPendingInputQueue = () => {
       if (
         flushingPendingInput ||
@@ -6769,6 +6822,16 @@
         pane.ensureHealthyConnection({ afterWake: false });
       }
       if (
+        !shellReady &&
+        ws &&
+        ws.readyState === WebSocket.OPEN &&
+        isBufferAwaitingInteractiveStartup()
+      ) {
+        // Direct raw write (no bracketed-paste ESC codes) when typing/pasting an SSH passphrase during `.bashrc`!
+        sendRawInput(text);
+        return;
+      }
+      if (
         shellReady &&
         ws &&
         ws.readyState === WebSocket.OPEN &&
@@ -6791,10 +6854,11 @@
         pane.ensureHealthyConnection({ afterWake: false });
       }
       if (
-        shellReady &&
         ws &&
         ws.readyState === WebSocket.OPEN &&
-        pendingInputQueue.length === 0
+        ((shellReady && pendingInputQueue.length === 0) ||
+          !hasQueuedStartupCmdOrPaste() ||
+          isBufferAwaitingInteractiveStartup())
       ) {
         sendRawInput(seq);
       } else {
@@ -7766,16 +7830,25 @@
                 serverOutputPaused = Boolean(wantPaused);
               } catch {}
             }
+            if (!hasQueuedStartupCmdOrPaste() || isBufferAwaitingInteractiveStartup()) {
+              flushRawPendingInputOnly();
+            }
             // Safety ceiling ONLY if a custom shell emits neither OSC nor visible prompt bytes;
-            // normal readiness is driven deterministically by `msg.shellReady` / `msg.type === 'shell_ready'`!
-            const safetyTimeoutMs = pane.dedicatedInstabox ? 15000 : 4800;
-            readyTimer = setTimeout(() => {
-              if (mySeq !== connectSeq || disposed) return;
-              if (!shellReady) {
+            // never promote while `.bashrc`/`.zshrc` is waiting on an interactive prompt (`keychain` / `ssh-add`)!
+            const safetyTimeoutMs = 15000;
+            const armReadySafetyTimer = (delayMs) => {
+              clearTimeout(readyTimer);
+              readyTimer = setTimeout(() => {
+                if (mySeq !== connectSeq || disposed || shellReady) return;
+                if (isBufferAwaitingInteractiveStartup()) {
+                  armReadySafetyTimer(5000);
+                  return;
+                }
                 backendShellReady = true;
                 schedulePromoteShellReady(0);
-              }
-            }, safetyTimeoutMs);
+              }, delayMs);
+            };
+            armReadySafetyTimer(safetyTimeoutMs);
           };
 
           let ibxScanTimer = null;
@@ -8067,10 +8140,11 @@
               enqueuePendingInput({ kind: 'raw', data });
             }
           } else if (
-            !shellReady ||
             !ws ||
             ws.readyState !== WebSocket.OPEN ||
-            (pendingInputQueue.length > 0 && !flushingPendingInput)
+            (!isBufferAwaitingInteractiveStartup() &&
+              ((!shellReady && hasQueuedStartupCmdOrPaste()) ||
+                (pendingInputQueue.length > 0 && !flushingPendingInput)))
           ) {
             enqueuePendingInput({ kind: 'raw', data });
           } else {
