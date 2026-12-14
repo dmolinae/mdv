@@ -1285,7 +1285,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.46.6" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.46.8" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1967,7 +1967,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.46.6"></script>
+  <script src="/assets/app.js?v=2.46.8"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -2835,6 +2835,8 @@ async fn api_set_workspace_home_handler(
 
                 state.instabox_mgr.clear_remote_watches_except(None);
                 workspace::clear_markdown_dir_cache();
+                workspace::invalidate_worktree_cache();
+                state.github.invalidate_workspace_caches();
                 let default_md = workspace::pick_shallow_default_markdown_file(&canonical);
                 let root_listing = workspace::list_directory_html(
                     &canonical,
@@ -2866,6 +2868,7 @@ async fn api_set_workspace_home_handler(
                     std::thread::spawn(move || workspace::prewarm_markdown_index(&ws_for_index));
                 }
                 let recent_homes = record_recent_home(&new_ws_loc);
+                state.github.invalidate_workspace_caches();
                 let ws_str = new_ws_loc.to_uri_or_path();
                 let _ = update_user_config(|c| c.last_home = ws_str.clone());
                 let ws_name = new_ws_loc.workspace_display_name();
@@ -2973,6 +2976,7 @@ async fn api_set_workspace_home_handler(
                 }
 
                 let recent_homes = record_recent_home(&new_ws_loc);
+                state.github.invalidate_workspace_caches();
                 let ws_str = new_ws_loc.to_uri_or_path();
                 let _ = update_user_config(|c| c.last_home = ws_str.clone());
                 let ws_name = new_ws_loc.workspace_display_name();

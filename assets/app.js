@@ -3642,7 +3642,16 @@
         setFocusZone('mail', null, false);
       }
     } else if (nextTab === 'github') {
+      const wasLoaded = ghState.loadedOnce;
       ensureGitHubBootstrapped();
+      if (
+        wasLoaded &&
+        ghState.connected &&
+        !ghState.loading &&
+        Date.now() - (ghState.lastFetchedAt || 0) >= 180000
+      ) {
+        loadGitHubOverview({ refresh: false, silent: true });
+      }
       if (focusTab || wasSideZoneFocused) {
         setFocusZone('github', null, false);
       }
@@ -5119,7 +5128,10 @@
       }
 
       refreshSetHomeButtons();
-      refreshTaskTerminalWorktrees();
+      refreshTaskTerminalWorktrees({ force: true });
+      if (ghState.loadedOnce && ghState.connected) {
+        loadGitHubOverview({ refresh: true, silent: true });
+      }
       requestAnimationFrame(() => fitAllTerminals());
       showToast(`Nuevo Home: ${initCfg.isRemoteHome ? '☁ ' : ''}${initCfg.workspaceName}`);
     } catch {
@@ -19066,7 +19078,7 @@
         renderClickUpTasksList();
         const activePipeline = getActivePipelineTasks();
         fetchGitHubPrsForTasks(activePipeline, {
-          refresh: Boolean(refreshMeta || refreshPrs || silent)
+          refresh: Boolean(refreshMeta || refreshPrs)
         });
         fetchTaskClaudeSessions(activePipeline);
       }
@@ -19080,7 +19092,7 @@
     if (!cuState.connected || !cuState.loadedOnce || cuState.loading) return;
     if (document.visibilityState === 'hidden') return;
     cuLastPollAt = Date.now();
-    await loadClickUpTasks({ reset: true, silent: true, refreshPrs: true });
+    await loadClickUpTasks({ reset: true, silent: true, refreshPrs: false });
   }
 
   setInterval(() => {
@@ -22472,6 +22484,7 @@
       }
 
       fetchOk = true;
+      ghState.lastFetchedAt = Date.now();
       if (ghErrorEl) ghErrorEl.hidden = true;
       ghState.connected = true;
       ghState.hasSavedToken = Boolean(data.hasSavedToken);
@@ -22934,11 +22947,12 @@
     }
   });
 
-  const GITHUB_LIVE_RELOAD_MS = 45000;
+  const GITHUB_LIVE_RELOAD_MS = 180000;
   setInterval(() => {
     if (!ghState.connected || !ghState.loadedOnce || ghState.loading) return;
     if (document.visibilityState === 'hidden') return;
-    loadGitHubOverview({ refresh: true, silent: true });
+    if (activeSideTab !== 'github' || document.body.classList.contains('hide-side-zone')) return;
+    loadGitHubOverview({ refresh: false, silent: true });
   }, GITHUB_LIVE_RELOAD_MS);
 
   // =========================================================================
