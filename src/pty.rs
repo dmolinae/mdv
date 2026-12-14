@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
     mpsc::SyncSender,
     Arc, Mutex, OnceLock, RwLock, Weak,
 };
@@ -20,6 +20,12 @@ fn monotonic_millis() -> u64 {
 }
 
 const MAX_HISTORY_BYTES: usize = 262_144; // 256 KiB scrollback ring buffer per terminal
+const MAX_PAUSED_DELTA_BYTES: usize = 524_288; // 512 KiB lossless delta buffer while tab is parked
+static LOCAL_API_PORT: AtomicU16 = AtomicU16::new(0);
+
+pub fn set_local_api_port(port: u16) {
+    LOCAL_API_PORT.store(port, Ordering::Relaxed);
+}
 const WSL_DISTRO_CACHE_TTL: Duration = Duration::from_secs(600);
 const STANDBY_MAX_AGE: Duration = Duration::from_secs(1800);
 const STANDBY_POOL_MAX: usize = 8;
@@ -3360,7 +3366,24 @@ impl PtyManager {
             .filter(|b| is_valid_box_name(b))
             .map(str::to_string);
 
-        let pair = pty_system.openpty(size).ok()?;
+        let pair = match pty_system.openpty(size) {
+            Ok(p) => p,
+            Err(e) => {
+                crate::error_log::log_error(
+                    "PTY_OPENPTY_FAILED",
+                    "pty",
+                    &format!("openpty failed for session {}: {}", initial_id, e),
+                    Some(serde_json::json!({
+                        "sessionId": initial_id,
+                        "isStandby": is_standby,
+                        "cols": size.cols,
+                        "rows": size.rows,
+                        "cwd": cwd.to_string_lossy(),
+                    })),
+                );
+                return None;
+            }
+        };
         let (cmd, mut active_wsl_distro) = if let Some(ref bname) = dedicated_box {
             match instabox_mgr.build_pty_ssh_command(bname) {
                 Some(ibx_cmd) => (ibx_cmd, None),
@@ -3372,10 +3395,22 @@ impl PtyManager {
 
         let mut used_fallback_cwd = false;
         let mut effective_cwd = cwd.clone();
-        let mut effective_dedicated_box = dedicated_box;
+        let mut effective_dedicated_box = dedicated_box.clone();
         let mut child = match pair.slave.spawn_command(cmd) {
             Ok(c) => c,
-            Err(_) => {
+            Err(e1) => {
+                crate::error_log::log_warn(
+                    "PTY_SPAWN_PRIMARY_RETRY",
+                    "pty",
+                    &format!("Primary PTY spawn failed for {}, retrying fallback shell: {}", initial_id, e1),
+                    Some(serde_json::json!({
+                        "sessionId": initial_id,
+                        "isStandby": is_standby,
+                        "cwd": cwd.to_string_lossy(),
+                        "wslDistro": active_wsl_distro,
+                        "instabox": dedicated_box,
+                    })),
+                );
                 // Never fail onto a black screen if CWD, SSH binary, or custom WSL distro failed:
                 // retry cleanly with guaranteed-valid fallback Home directory & default shell!
                 let fb_cwd = safe_fallback_cwd();
@@ -3386,7 +3421,22 @@ impl PtyManager {
                     ..task_env.clone()
                 };
                 let (fb_cmd, fb_distro) = build_shell_command(&fb_cwd, &fb_env);
-                let c = pair.slave.spawn_command(fb_cmd).ok()?;
+                let c = match pair.slave.spawn_command(fb_cmd) {
+                    Ok(child_ok) => child_ok,
+                    Err(e2) => {
+                        crate::error_log::log_error(
+                            "PTY_SPAWN_FAILED",
+                            "pty",
+                            &format!("Fallback PTY spawn also failed for {}: {}", initial_id, e2),
+                            Some(serde_json::json!({
+                                "sessionId": initial_id,
+                                "fallbackCwd": fb_cwd.to_string_lossy(),
+                                "primaryError": e1.to_string(),
+                            })),
+                        );
+                        return None;
+                    }
+                };
                 active_wsl_distro = fb_distro;
                 effective_cwd = fb_cwd;
                 effective_dedicated_box = None;
@@ -3499,6 +3549,7 @@ impl PtyManager {
         let _ = std::thread::Builder::new()
             .name(format!("mdv-pty-{}", initial_id))
             .spawn(move || {
+                let spawned_at = Instant::now();
                 let mut buf = [0u8; 32768];
                 loop {
                     match reader.read(&mut buf) {
@@ -3612,7 +3663,31 @@ impl PtyManager {
                     }
                 }
                 if let Ok(mut ch) = sess_reader.child.lock() {
-                    let _ = ch.wait();
+                    if let Ok(status) = ch.wait() {
+                        let age_ms = spawned_at.elapsed().as_millis() as u64;
+                        if !status.success() && (!sess_reader.is_shell_ready() || age_ms < 2500) {
+                            let status_desc = status.to_string();
+                            crate::error_log::log_warn(
+                                "PTY_DIED_ON_LAUNCH",
+                                "pty",
+                                &format!(
+                                    "PTY session {} exited prematurely after {}ms ({})",
+                                    sess_reader.session_id(),
+                                    age_ms,
+                                    status_desc
+                                ),
+                                Some(serde_json::json!({
+                                    "sessionId": sess_reader.session_id(),
+                                    "exitCode": status.exit_code(),
+                                    "exitStatus": status_desc,
+                                    "ageMs": age_ms,
+                                    "shellReady": sess_reader.is_shell_ready(),
+                                    "cwd": sess_reader.current_cwd_string(),
+                                    "wslDistro": sess_reader.wsl_distro(),
+                                })),
+                            );
+                        }
+                    }
                 }
                 let _ = sess_reader.output_tx.send(PtyEvent::Exited);
             });
@@ -4169,6 +4244,11 @@ fn build_retarget_shell_command(
 
 fn apply_task_env(cmd: &mut CommandBuilder, task_env: &TaskPtyEnv) {
     let mut wsl_keys = Vec::new();
+    let api_port = LOCAL_API_PORT.load(Ordering::Relaxed);
+    if api_port != 0 {
+        cmd.env("MDV_API_URL", format!("http://127.0.0.1:{}", api_port));
+        wsl_keys.push("MDV_API_URL");
+    }
     if let Some(ref v) = task_env.id {
         if !v.is_empty() {
             cmd.env("CLICKUP_TASK_ID", v);
@@ -5473,12 +5553,26 @@ pub async fn handle_pty_ws(
     let ibx_spawn = Arc::clone(&instabox_mgr);
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
+    let err_cwd_str = cwd.to_string_lossy().to_string();
+    let err_wsl = task_env.wsl_distro.clone();
+    let err_ibx = task_env.instabox.clone();
     let Some((session, is_reattach, send_history)) = tokio::task::spawn_blocking(move || {
         mgr_spawn.get_or_create(&sid_spawn, cwd, cols, rows, task_env, &ibx_spawn)
     })
     .await
     .ok()
     .flatten() else {
+        crate::error_log::log_error(
+            "PTY_WS_INIT_FAILED",
+            "pty",
+            &format!("Failed to initialize PTY session for WebSocket {}", session_id),
+            Some(serde_json::json!({
+                "sessionId": session_id,
+                "cwd": err_cwd_str,
+                "wslDistro": err_wsl,
+                "instabox": err_ibx,
+            })),
+        );
         let fallback_ready = serde_json::json!({
             "type": "ready",
             "sessionId": session_id,
@@ -5590,6 +5684,9 @@ pub async fn handle_pty_ws(
 
     let send_task = tokio::spawn(async move {
         let mut is_paused = *pause_rx.borrow();
+        let mut needs_initial_replay = initial_paused;
+        let mut paused_delta: VecDeque<u8> = VecDeque::new();
+        let mut paused_overflowed = false;
         let mut pending_claude_state: Option<(ClaudeState, bool)> = None;
         let mut pending_cwd: Option<String> = None;
         let mut sent_shell_ready = initial_shell_ready;
@@ -5662,25 +5759,42 @@ pub async fn handle_pty_ws(
                     }
                     let next_paused = *pause_rx.borrow_and_update();
                     if is_paused && !next_paused {
-                        // Terminal just became visible again: atomically grab fresh ring-buffer snapshot
-                        // and re-subscribe so the UI catches up instantaneously without having rendered in background!
-                        let (snap, fresh_rx) = {
-                            let guard = sess_for_send.history.lock().unwrap();
-                            let s = collect_sanitized_history(&guard);
-                            let rx = sess_for_send.output_tx.subscribe();
-                            (s, rx)
-                        };
-                        out_rx = fresh_rx;
-                        let sync_msg = serde_json::json!({
-                            "type": "sync_reset",
-                            "hasReplay": !snap.is_empty(),
-                        })
-                        .to_string();
-                        if ws_sender.send(Message::Text(sync_msg)).await.is_err() {
-                            break;
-                        }
-                        if !snap.is_empty() && ws_sender.send(Message::Binary(snap)).await.is_err() {
-                            break;
+                        if needs_initial_replay || paused_overflowed {
+                            // First-ever visit to a tab booted with `?paused=1`, or >512 KiB overflowed while parked:
+                            // replay sanitized ring-buffer snapshot cleanly.
+                            needs_initial_replay = false;
+                            paused_overflowed = false;
+                            paused_delta.clear();
+                            let (snap, fresh_rx) = {
+                                let guard = sess_for_send.history.lock().unwrap();
+                                let s = collect_sanitized_history(&guard);
+                                let rx = sess_for_send.output_tx.subscribe();
+                                (s, rx)
+                            };
+                            out_rx = fresh_rx;
+                            let sync_msg = serde_json::json!({
+                                "type": "sync_reset",
+                                "hasReplay": !snap.is_empty(),
+                            })
+                            .to_string();
+                            if ws_sender.send(Message::Text(sync_msg)).await.is_err() {
+                                break;
+                            }
+                            if !snap.is_empty() && ws_sender.send(Message::Binary(snap)).await.is_err() {
+                                break;
+                            }
+                            if sess_for_send.in_alt_screen_fast.load(Ordering::Relaxed) {
+                                sess_for_send.nudge_sigwinch();
+                            }
+                        } else if !paused_delta.is_empty() {
+                            // Lossless incremental catch-up: feed ONLY the exact missed bytes into xterm
+                            // without `term.reset()` so scrollback, Claude TUI lines, and Vim alt-screen stay 100% intact!
+                            let delta: Vec<u8> = paused_delta.drain(..).collect();
+                            for chunk in delta.chunks(65_536) {
+                                if ws_sender.send(Message::Binary(chunk.to_vec())).await.is_err() {
+                                    return;
+                                }
+                            }
                         }
                         if !sent_shell_ready && sess_for_send.is_shell_ready() {
                             sent_shell_ready = true;
@@ -5694,9 +5808,6 @@ pub async fn handle_pty_ws(
                         }
                         pending_claude_state = Some(sess_for_send.current_claude_state());
                         pending_cwd = Some(sess_for_send.current_cwd_string());
-                        if sess_for_send.in_alt_screen_fast.load(Ordering::Relaxed) {
-                            sess_for_send.nudge_sigwinch();
-                        }
                     }
                     is_paused = next_paused;
                 }
@@ -5705,6 +5816,14 @@ pub async fn handle_pty_ws(
                     match ev {
                         Ok(PtyEvent::Output(first_bytes)) => {
                             if is_paused {
+                                if !needs_initial_replay && !paused_overflowed {
+                                    if paused_delta.len() + first_bytes.len() <= MAX_PAUSED_DELTA_BYTES {
+                                        paused_delta.extend(first_bytes);
+                                    } else {
+                                        paused_delta.clear();
+                                        paused_overflowed = true;
+                                    }
+                                }
                                 continue;
                             }
                             // Zero-delay coalescing: drain any already-queued Output chunks up to 64 KiB
@@ -5793,6 +5912,10 @@ pub async fn handle_pty_ws(
                             break;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if is_paused {
+                                paused_delta.clear();
+                                paused_overflowed = true;
+                            }
                             if !sent_shell_ready && sess_for_send.is_shell_ready() {
                                 sent_shell_ready = true;
                                 if ws_sender

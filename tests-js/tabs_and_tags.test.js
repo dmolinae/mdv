@@ -1303,6 +1303,37 @@ test('attachFastCanvasRenderer preserves Glyph Sprite Atlas across resizes/repai
   optionsService.rawOptions.fontSize = 16;
   optionChangeCb('fontSize');
   assert.ok(fillTextCalls > fillBeforeFontChange, 'fontSize change must rebuild atlas at new font size');
+
+  // Verify 1024x1024 VRAM-friendly atlas, releaseGpuMemory() when hidden, and contextlost error logging
+  const atlasCanvas = createdCanvases[1];
+  assert.strictEqual(atlasCanvas.width, 1024);
+  assert.strictEqual(atlasCanvas.height, 1024);
+
+  renderer.releaseGpuMemory();
+  assert.strictEqual(mainCanvas.width, 1);
+  assert.strictEqual(mainCanvas.height, 1);
+  assert.strictEqual(atlasCanvas.width, 1);
+  assert.strictEqual(atlasCanvas.height, 1);
+  assert.strictEqual(renderer.getAtlasGlyphCount(), 0);
+  assert.strictEqual(renderer.needsCanvasSync(), true);
+
+  renderer.paintViewport();
+  assert.strictEqual(atlasCanvas.width, 1024);
+  assert.strictEqual(atlasCanvas.height, 1024);
+  assert.ok(mainCanvas.width > 100);
+  assert.ok(renderer.getAtlasGlyphCount() >= 10);
+
+  const loggedCanvasErrors = [];
+  winMock.__mdvLogClientError = (cat, msg, details, level) => {
+    loggedCanvasErrors.push({ cat, msg, details, level });
+  };
+  mainCanvas._listeners.get('contextlost')?.({ target: mainCanvas, preventDefault() {} });
+  mainCanvas._listeners.get('contextrestored')?.({ target: mainCanvas });
+  assert.strictEqual(loggedCanvasErrors.length, 2);
+  assert.strictEqual(loggedCanvasErrors[0].cat, 'CANVAS_CONTEXT_LOST');
+  assert.strictEqual(loggedCanvasErrors[1].cat, 'CANVAS_CONTEXT_RESTORED');
+  assert.ok(renderer.getAtlasGlyphCount() >= 10, 'contextrestored must re-rasterize viewport immediately');
+
   renderer.dispose();
 });
 
@@ -2329,4 +2360,781 @@ test('Claude session preservation: multi-pane same-CWD disambiguation, backgroun
     false,
     'Generic foreground command (`npm run dev` with claudeActive:false) must NOT persist claudeActive:true'
   );
+});
+
+test('Immutable Home on `+` vs external `--new-tab` (`open_tab` SSE), cleanMode isolation, drag-and-drop tab reorder, smart Ctrl+C, link copy guard, fast paste, and tab-switch scroll/repaint', async () => {
+  function makeMockEl(tag = 'div', id = '') {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const children = [];
+    let rect = { left: 0, top: 0, right: 900, bottom: 600, width: 900, height: 600 };
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id,
+      hidden: false,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      scrollLeft: 0,
+      options: [],
+      selectedOptions: [],
+      style: {
+        setProperty(k, v) { this[k] = v; },
+        removeProperty(k) { delete this[k]; },
+        getPropertyValue(k) { return this[k] || ''; }
+      },
+      focus() {},
+      blur() {},
+      select() {},
+      dataset: {},
+      children,
+      parentNode: null,
+      parentElement: null,
+      firstElementChild: null,
+      isConnected: true,
+      clientWidth: 900,
+      clientHeight: 600,
+      _listeners: listeners,
+      _setRect(r) {
+        rect = { ...rect, ...r };
+      },
+      classList: {
+        add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, force) {
+          const next = force === undefined ? !classes.has(c) : Boolean(force);
+          if (next) classes.add(c);
+          else classes.delete(c);
+          return next;
+        },
+        contains(c) { return classes.has(c); }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          if (child.parentNode && Array.isArray(child.parentNode.children)) {
+            const oldIdx = child.parentNode.children.indexOf(child);
+            if (oldIdx >= 0) child.parentNode.children.splice(oldIdx, 1);
+          }
+          child.parentNode = el;
+          child.parentElement = el;
+          child.isConnected = true;
+          children.push(child);
+          el.firstElementChild = children[0] || null;
+        }
+        return child;
+      },
+      append(...nodes) { nodes.forEach((n) => el.appendChild(n)); },
+      remove() {
+        if (el.parentNode && Array.isArray(el.parentNode.children)) {
+          const i = el.parentNode.children.indexOf(el);
+          if (i >= 0) el.parentNode.children.splice(i, 1);
+        }
+        el.parentNode = null;
+        el.parentElement = null;
+      },
+      replaceWith(other) {
+        if (el.parentNode && Array.isArray(el.parentNode.children)) {
+          const i = el.parentNode.children.indexOf(el);
+          if (i >= 0) {
+            el.parentNode.children[i] = other;
+            other.parentNode = el.parentNode;
+            other.parentElement = el.parentElement;
+          }
+        }
+      },
+      insertAdjacentElement(where, node) {
+        if (!el.parentNode || !Array.isArray(el.parentNode.children)) return node;
+        const arr = el.parentNode.children;
+        const oldIdx = arr.indexOf(node);
+        if (oldIdx >= 0) arr.splice(oldIdx, 1);
+        const idx = arr.indexOf(el);
+        if (idx < 0) {
+          arr.push(node);
+        } else if (where === 'beforebegin') {
+          arr.splice(idx, 0, node);
+        } else if (where === 'afterend') {
+          arr.splice(idx + 1, 0, node);
+        }
+        node.parentNode = el.parentNode;
+        node.parentElement = el.parentElement;
+        return node;
+      },
+      matches(sel) {
+        if (!sel) return false;
+        if (sel === '[data-ws-tab]') return attrs.has('data-ws-tab');
+        if (sel === '[data-ws-tab-close]') return attrs.has('data-ws-tab-close');
+        if (sel.includes('[data-ws-tab-close]') && attrs.has('data-ws-tab-close')) return true;
+        if (sel.includes('.mdv-term-tab-input') && classes.has('mdv-term-tab-input')) return true;
+        return false;
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches?.(sel)) return cur;
+          cur = cur.parentElement || null;
+        }
+        return null;
+      },
+      querySelector(sel) {
+        if (sel === '.mdv-terminal-wrap') {
+          if (!el._wrapEl) {
+            el._wrapEl = makeMockEl('div');
+            el.appendChild(el._wrapEl);
+          }
+          return el._wrapEl;
+        }
+        if (sel === '.mdv-terminal-mount') {
+          if (!el._mountEl) {
+            el._mountEl = makeMockEl('div');
+            (el._wrapEl || el).appendChild(el._mountEl);
+          }
+          return el._mountEl;
+        }
+        if (sel === '.mdv-fast-canvas') {
+          return el._fastCanvasEl || null;
+        }
+        return makeMockEl('div');
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-ws-tab]') {
+          return children.filter((c) => c.hasAttribute?.('data-ws-tab'));
+        }
+        return [];
+      },
+      getBoundingClientRect() { return rect; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatch(type, ev = {}) {
+        const list = [...(listeners.get(type) || [])];
+        for (const fn of list) {
+          fn(ev);
+        }
+      },
+      scrollIntoView() {},
+      setPointerCapture() {},
+      hasPointerCapture() { return false; },
+      releasePointerCapture() {},
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentNode || null;
+        }
+        return false;
+      }
+    };
+    return el;
+  }
+
+  const els = new Map();
+  const getEl = (id) => {
+    if (!els.has(id)) els.set(id, makeMockEl('div', id));
+    return els.get(id);
+  };
+
+  // Make `#mdv-term-tabs` parse rendered `[data-ws-tab="..."]` tabs into real child mock elements for drag-and-drop!
+  const termTabsMock = getEl('mdv-term-tabs');
+  let tabsHtml = '';
+  Object.defineProperty(termTabsMock, 'innerHTML', {
+    get() { return tabsHtml; },
+    set(v) {
+      tabsHtml = String(v || '');
+      termTabsMock.children.length = 0;
+      const re = /data-ws-tab="([^"]+)"/g;
+      let m;
+      let idx = 0;
+      while ((m = re.exec(tabsHtml)) !== null) {
+        const tabChild = makeMockEl('div');
+        tabChild.setAttribute('data-ws-tab', m[1]);
+        tabChild._setRect({
+          left: idx * 120,
+          right: (idx + 1) * 120,
+          top: 0,
+          bottom: 30,
+          width: 120,
+          height: 30
+        });
+        termTabsMock.appendChild(tabChild);
+        idx++;
+      }
+    }
+  });
+
+  const createdTerms = [];
+  const createdSockets = [];
+  const savedSnapshots = [];
+  const copiedTexts = [];
+  const pendingTimers = [];
+  let browserPickerFetches = 0;
+  let timerSeq = 1;
+  let activeEventSource = null;
+
+  const winListeners = new Map();
+  const docObj = {
+    title: 'mdv',
+    visibilityState: 'visible',
+    activeElement: null,
+    fullscreenElement: null,
+    documentElement: makeMockEl('html'),
+    head: makeMockEl('head'),
+    body: makeMockEl('body'),
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeMockEl(tag); },
+    createDocumentFragment() { return makeMockEl('fragment'); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    execCommand() { return true; },
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  class MockTerm {
+    constructor(opts = {}) {
+      this.options = { ...opts };
+      this.linkHandler = opts.linkHandler || null;
+      this.linkProviders = [];
+      this.keyHandler = null;
+      this.textarea = makeMockEl('textarea');
+      this.element = null;
+      this.cols = 90;
+      this.rows = 26;
+      this._selection = '';
+      this._dataListeners = [];
+      this.pastedTexts = [];
+      this.resetCalls = 0;
+      this.scrollToLineCalls = [];
+      this.scrollToBottomCalls = 0;
+      this.viewportSyncCalls = 0;
+      this.unicode = { activeVersion: '11' };
+      this._core = {
+        viewport: {
+          _sync: () => { this.viewportSyncCalls++; }
+        },
+        _linkifier2: { _mouseDownLink: { dummy: true } }
+      };
+      this.buffer = {
+        active: {
+          type: 'normal',
+          ydisp: 42,
+          ybase: 100,
+          viewportY: 42,
+          baseY: 100,
+          cursorY: 5,
+          cursorX: 0,
+          length: 126,
+          getLine: () => ({
+            isWrapped: false,
+            length: 40,
+            translateToString: () => 'Visita https://example.com/test ahora'
+          })
+        }
+      };
+      createdTerms.push(this);
+    }
+    loadAddon() {}
+    open(mount) {
+      this.element = makeMockEl('div');
+      mount?.appendChild?.(this.element);
+    }
+    focus() {}
+    blur() {}
+    write(_d, cb) { if (typeof cb === 'function') cb(); }
+    clear() {}
+    reset() { this.resetCalls++; }
+    refresh() {}
+    resize(c, r) { this.cols = c; this.rows = r; }
+    hasSelection() { return this._selection.length > 0; }
+    getSelection() { return this._selection; }
+    clearSelection() { this._selection = ''; }
+    select() {}
+    selectAll() {}
+    scrollLines() {}
+    scrollToBottom() {
+      this.scrollToBottomCalls++;
+      this.buffer.active.ydisp = this.buffer.active.ybase;
+    }
+    scrollToLine(line) {
+      this.scrollToLineCalls.push(line);
+      this.buffer.active.ydisp = line;
+    }
+    registerLinkProvider(p) {
+      this.linkProviders.push(p);
+      return { dispose() {} };
+    }
+    paste(txt) {
+      this.pastedTexts.push(txt);
+      for (const fn of this._dataListeners) fn(txt);
+    }
+    attachCustomKeyEventHandler(fn) { this.keyHandler = fn; }
+    onData(fn) {
+      this._dataListeners.push(fn);
+      return { dispose() {} };
+    }
+    onResize() { return { dispose() {} }; }
+    onTitleChange() { return { dispose() {} }; }
+    onScroll() { return { dispose() {} }; }
+    onSelectionChange() { return { dispose() {} }; }
+    registerDecoration() { return { onRender() {}, dispose() {} }; }
+    dispose() {}
+  }
+
+  class MockFit {
+    fit() {}
+    proposeDimensions() { return { cols: 90, rows: 26 }; }
+  }
+
+  class MockWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      createdSockets.push(this);
+    }
+    send(payload) { this.sent.push(payload); }
+    close() { this.readyState = 3; }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  MockWS.OPEN = 1;
+  MockWS.CONNECTING = 0;
+  MockWS.CLOSING = 2;
+  MockWS.CLOSED = 3;
+
+  const initCfg = {
+    appVersion: '2.11.6',
+    platform: 'windows',
+    workspaceDir: 'C:\\Users\\dev\\HomeRepo',
+    workspaceName: 'HomeRepo',
+    localLaunchDir: 'C:\\Users\\dev\\CliWorktree',
+    startupOpenDir: 'C:\\Users\\dev\\CliWorktree',
+    startupNewTab: false,
+    cleanMode: false,
+    pendingOpenTabs: [],
+    dirMode: true,
+    defaultTheme: 'tokyo',
+    defaultZoom: 100,
+    defaultUiScale: 100,
+    defaultFontPt: 11,
+    defaultTermFont: 'iosevka',
+    defaultMusicWidget: false,
+    defaultMiniBrowser: false,
+    maximized: true,
+    wsl: {
+      available: true,
+      distros: [
+        { name: 'Ubuntu', isDefault: true, version: 2 },
+        { name: 'Debian', isDefault: false, version: 2 }
+      ],
+      selectedDistro: 'Ubuntu',
+      effectiveDistro: 'Ubuntu',
+      currentHostDistro: ''
+    },
+    savedWorkspaceState: {
+      version: 3,
+      activeTabId: 'tab-1',
+      tabs: [
+        {
+          id: 'tab-1',
+          title: 'Principal',
+          customTitle: true,
+          focusedTermPaneId: 'term-1',
+          termTree: {
+            type: 'pane',
+            kind: 'terminal',
+            id: 'term-1',
+            cwd: 'C:\\Users\\dev\\HomeRepo',
+            wslDistro: 'Debian',
+            claudeActive: false
+          }
+        },
+        {
+          id: 'tab-2',
+          title: 'Secundaria',
+          customTitle: true,
+          focusedTermPaneId: 'term-2',
+          termTree: {
+            type: 'pane',
+            kind: 'terminal',
+            id: 'term-2',
+            cwd: 'C:\\Users\\dev\\SecondRepo',
+            wslDistro: 'Ubuntu',
+            claudeActive: false
+          }
+        }
+      ],
+      hiddenTerms: []
+    },
+    livePtySessions: [],
+    clickup: { connected: false },
+    google: { connected: false },
+    github: { connected: false }
+  };
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Promise,
+    Map,
+    Set,
+    WeakMap,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    Uint8Array,
+    ArrayBuffer,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+     __MDV_INITIAL__: initCfg,
+    document: docObj,
+    localStorage: {
+      getItem() { return null; },
+      setItem() {},
+      removeItem() {}
+    },
+    navigator: {
+      platform: 'Win32',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      clipboard: {
+        async writeText(t) { copiedTexts.push(t); },
+        async readText() { return 'fast-clip'; }
+      },
+      sendBeacon(_url, body) {
+        try { savedSnapshots.push(JSON.parse(body)); } catch {}
+        return true;
+      }
+    },
+    location: { protocol: 'http:', host: '127.0.0.1:43210', origin: 'http://127.0.0.1:43210', search: '' },
+    history: { pushState() {}, replaceState() {} },
+    performance: { now: () => Date.now() },
+    devicePixelRatio: 1,
+    innerWidth: 1440,
+    innerHeight: 900,
+    getSelection() { return { toString: () => '', removeAllRanges() {} }; },
+    matchMedia() { return { matches: false, addEventListener() {}, removeEventListener() {} }; },
+    requestAnimationFrame(cb) { cb(0); return 1; },
+    cancelAnimationFrame() {},
+    setTimeout(cb, ms = 0) {
+      const id = timerSeq++;
+      pendingTimers.push({ id, cb, ms, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const rec = pendingTimers.find((t) => t.id === id);
+      if (rec) rec.cleared = true;
+    },
+    setInterval() { return 1; },
+    clearInterval() {},
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    WebSocket: MockWS,
+    EventSource: class {
+      constructor() {
+        this._ev = new Map();
+        activeEventSource = this;
+      }
+      addEventListener(type, fn) { this._ev.set(type, fn); }
+      emit(type, payload) { this._ev.get(type)?.({ data: JSON.stringify(payload) }); }
+      close() {}
+    },
+    Terminal: MockTerm,
+    FitAddon: { FitAddon: MockFit },
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.startsWith('/api/browsers')) {
+        browserPickerFetches++;
+        return { ok: true, status: 200, json: async () => ({ ok: true, browsers: [] }) };
+      }
+      if (u === '/api/workspace-state' && opts.method === 'POST') {
+        try { savedSnapshots.push(JSON.parse(opts.body)); } catch {}
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, items: [], updatesAvailable: false }) };
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+    dispatchWindow(type, ev = {}) {
+      for (const fn of [...(winListeners.get(type) || [])]) {
+        fn(ev);
+      }
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const vm = require('node:vm');
+  vm.runInNewContext(src, sandbox, { filename: 'assets/app.js' });
+
+  // 1) Restored `tab-1` & `tab-2`, AND `startupOpenDir` opened `tab-3` in `C:\Users\dev\CliWorktree`
+  //    WITHOUT modifying Home (`initCfg.workspaceDir`)!
+  assert.strictEqual(initCfg.workspaceDir, 'C:\\Users\\dev\\HomeRepo');
+  assert.strictEqual(termTabsMock.children.length, 3, 'Expected 2 restored tabs + 1 external CLI tab');
+  const wsTab3 = createdSockets.find((s) => s.url.includes('session_id=term-3'));
+  assert.ok(wsTab3, 'Expected term-3 socket for external CLI tab');
+  assert.strictEqual(new URL(wsTab3.url).searchParams.get('cwd'), 'C:\\Users\\dev\\CliWorktree');
+
+  // 2) Clicking `+` (`#mdv-term-tab-add`) MUST open in saved Home (`C:\Users\dev\HomeRepo`) with Home's default WSL (`Ubuntu`),
+  //    NOT `CliWorktree` and NOT `tab-1`'s `Debian`!
+  getEl('mdv-term-tab-add').dispatch('click', {
+    preventDefault() {},
+    stopPropagation() {}
+  });
+  assert.strictEqual(termTabsMock.children.length, 4);
+  const wsTab4 = createdSockets[createdSockets.length - 1];
+  assert.strictEqual(
+    new URL(wsTab4.url).searchParams.get('cwd'),
+    'C:\\Users\\dev\\HomeRepo',
+    'New `+` tab must always open in Home'
+  );
+  assert.strictEqual(
+    new URL(wsTab4.url).searchParams.get('wsl_distro'),
+    'Ubuntu',
+    'New `+` tab must use Home WSL distro rather than inheriting another pane distro'
+  );
+
+  // 3) Receiving SSE `open_tab` (from `mdv --new-tab` run by an AI inside `/home/dev/ai-worktree`) opens a new tab in that worktree!
+  assert.ok(activeEventSource, 'Expected EventSource connection to /events');
+  activeEventSource.emit('reload', {
+    reason: 'open_tab',
+    cwd: '/home/dev/ai-worktree',
+    wslDistro: 'Ubuntu'
+  });
+  assert.strictEqual(termTabsMock.children.length, 5);
+  const wsTab5 = createdSockets[createdSockets.length - 1];
+  assert.strictEqual(new URL(wsTab5.url).searchParams.get('cwd'), '/home/dev/ai-worktree');
+  assert.strictEqual(new URL(wsTab5.url).searchParams.get('wsl_distro'), 'Ubuntu');
+  assert.strictEqual(initCfg.workspaceDir, 'C:\\Users\\dev\\HomeRepo', 'Home must remain untouched after --new-tab');
+
+  // 4) Drag-and-drop tab reordering: drag the 5th tab (`tab-5`, x=480..600) left past `tab-2` (x=120..240) to index 1!
+  const tab5El = termTabsMock.children[4];
+  const tab5Id = tab5El.getAttribute('data-ws-tab');
+  termTabsMock.dispatch('pointerdown', {
+    button: 0,
+    pointerId: 7,
+    clientX: 520,
+    target: tab5El,
+    preventDefault() {},
+    stopPropagation() {}
+  });
+  sandbox.dispatchWindow('pointermove', {
+    pointerId: 7,
+    clientX: 150,
+    preventDefault() {}
+  });
+  sandbox.dispatchWindow('pointerup', {
+    pointerId: 7,
+    clientX: 150
+  });
+  for (const t of [...pendingTimers]) {
+    if (!t.cleared && t.ms === 0) {
+      t.cleared = true;
+      t.cb();
+    }
+  }
+  const orderedIds = termTabsMock.children.map((c) => c.getAttribute('data-ws-tab'));
+  assert.strictEqual(orderedIds[1], tab5Id, `Expected dragged tab ${tab5Id} at index 1, got ${orderedIds.join(',')}`);
+
+  // 5) Smart `Ctrl+C`: copies when terminal has selection (returning `false` so `\x03` is NOT sent),
+  //    and returns `true` (sending `\x03` cancel) ONLY when nothing is selected!
+  const activeTerm = createdTerms[createdTerms.length - 1];
+  activeTerm._selection = 'texto-seleccionado-en-terminal';
+  let ctrlCPrevented = false;
+  const keepForXtermWhenSelected = activeTerm.keyHandler({
+    type: 'keydown',
+    ctrlKey: true,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    code: 'KeyC',
+    key: 'c',
+    preventDefault() { ctrlCPrevented = true; },
+    stopPropagation() {}
+  });
+  assert.strictEqual(keepForXtermWhenSelected, false, 'Ctrl+C with active selection must NOT pass \\x03 to xterm');
+  assert.strictEqual(ctrlCPrevented, true);
+  assert.strictEqual(copiedTexts[copiedTexts.length - 1], 'texto-seleccionado-en-terminal');
+  assert.strictEqual(activeTerm.hasSelection(), false, 'Selection clears after Ctrl+C copy');
+
+  // Release KeyC, then press Ctrl+C again with NO selection -> must return `true` so xterm sends `\x03` cancel!
+  activeTerm.keyHandler({
+    type: 'keyup',
+    ctrlKey: true,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    code: 'KeyC',
+    key: 'c'
+  });
+  const passCancelWhenUnselected = activeTerm.keyHandler({
+    type: 'keydown',
+    ctrlKey: true,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    code: 'KeyC',
+    key: 'c',
+    preventDefault() {},
+    stopPropagation() {}
+  });
+  assert.strictEqual(passCancelWhenUnselected, true, 'Ctrl+C with no selection must pass through to xterm as \\x03 cancel');
+
+  // 6) Link selection & right-click copy over link:
+  //    - Selecting a link and right-clicking copies the link and clears `_linkifier2._mouseDownLink`
+  //    - Left-clicking when a link was selected on `mousedown` does NOT open browser picker even after xterm clears selection!
+  const activePaneSection = docObj.getElementById('mdv-term-zone').children[0];
+  const activeWrap = activePaneSection.querySelector('.mdv-terminal-wrap');
+  activeTerm._selection = 'https://example.com/test';
+  activeWrap.dispatch('pointerdown', {
+    button: 2,
+    clientX: 40,
+    clientY: 20,
+    preventDefault() {},
+    stopPropagation() {}
+  });
+  // Simulate xterm having cleared selection if it ever ran, then fire `contextmenu`:
+  activeTerm._selection = '';
+  for (const fn of activeWrap._listeners.get('contextmenu') || []) {
+    await fn({ preventDefault() {}, stopPropagation() {} });
+  }
+  assert.strictEqual(
+    copiedTexts[copiedTexts.length - 1],
+    'https://example.com/test',
+    'Right-clicking a selected link must copy the link URL'
+  );
+  assert.strictEqual(activeTerm._core._linkifier2._mouseDownLink, undefined);
+
+  // Simulate left-clicking while a link is selected (user clicking to clear selection): must NOT activate link!
+  let providedLinks = [];
+  activeTerm.linkProviders[0].provideLinks(1, (res) => { providedLinks = res || []; });
+  assert.strictEqual(providedLinks.length, 1);
+  activeTerm._selection = 'https://example.com/test';
+  activeWrap.dispatch('pointerdown', {
+    button: 0,
+    detail: 1,
+    clientX: 40,
+    clientY: 20
+  });
+  // xterm clears selection on mousedown before mouseup triggers link `activate`:
+  activeTerm._selection = '';
+  providedLinks[0].activate({ button: 0, detail: 1, ctrlKey: false, metaKey: false });
+  for (const t of [...pendingTimers]) {
+    if (!t.cleared && t.ms <= 250) {
+      t.cleared = true;
+      t.cb();
+    }
+  }
+  assert.strictEqual(
+    browserPickerFetches,
+    0,
+    'Clicking to clear a selected link must NOT open browser picker'
+  );
+
+  // Whereas Ctrl+Click when nothing is selected opens the link immediately!
+  activeWrap.dispatch('pointerdown', {
+    button: 0,
+    detail: 1,
+    clientX: 40,
+    clientY: 20
+  });
+  providedLinks[0].activate({ button: 0, detail: 1, ctrlKey: true, metaKey: false });
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(
+    browserPickerFetches,
+    1,
+    'Ctrl+Click on an unselected link must open browser picker immediately'
+  );
+  // Close browser picker via backdrop click so keystrokes continue reaching the terminal
+  const bpEl = docObj.body.children.find((c) => c.id === 'mdv-browser-picker');
+  bpEl?.dispatch?.('click', { target: bpEl, preventDefault() {}, stopPropagation() {} });
+
+  // 7) Fast native `paste` event on `.mdv-terminal-wrap` delivers text immediately (~0.1ms) without slow external shell spawn
+  wsTab5.onmessage?.({
+    data: JSON.stringify({
+      type: 'ready',
+      shellReady: true,
+      hasReplay: false,
+      claudeState: 'none',
+      claudeActive: false,
+      cwd: '/home/dev/ai-worktree'
+    })
+  });
+  activeTerm.keyHandler({
+    type: 'keydown',
+    ctrlKey: true,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    code: 'KeyV',
+    key: 'v',
+    preventDefault() {},
+    stopPropagation() {}
+  });
+  activeWrap.dispatch('paste', {
+    clipboardData: {
+      getData(mime) { return mime === 'text/plain' ? 'pegado-instantaneo' : ''; }
+    },
+    preventDefault() {},
+    stopPropagation() {}
+  });
+  const sentStr5 = wsTab5.sent
+    .filter((p) => p instanceof Uint8Array || ArrayBuffer.isView(p))
+    .map((p) => new TextDecoder().decode(p))
+    .join('');
+  assert.ok(
+    sentStr5.includes('pegado-instantaneo'),
+    `Expected instant native paste bytes on WebSocket, got ${JSON.stringify(sentStr5)}`
+  );
+
+  // 8) Switching tabs preserves scrollback line (`ydisp = 42` < `ybase = 100`) and syncs viewport without `term.reset()`!
+  activeTerm.buffer.active.ydisp = 42;
+  activeTerm.buffer.active.ybase = 100;
+  const tab1El = termTabsMock.children[0];
+  termTabsMock.dispatch('click', {
+    target: tab1El,
+    preventDefault() {},
+    stopPropagation() {}
+  });
+  // Simulate DOM detach resetting ydisp to 0 while parked in `#mdv-term-park`:
+  activeTerm.buffer.active.ydisp = 0;
+  // Switch back to `tab5El`:
+  const tab5ElNow = termTabsMock.children.find((c) => c.getAttribute('data-ws-tab') === tab5Id);
+  termTabsMock.dispatch('click', {
+    target: tab5ElNow,
+    preventDefault() {},
+    stopPropagation() {}
+  });
+  assert.strictEqual(activeTerm.resetCalls, 0, 'Switching tabs must NOT reset terminal');
+  assert.strictEqual(activeTerm.buffer.active.ydisp, 42, 'Switching tabs must preserve user scrollback position');
+  assert.ok(activeTerm.viewportSyncCalls > 0, 'Switching tabs must sync xterm viewport');
 });

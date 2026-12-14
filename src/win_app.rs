@@ -6,6 +6,7 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::PathBuf,
     process::{Command, Stdio},
+    time::Instant,
 };
 use tao::{
     dpi::LogicalSize,
@@ -14,6 +15,8 @@ use tao::{
     platform::windows::WindowBuilderExtWindows,
     window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder},
 };
+use webview2_com::{take_pwstr, Microsoft::Web::WebView2::Win32::*, ProcessFailedEventHandler};
+use windows_core::{Interface, PWSTR};
 use wry::{
     http::Request, MemoryUsageLevel, NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView,
     WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
@@ -121,8 +124,147 @@ enum UserEvent {
         url: Option<String>,
         title: Option<String>,
     },
+    RecoverCrashedWebView {
+        is_mini: bool,
+    },
+    RecoverGpuCanvas,
     CloseWindow,
     ForceClose,
+}
+
+fn format_webview2_failed_kind(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> &'static str {
+    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+        "BROWSER_PROCESS_EXITED"
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+        "RENDER_PROCESS_EXITED"
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE {
+        "RENDER_PROCESS_UNRESPONSIVE"
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED {
+        "FRAME_RENDER_PROCESS_EXITED"
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED {
+        "UTILITY_PROCESS_EXITED"
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED {
+        "SANDBOX_HELPER_PROCESS_EXITED"
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED {
+        "GPU_PROCESS_EXITED"
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED {
+        "PPAPI_PLUGIN_PROCESS_EXITED"
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED {
+        "PPAPI_BROKER_PROCESS_EXITED"
+    } else {
+        "UNKNOWN_PROCESS_EXITED"
+    }
+}
+
+fn format_webview2_failed_reason(reason: COREWEBVIEW2_PROCESS_FAILED_REASON) -> &'static str {
+    if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED {
+        "UNEXPECTED"
+    } else if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE {
+        "UNRESPONSIVE"
+    } else if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED {
+        "TERMINATED"
+    } else if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED {
+        "CRASHED"
+    } else if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_LAUNCH_FAILED {
+        "LAUNCH_FAILED"
+    } else if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY {
+        "OUT_OF_MEMORY"
+    } else if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_PROFILE_DELETED {
+        "PROFILE_DELETED"
+    } else {
+        "UNKNOWN"
+    }
+}
+
+fn attach_webview2_process_failed_logger(
+    wv: &WebView,
+    webview_role: &'static str,
+    is_mini: bool,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    let core_wv = wv.webview();
+    let mut token: i64 = 0;
+    let _ = unsafe {
+        core_wv.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args_opt| {
+                let Some(args) = args_opt else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                let _ = args.ProcessFailedKind(&mut kind);
+                let kind_name = format_webview2_failed_kind(kind);
+
+                let mut reason_name = "UNAVAILABLE";
+                let mut reason_raw: i32 = -1;
+                let mut exit_code: i32 = 0;
+                let mut process_desc = String::new();
+                let mut failure_module = String::new();
+
+                if let Ok(args2) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                    let mut reason = COREWEBVIEW2_PROCESS_FAILED_REASON::default();
+                    if args2.Reason(&mut reason).is_ok() {
+                        reason_name = format_webview2_failed_reason(reason);
+                        reason_raw = reason.0;
+                    }
+                    let _ = args2.ExitCode(&mut exit_code);
+                    let mut desc_pw = PWSTR::null();
+                    if args2.ProcessDescription(&mut desc_pw).is_ok() && !desc_pw.is_null() {
+                        process_desc = take_pwstr(desc_pw);
+                    }
+                }
+                if let Ok(args3) = args.cast::<ICoreWebView2ProcessFailedEventArgs3>() {
+                    let mut mod_pw = PWSTR::null();
+                    if args3.FailureSourceModulePath(&mut mod_pw).is_ok() && !mod_pw.is_null() {
+                        failure_module = take_pwstr(mod_pw);
+                    }
+                }
+
+                let exit_hex = format!("0x{:08X}", exit_code as u32);
+                let severity = if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                {
+                    "CRITICAL"
+                } else {
+                    "ERROR"
+                };
+                let msg = format!(
+                    "WebView2 [{}] ProcessFailed: kind={} reason={} exit={} ({})",
+                    webview_role, kind_name, reason_name, exit_hex, exit_code
+                );
+                crate::error_log::log_entry(
+                    severity,
+                    "WEBVIEW2_PROCESS_FAILED",
+                    "native-win",
+                    &msg,
+                    Some(serde_json::json!({
+                        "webview": webview_role,
+                        "kind": kind_name,
+                        "kindCode": kind.0,
+                        "reason": reason_name,
+                        "reasonCode": reason_raw,
+                        "exitCode": exit_code,
+                        "exitCodeHex": exit_hex,
+                        "processDescription": process_desc,
+                        "failureSourceModulePath": failure_module,
+                    })),
+                );
+
+                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+                {
+                    let _ = proxy.send_event(UserEvent::RecoverCrashedWebView { is_mini });
+                } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED {
+                    let gpu_proxy = proxy.clone();
+                    let _ = std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(220));
+                        let _ = gpu_proxy.send_event(UserEvent::RecoverGpuCanvas);
+                    });
+                }
+                Ok(())
+            })),
+            &mut token,
+        )
+    };
 }
 
 fn load_window_icon() -> Option<Icon> {
@@ -215,6 +357,8 @@ fn try_build_mini_webview(
                             url: Some(u.to_string()),
                             title: None,
                         });
+                    } else if let Some(err_json) = m.strip_prefix("errlog:") {
+                        crate::error_log::log_ipc_payload("native-win-mini", err_json);
                     }
                 }
             }
@@ -343,7 +487,9 @@ fn try_build_webview(
                 let _ = proxy.send_event(UserEvent::ForceClose);
             }
             _ => {
-                if let Some(rest) = msg.strip_prefix("title:") {
+                if let Some(rest) = msg.strip_prefix("errlog:") {
+                    crate::error_log::log_ipc_payload("native-win", rest);
+                } else if let Some(rest) = msg.strip_prefix("title:") {
                     let _ = proxy.send_event(UserEvent::SetTitle(rest.to_string()));
                 } else if let Some(fs_val) = msg.strip_prefix("fullscreen:") {
                     let on = fs_val.trim() == "1" || fs_val.trim().eq_ignore_ascii_case("true");
@@ -424,6 +570,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
     let close_proxy = proxy.clone();
     let mini_proxy = proxy.clone();
 
+    let crash_proxy = proxy.clone();
     let webview = match try_build_webview(
         &window,
         webview2_data_dir(),
@@ -431,12 +578,24 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
         &init_script,
         proxy.clone(),
     )
-    .or_else(|_| {
+    .or_else(|e1| {
+        crate::error_log::log_warn(
+            "WEBVIEW2_INIT_RETRY",
+            "native-win",
+            &format!("Primary WebView2 profile init failed, retrying temp dir: {}", e1),
+            None,
+        );
         let fallback_dir = std::env::temp_dir().join(format!("mdv-wv2-{}", std::process::id()));
         try_build_webview(&window, Some(fallback_dir), &target_url, &init_script, proxy)
     }) {
         Ok(wv) => wv,
-        Err(_) => {
+        Err(e2) => {
+            crate::error_log::log_error(
+                "WEBVIEW2_INIT_FAILED",
+                "native-win",
+                &format!("WebView2 unavailable, falling back to browser --app: {}", e2),
+                None,
+            );
             // Microsoft Edge WebView2 Runtime missing or unavailable: fall back cleanly to Chromium/Edge --app
             window.set_visible(false);
             drop(window);
@@ -444,6 +603,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
             std::process::exit(0);
         }
     };
+    attach_webview2_process_failed_logger(&webview, "main", false, crash_proxy);
 
     window.set_visible(true);
     window.set_focus();
@@ -462,6 +622,7 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
     let mut last_max = window.is_maximized();
     let mut was_minimized = window.is_minimized();
     let mut closing_in_progress = false;
+    let mut crash_reload_times: Vec<Instant> = Vec::new();
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -636,7 +797,13 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                                 cinema,
                                 mini_proxy.clone(),
                             )
-                            .or_else(|_| {
+                            .or_else(|e1| {
+                                crate::error_log::log_warn(
+                                    "MINI_WEBVIEW2_INIT_RETRY",
+                                    "native-win",
+                                    &format!("Mini WebView2 shared-env init failed, retrying dedicated WebContext: {}", e1),
+                                    None,
+                                );
                                 let fb = std::env::temp_dir()
                                     .join(format!("mdv-wv2-mini-fb-{}", std::process::id()));
                                 let _ = std::fs::create_dir_all(&fb);
@@ -652,11 +819,27 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                                     mini_proxy.clone(),
                                 )
                             });
-                            if let Ok(mwv) = built {
-                                if mini_bounds.parked {
-                                    let _ = mwv.set_memory_usage_level(MemoryUsageLevel::Low);
+                            match built {
+                                Ok(mwv) => {
+                                    attach_webview2_process_failed_logger(
+                                        &mwv,
+                                        "mini-browser",
+                                        true,
+                                        mini_proxy.clone(),
+                                    );
+                                    if mini_bounds.parked {
+                                        let _ = mwv.set_memory_usage_level(MemoryUsageLevel::Low);
+                                    }
+                                    mini_webview_opt = Some(mwv);
                                 }
-                                mini_webview_opt = Some(mwv);
+                                Err(e2) => {
+                                    crate::error_log::log_error(
+                                        "MINI_WEBVIEW2_INIT_FAILED",
+                                        "native-win",
+                                        &format!("Failed to initialize Mini Browser WebView2: {}", e2),
+                                        None,
+                                    );
+                                }
                             }
                         }
                     }
@@ -747,6 +930,41 @@ window.__MDV_WIN_MAXIMIZED__ = {max_bool};
                             payload
                         );
                         let _ = wv.evaluate_script(&js);
+                    }
+                }
+                UserEvent::RecoverCrashedWebView { is_mini } => {
+                    let now = Instant::now();
+                    crash_reload_times
+                        .retain(|t| now.duration_since(*t) < std::time::Duration::from_secs(25));
+                    if crash_reload_times.len() < 3 {
+                        crash_reload_times.push(now);
+                        if is_mini {
+                            if let Some(ref mwv) = mini_webview_opt {
+                                let _ = mwv.reload();
+                            }
+                        } else if let Some(ref wv) = webview_opt {
+                            crate::error_log::log_warn(
+                                "WEBVIEW2_AUTO_RELOAD",
+                                "native-win",
+                                "Auto-reloading main WebView2 after renderer crash to recover live PTY sessions",
+                                None,
+                            );
+                            let _ = wv.reload();
+                        }
+                    } else {
+                        crate::error_log::log_error(
+                            "WEBVIEW2_RELOAD_THROTTLED",
+                            "native-win",
+                            "Skipped WebView2 auto-reload because >=3 crashes occurred within 25s",
+                            Some(serde_json::json!({ "isMini": is_mini })),
+                        );
+                    }
+                }
+                UserEvent::RecoverGpuCanvas => {
+                    if let Some(ref wv) = webview_opt {
+                        let _ = wv.evaluate_script(
+                            "if (window.__mdvRecoverAfterGpuReset) { window.__mdvRecoverAfterGpuReset(); } else if (window.__mdvOnNativeWindowRestore) { window.__mdvOnNativeWindowRestore(true); }",
+                        );
                     }
                 }
                 UserEvent::CloseWindow | UserEvent::ForceClose => {}

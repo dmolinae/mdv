@@ -1,6 +1,6 @@
 [package]
 name = "mdv"
-version = "2.11.5"
+version = "2.11.6"
 edition = "2021"
 authors = ["Daniel Molina <dmolinae@outlook.com>"]
 description = "Modern Markdown & Terminal workspace viewer for Windows, macOS, and WSL2/Linux"
@@ -35,6 +35,10 @@ urlencoding = "2.1"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tao = "0.38"
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

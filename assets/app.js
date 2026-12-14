@@ -131,6 +131,8 @@
   const btnToggleMiniBrowser = document.getElementById('mdv-toggle-mini-browser');
   const miniBrowserPillEl = document.getElementById('mdv-mini-browser-pill');
   const btnSearch = document.getElementById('mdv-open-search');
+  const btnErrorLogs = document.getElementById('mdv-open-error-logs');
+  const errorLogsPillEl = document.getElementById('mdv-error-logs-pill');
   const btnHelp = document.getElementById('mdv-open-help');
   const btnCheckUpdates = document.getElementById('mdv-check-updates');
   const checkUpdatesLabelEl = document.getElementById('mdv-check-updates-label');
@@ -186,6 +188,160 @@
       window.chrome.webview.postMessage(msg);
     }
   }
+
+  let knownErrorLogCount = 0;
+  function updateErrorLogsBadgeUi(nextCount) {
+    const n = Math.max(0, Number(nextCount) || 0);
+    knownErrorLogCount = n;
+    if (!errorLogsPillEl) return;
+    if (n > 0) {
+      errorLogsPillEl.textContent = n > 99 ? '99+' : String(n);
+      errorLogsPillEl.classList.add('is-has-errors');
+    } else {
+      errorLogsPillEl.textContent = 'Logs';
+      errorLogsPillEl.classList.remove('is-has-errors');
+    }
+  }
+
+  const clientErrDedupMap = new Map();
+  let clientErrBurstWindowStart = 0;
+  let clientErrBurstCount = 0;
+
+  function collectClientErrorDiagnostics() {
+    const diag = {
+      dpr: window.devicePixelRatio || 1,
+      visibility: document.visibilityState || 'unknown',
+      host: isNativeWinHost ? 'native-win' : isNativeMacHost ? 'native-mac' : 'browser'
+    };
+    try {
+      const mem = window.performance?.memory;
+      if (mem && typeof mem.usedJSHeapSize === 'number') {
+        diag.jsHeapMB = {
+          used: Math.round(mem.usedJSHeapSize / 1048576),
+          total: Math.round((mem.totalJSHeapSize || 0) / 1048576),
+          limit: Math.round((mem.jsHeapSizeLimit || 0) / 1048576)
+        };
+      }
+    } catch {}
+    try {
+      if (typeof termPanes !== 'undefined' && termPanes instanceof Map) {
+        diag.totalTermPanes = termPanes.size;
+        let vis = 0;
+        for (const p of termPanes.values()) {
+          if (typeof isPaneEffectivelyHidden === 'function' && !isPaneEffectivelyHidden(p)) {
+            vis++;
+          }
+        }
+        diag.visibleTermPanes = vis;
+      }
+      if (typeof workspaceTabs !== 'undefined' && Array.isArray(workspaceTabs)) {
+        diag.workspaceTabs = workspaceTabs.length;
+      }
+      const mbEl = document.getElementById('mdv-mini-browser');
+      if (mbEl) {
+        diag.miniBrowserOpen = !mbEl.hidden;
+      }
+    } catch {}
+    return diag;
+  }
+
+  function logClientError(category, message, details = {}, level = 'ERROR') {
+    try {
+      const now = Date.now();
+      if (now - clientErrBurstWindowStart > 30000) {
+        clientErrBurstWindowStart = now;
+        clientErrBurstCount = 0;
+      }
+      if (clientErrBurstCount >= 25) return;
+
+      const cleanCat = String(category || 'FRONTEND_ERROR').trim() || 'FRONTEND_ERROR';
+      const cleanMsg = String(message || 'Unknown frontend error').trim() || 'Unknown frontend error';
+      const dedupKey = `${cleanCat}|${cleanMsg.slice(0, 180)}`;
+      const prevAt = clientErrDedupMap.get(dedupKey) || 0;
+      if (now - prevAt < 5000) return;
+      if (clientErrDedupMap.size > 80) {
+        for (const [k, ts] of clientErrDedupMap.entries()) {
+          if (now - ts > 30000) clientErrDedupMap.delete(k);
+        }
+      }
+      clientErrDedupMap.set(dedupKey, now);
+      clientErrBurstCount++;
+
+      const eventId = `fe-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const payload = {
+        eventId,
+        level: String(level || 'ERROR').toUpperCase(),
+        category: cleanCat,
+        source: isNativeWinHost ? 'frontend-win' : isNativeMacHost ? 'frontend-mac' : 'frontend',
+        message: cleanMsg,
+        details: {
+          ...(details && typeof details === 'object' ? details : { value: String(details) }),
+          diag: collectClientErrorDiagnostics()
+        }
+      };
+      const rawJson = JSON.stringify(payload);
+      if (isNativeWinHost || isNativeMacHost) {
+        postNativeWin(`errlog:${rawJson}`);
+      }
+      if (typeof fetch === 'function') {
+        fetch('/api/error-log', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: rawJson,
+          keepalive: true
+        }).catch(() => {});
+      }
+      updateErrorLogsBadgeUi(knownErrorLogCount + 1);
+    } catch {}
+  }
+
+  window.__mdvLogClientError = logClientError;
+
+  window.addEventListener(
+    'error',
+    (ev) => {
+      try {
+        const target = ev?.target;
+        if (target && target !== window && (target.tagName || target.src || target.href)) {
+          const tag = String(target.tagName || 'ELEMENT').toUpperCase();
+          const url = String(target.src || target.href || '').slice(0, 300);
+          if (!url || url === 'about:blank') return;
+          logClientError(
+            'ASSET_LOAD_ERROR',
+            `Failed to load <${tag.toLowerCase()}> resource: ${url}`,
+            { tag, url },
+            'WARN'
+          );
+          return;
+        }
+        const err = ev?.error;
+        const msg = String(ev?.message || err?.message || 'Uncaught JS error');
+        if (msg.includes('ResizeObserver loop')) return;
+        logClientError('JS_UNCAUGHT_ERROR', msg, {
+          filename: ev?.filename || '',
+          lineno: ev?.lineno || 0,
+          colno: ev?.colno || 0,
+          stack: err?.stack ? String(err.stack).slice(0, 4000) : ''
+        });
+      } catch {}
+    },
+    true
+  );
+
+  window.addEventListener('unhandledrejection', (ev) => {
+    try {
+      const reason = ev?.reason;
+      if (reason?.name === 'AbortError') return;
+      const msg =
+        typeof reason === 'string'
+          ? reason
+          : String(reason?.message || reason || 'Unhandled Promise rejection');
+      logClientError('JS_UNHANDLED_REJECTION', msg, {
+        name: reason?.name || '',
+        stack: reason?.stack ? String(reason.stack).slice(0, 4000) : ''
+      });
+    } catch {}
+  });
 
   if (isNativeWinHost) {
     window.__MDV_NATIVE_WIN__ = true;
@@ -1225,7 +1381,7 @@
   }
 
   function flushWorkspaceStateBeacon() {
-    if (workspaceRestoring || workspaceStateFrozenForRestart) return;
+    if (workspaceRestoring || workspaceStateFrozenForRestart || initCfg.cleanMode) return;
     clearTimeout(saveWsTimer);
     saveWsTimer = null;
     try {
@@ -1244,7 +1400,7 @@
   }
 
   async function flushWorkspaceStateAsync(timeoutMs = 260) {
-    if (workspaceRestoring || workspaceStateFrozenForRestart) return;
+    if (workspaceRestoring || workspaceStateFrozenForRestart || initCfg.cleanMode) return;
     clearTimeout(saveWsTimer);
     saveWsTimer = null;
     try {
@@ -1287,7 +1443,7 @@
   };
 
   function scheduleSaveWorkspaceState() {
-    if (workspaceRestoring || workspaceStateFrozenForRestart) return;
+    if (workspaceRestoring || workspaceStateFrozenForRestart || initCfg.cleanMode) return;
     clearTimeout(saveWsTimer);
     saveWsTimer = setTimeout(() => {
       saveWsTimer = null;
@@ -3008,7 +3164,7 @@
   const TERMINAL_URL_RE =
     /(?:https?:\/\/[^\s<>"'`\x00-\x1f\x7f]+|(?<![a-zA-Z0-9._/-])(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{2,5}(?:\/[^\s<>"'`\x00-\x1f\x7f]*)?)/gi;
 
-  function registerTerminalLinkProvider(term) {
+  function registerTerminalLinkProvider(term, getPane) {
     if (!term || typeof term.registerLinkProvider !== 'function') return null;
     let workCell = null;
 
@@ -3120,9 +3276,15 @@
                 underline: true
               },
               activate(ev) {
+                const pane = getPane?.();
+                const run = () => openBrowserPicker(normalizedUrl);
+                if (pane?.handleTerminalLinkActivate) {
+                  pane.handleTerminalLinkActivate(ev, run);
+                  return;
+                }
                 if (term.hasSelection()) return;
                 if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
-                openBrowserPicker(normalizedUrl);
+                run();
               }
             });
           }
@@ -3186,9 +3348,15 @@
               },
               decorations: { pointerCursor: true, underline: true },
               activate(ev) {
+                const pane = getPane?.();
+                const run = () => openTerminalMdPath(raw, pane);
+                if (pane?.handleTerminalLinkActivate) {
+                  pane.handleTerminalLinkActivate(ev, run);
+                  return;
+                }
                 if (term.hasSelection()) return;
                 if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
-                openTerminalMdPath(raw, getPane?.());
+                run();
               }
             });
           }
@@ -3659,6 +3827,15 @@
       recoverAllTerminals({ afterWake: false, repaint: false, clearAtlas: false });
       scheduleLightweightVisibleRepaint();
     }
+  };
+  window.__mdvRecoverAfterGpuReset = () => {
+    window.__mdvLogClientError?.(
+      'WEBVIEW2_GPU_CANVAS_RECOVERY',
+      'Rebuilding visible terminal 2D canvases after GPU process reset',
+      {},
+      'WARN'
+    );
+    recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: true });
   };
 
   // Draggable Main Resizer between [Principal Terminal Zone] (Left) and [Side Tab Panel] (Right)
@@ -4950,11 +5127,86 @@
     }
   }
 
+  function extractWslDistroFromUncPath(p) {
+    const m = String(p || '')
+      .replace(/\//g, '\\')
+      .match(/^\\\\wsl(?:\.localhost|\$)\\([^\\]+)(?:\\|$)/i);
+    return m ? m[1] : '';
+  }
+
   function resolvePreferredCwd() {
     if (initCfg.workspaceDir && !parseInstaboxUri(initCfg.workspaceDir)) {
       return initCfg.workspaceDir;
     }
     return initCfg.localLaunchDir || '';
+  }
+
+  function resolveHomeSpawnSpec() {
+    const homeRaw = String(initCfg.workspaceDir || '').trim();
+    const parsedIbx = parseInstaboxUri(homeRaw);
+    if (parsedIbx) {
+      return {
+        cwd: homeRaw,
+        explicitCwd: true,
+        wslDistro: '',
+        dedicatedInstabox: true,
+        instabox: parsedIbx.boxName,
+        remoteCwd: parsedIbx.remotePath || '~'
+      };
+    }
+    const cwd = homeRaw || initCfg.localLaunchDir || '';
+    const uncDistro = extractWslDistroFromUncPath(cwd);
+    const wslDistro =
+      (uncDistro && (findInstalledWslDistro(uncDistro)?.name || uncDistro)) ||
+      resolveCurrentWslDistro() ||
+      '';
+    return {
+      cwd,
+      explicitCwd: Boolean(cwd),
+      wslDistro,
+      dedicatedInstabox: false,
+      instabox: null,
+      remoteCwd: ''
+    };
+  }
+
+  function resolveExternalSpawnSpec({
+    cwd = '',
+    wslDistro = '',
+    instabox = '',
+    remoteCwd = ''
+  } = {}) {
+    const rawDir = String(cwd || '').trim();
+    const parsedIbx = parseInstaboxUri(rawDir);
+    const effIbx = String(instabox || parsedIbx?.boxName || '').trim();
+    if (effIbx) {
+      const effRemote = String(remoteCwd || parsedIbx?.remotePath || '~').trim() || '~';
+      return {
+        cwd: rawDir || `instabox://${effIbx}/${effRemote.replace(/^\/+/, '')}`,
+        explicitCwd: true,
+        wslDistro: '',
+        dedicatedInstabox: true,
+        instabox: effIbx,
+        remoteCwd: effRemote
+      };
+    }
+    if (!rawDir) {
+      return resolveHomeSpawnSpec();
+    }
+    const uncDistro = extractWslDistroFromUncPath(rawDir);
+    const effWsl =
+      String(wslDistro || '').trim() ||
+      (uncDistro && (findInstalledWslDistro(uncDistro)?.name || uncDistro)) ||
+      resolveCurrentWslDistro() ||
+      '';
+    return {
+      cwd: rawDir,
+      explicitCwd: true,
+      wslDistro: effWsl,
+      dedicatedInstabox: false,
+      instabox: null,
+      remoteCwd: ''
+    };
   }
 
   const utf8Encoder = new TextEncoder();
@@ -5009,8 +5261,9 @@
     const ctx = canvas.getContext('2d', { alpha: false, desynchronized: false });
     if (!ctx) return null;
 
-    // Opaque 2048x2048 Glyph Sprite Atlas (prevents mid-scroll cache resets on HiDPI TrueColor Vim/Treesitter)
-    const ATLAS_SIZE = 2048;
+    // Opaque 1024x1024 Glyph Sprite Atlas (4.2 MB instead of 16.8 MB per visible terminal,
+    // shrinking to 1x1 when hidden/parked so Chromium/WebView2 never hits 2D Canvas VRAM OOM!)
+    const ATLAS_SIZE = 1024;
     const atlasCanvas = document.createElement('canvas');
     atlasCanvas.width = ATLAS_SIZE;
     atlasCanvas.height = ATLAS_SIZE;
@@ -5134,6 +5387,11 @@
     };
 
     const updateDimensions = (repaintOnClear = true) => {
+      if (atlasCanvas.width !== ATLAS_SIZE || atlasCanvas.height !== ATLAS_SIZE) {
+        atlasCanvas.width = ATLAS_SIZE;
+        atlasCanvas.height = ATLAS_SIZE;
+        clearAtlas();
+      }
       syncFontMetrics();
       const dpr = lastMeasuredDpr || resolveDpr();
       const opts = optionsService.rawOptions;
@@ -5758,11 +6016,39 @@
 
     const onCanvasContextLost = (ev) => {
       try { ev.preventDefault(); } catch {}
+      try {
+        window.__mdvLogClientError?.(
+          'CANVAS_CONTEXT_LOST',
+          'Terminal 2D canvas lost GPU context (can cause sad-face icon in Chromium/WebView2)',
+          {
+            surface: ev?.target === atlasCanvas ? 'atlas' : 'screen',
+            canvasW: canvas.width,
+            canvasH: canvas.height,
+            atlasW: atlasCanvas.width,
+            atlasH: atlasCanvas.height,
+            glyphs: glyphMap.size,
+            cols: bufferService.cols,
+            rows: bufferService.rows
+          }
+        );
+      } catch {}
       lastFontMetricsKey = '';
       clearAtlas();
     };
-    const onCanvasContextRestored = () => {
+    const onCanvasContextRestored = (ev) => {
       if (isDisposed) return;
+      try {
+        window.__mdvLogClientError?.(
+          'CANVAS_CONTEXT_RESTORED',
+          'Terminal 2D canvas GPU context restored and repainted',
+          {
+            surface: ev?.target === atlasCanvas ? 'atlas' : 'screen',
+            cols: bufferService.cols,
+            rows: bufferService.rows
+          },
+          'WARN'
+        );
+      } catch {}
       ensureRenderServiceReady();
       lastFontMetricsKey = '';
       clearAtlas();
@@ -5876,9 +6162,23 @@
         return (
           lastFontMetricsKey === '' ||
           resolveDpr() !== lastMeasuredDpr ||
+          atlasCanvas.width !== ATLAS_SIZE ||
+          atlasCanvas.height !== ATLAS_SIZE ||
           canvas.width !== dimensions.device.canvas.width ||
           canvas.height !== dimensions.device.canvas.height
         );
+      },
+      releaseGpuMemory() {
+        if (isDisposed) return;
+        clearAtlas();
+        if (canvas.width > 1 || canvas.height > 1) {
+          canvas.width = 1;
+          canvas.height = 1;
+        }
+        if (atlasCanvas.width > 1 || atlasCanvas.height > 1) {
+          atlasCanvas.width = 1;
+          atlasCanvas.height = 1;
+        }
       },
       paintViewport() {
         if (isDisposed) return;
@@ -5889,6 +6189,7 @@
         if (bufferService.rows > 0) {
           renderRows(0, bufferService.rows - 1);
         }
+        try { core.viewport?._sync?.(); } catch {}
       },
       getAtlasGlyphCount() {
         return glyphMap.size;
@@ -6045,11 +6346,23 @@
         return await navigator.clipboard.readText();
       } catch {}
     }
-    if (navigator.permissions?.query && navigator.clipboard?.readText) {
+    if (navigator.clipboard?.readText) {
       try {
-        const perm = await navigator.permissions.query({ name: 'clipboard-read' });
-        if (perm?.state === 'granted') {
-          return await navigator.clipboard.readText();
+        let shouldTryDirect = true;
+        if (navigator.permissions?.query) {
+          try {
+            const perm = await navigator.permissions.query({ name: 'clipboard-read' });
+            if (perm?.state === 'denied') shouldTryDirect = false;
+          } catch {}
+        }
+        if (shouldTryDirect) {
+          const direct = await Promise.race([
+            navigator.clipboard.readText(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 180))
+          ]);
+          if (typeof direct === 'string') {
+            return direct;
+          }
         }
       } catch {}
     }
@@ -6378,12 +6691,16 @@
           allowProposedApi: true,
           linkHandler: {
             activate(ev, text) {
+              const normalized = normalizeTerminalUrl(text);
+              if (!normalized) return;
+              const run = () => openBrowserPicker(normalized);
+              if (pane?.handleTerminalLinkActivate) {
+                pane.handleTerminalLinkActivate(ev, run);
+                return;
+              }
               if (term?.hasSelection?.()) return;
               if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
-              const normalized = normalizeTerminalUrl(text);
-              if (normalized) {
-                openBrowserPicker(normalized);
-              }
+              run();
             }
           },
           theme: XTERM_THEMES[currentThemeName()] || XTERM_THEMES.tokyo
@@ -6400,6 +6717,19 @@
     let connectShellFn = null;
     let resizeObserver = null;
     let resizeRaf = 0;
+    let nativeCtrlVPasteFallbackTimer = 0;
+    let awaitingNativeCtrlVPaste = false;
+    let awaitingFromFlyout = false;
+    let suppressCtrlCUntilKeyUp = false;
+    const paneLinkGuard = {
+      hadSelectionOnDown: false,
+      wasFocusedOnDown: false,
+      pointerDownRecordedAt: 0,
+      downX: 0,
+      downY: 0,
+      moved: false,
+      openTimer: 0
+    };
     let lastSentCols = 0;
     let lastSentRows = 0;
     let lastFitMountW = 0;
@@ -7182,6 +7512,9 @@
         desiredOutputPaused = nextPaused;
         if (nextPaused) {
           clearPendingWriteQueue();
+          if (isPaneEffectivelyHidden(pane)) {
+            fastRenderer?.releaseGpuMemory?.();
+          }
         }
         if (ws && ws.readyState === WebSocket.OPEN) {
           try {
@@ -7359,19 +7692,135 @@
         if (!mountEl.querySelector('.mdv-fast-canvas')) {
           try { fastRenderer = attachFastCanvasRenderer(term); } catch {}
         }
-        registerTerminalLinkProvider(term);
+        registerTerminalLinkProvider(term, () => pane);
         registerTerminalMdPathProvider(term, () => pane);
 
-        // Right-click in terminal: copy active selection (and clear it), or paste clipboard when nothing is selected
+        pane.handleTerminalLinkActivate = (ev, openFn) => {
+          if (disposed || typeof openFn !== 'function') return;
+          if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
+          if (term?.hasSelection?.() || paneLinkGuard.hadSelectionOnDown || paneLinkGuard.moved) {
+            return;
+          }
+          if (ev && (ev.ctrlKey || ev.metaKey)) {
+            if (paneLinkGuard.openTimer) {
+              clearTimeout(paneLinkGuard.openTimer);
+              paneLinkGuard.openTimer = 0;
+            }
+            openFn();
+            return;
+          }
+          if (!paneLinkGuard.wasFocusedOnDown) return;
+          if (ev && typeof ev.detail === 'number' && ev.detail >= 2) {
+            if (paneLinkGuard.openTimer) {
+              clearTimeout(paneLinkGuard.openTimer);
+              paneLinkGuard.openTimer = 0;
+            }
+            return;
+          }
+          if (paneLinkGuard.openTimer) {
+            clearTimeout(paneLinkGuard.openTimer);
+          }
+          paneLinkGuard.openTimer = setTimeout(() => {
+            paneLinkGuard.openTimer = 0;
+            if (!disposed && !term?.hasSelection?.()) {
+              openFn();
+            }
+          }, 190);
+        };
+
+        // Right-click in terminal: copy active selection (including links!) and clear it, or paste clipboard when nothing is selected.
+        // Also track left-click selection/focus/drag/double-click state so selecting or copying links never misfires link navigation!
         let pendingRightClickSelection = '';
+        const clearXtermPendingMouseDownLink = () => {
+          try {
+            if (term?._core?._linkifier2) {
+              term._core._linkifier2._mouseDownLink = undefined;
+            }
+          } catch {}
+        };
+        const handleRightDownGuard = (ev) => {
+          if (paneLinkGuard.openTimer) {
+            clearTimeout(paneLinkGuard.openTimer);
+            paneLinkGuard.openTimer = 0;
+          }
+          const curSel = term.hasSelection() ? term.getSelection() : '';
+          if (curSel) {
+            pendingRightClickSelection = curSel;
+          }
+          clearXtermPendingMouseDownLink();
+          if (focusZone !== 'terminal' || focusedTermPaneId !== id) {
+            setFocusZone('terminal', id, false);
+          }
+          ev.preventDefault();
+          ev.stopPropagation();
+        };
+        wrapEl.addEventListener(
+          'pointerdown',
+          (ev) => {
+            if (ev.button === 2) {
+              handleRightDownGuard(ev);
+              return;
+            }
+            if (ev.button === 0) {
+              paneLinkGuard.wasFocusedOnDown = focusZone === 'terminal' && focusedTermPaneId === id;
+              paneLinkGuard.hadSelectionOnDown =
+                (typeof ev.detail === 'number' && ev.detail >= 2) || Boolean(term.hasSelection());
+              paneLinkGuard.pointerDownRecordedAt = Date.now();
+              paneLinkGuard.downX = ev.clientX;
+              paneLinkGuard.downY = ev.clientY;
+              paneLinkGuard.moved = false;
+              if (paneLinkGuard.openTimer) {
+                clearTimeout(paneLinkGuard.openTimer);
+                paneLinkGuard.openTimer = 0;
+              }
+            }
+          },
+          true
+        );
         wrapEl.addEventListener(
           'mousedown',
           (ev) => {
-            if (ev.button !== 2) return;
-            pendingRightClickSelection = term.hasSelection() ? term.getSelection() : '';
-            if (focusZone !== 'terminal' || focusedTermPaneId !== id) {
-              setFocusZone('terminal', id, false);
+            if (ev.button === 2) {
+              handleRightDownGuard(ev);
+              return;
             }
+            if (ev.button === 0) {
+              if (paneLinkGuard.openTimer) {
+                clearTimeout(paneLinkGuard.openTimer);
+                paneLinkGuard.openTimer = 0;
+              }
+              const freshPointerDown = Date.now() - paneLinkGuard.pointerDownRecordedAt < 80;
+              if (!freshPointerDown) {
+                paneLinkGuard.wasFocusedOnDown = focusZone === 'terminal' && focusedTermPaneId === id;
+                paneLinkGuard.downX = ev.clientX;
+                paneLinkGuard.downY = ev.clientY;
+                paneLinkGuard.moved = false;
+              }
+              if ((typeof ev.detail === 'number' && ev.detail >= 2) || term.hasSelection()) {
+                paneLinkGuard.hadSelectionOnDown = true;
+              } else if (!freshPointerDown) {
+                paneLinkGuard.hadSelectionOnDown = false;
+              }
+            }
+          },
+          true
+        );
+        wrapEl.addEventListener(
+          'mousemove',
+          (ev) => {
+            if (!paneLinkGuard.moved && (ev.buttons & 1)) {
+              if (Math.hypot(ev.clientX - paneLinkGuard.downX, ev.clientY - paneLinkGuard.downY) > 4) {
+                paneLinkGuard.moved = true;
+              }
+            }
+          },
+          true
+        );
+        wrapEl.addEventListener(
+          'pointerup',
+          (ev) => {
+            if (ev.button !== 2) return;
+            clearXtermPendingMouseDownLink();
             ev.preventDefault();
             ev.stopPropagation();
           },
@@ -7381,6 +7830,7 @@
           'mouseup',
           (ev) => {
             if (ev.button !== 2) return;
+            clearXtermPendingMouseDownLink();
             ev.preventDefault();
             ev.stopPropagation();
           },
@@ -7392,6 +7842,11 @@
             ev.preventDefault();
             ev.stopPropagation();
             if (disposed || !term) return;
+            if (paneLinkGuard.openTimer) {
+              clearTimeout(paneLinkGuard.openTimer);
+              paneLinkGuard.openTimer = 0;
+            }
+            clearXtermPendingMouseDownLink();
             const selectedText =
               (term.hasSelection() ? term.getSelection() : '') || pendingRightClickSelection;
             pendingRightClickSelection = '';
@@ -7413,24 +7868,33 @@
           true
         );
 
-        // Guard native OS/browser paste:
-        // 1) Dedupe any browser-generated `paste` event right after our programmatic shortcut paste (< 80ms),
-        // 2) Queue paste while the shell is still booting until bracketed paste (`?2004h`) and prompt are ready!
+        // Native OS/browser `paste` fast-path (~0.1ms direct from Chromium/WebKit `clipboardData`!):
+        // 1) Always intercept & prevent xterm's default paste handler so paste is routed uniformly through
+        //    `deliverPasteText` (bracketed paste, pre-prompt startup queue, and zero double-paste),
+        // 2) Dedupe any browser-generated `paste` right after programmatic shortcut paste (< 80ms),
+        // 3) When triggered by `Ctrl+V` with non-text clipboard (e.g. screenshot for Claude Code), emit `\x16`.
         wrapEl.addEventListener(
           'paste',
           (ev) => {
             if (disposed) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const wasCtrlV = awaitingNativeCtrlVPaste;
+            const wasFlyout = awaitingFromFlyout;
+            awaitingNativeCtrlVPaste = false;
+            awaitingFromFlyout = false;
+            if (nativeCtrlVPasteFallbackTimer) {
+              clearTimeout(nativeCtrlVPasteFallbackTimer);
+              nativeCtrlVPasteFallbackTimer = 0;
+            }
             if (Date.now() - lastProgrammaticPasteAt < 80) {
-              ev.preventDefault();
-              ev.stopPropagation();
               return;
             }
-            if (shellReady) return;
-            const pasted = ev.clipboardData?.getData('text/plain');
+            const pasted = ev.clipboardData?.getData('text/plain') ?? '';
             if (pasted) {
-              ev.preventDefault();
-              ev.stopPropagation();
               deliverPasteText(pasted);
+            } else if (wasCtrlV && !wasFlyout) {
+              deliverUserKeystroke('\x16');
             }
           },
           true
@@ -7678,6 +8142,12 @@
           ) {
             return false;
           }
+          if (ev.type === 'keyup' && (ev.code === 'KeyC' || kLow === 'c' || ev.key === 'Control')) {
+            if (suppressCtrlCUntilKeyUp) {
+              suppressCtrlCUntilKeyUp = false;
+              return false;
+            }
+          }
           if (ev.ctrlKey && eShiftOrCopy(ev)) {
             if (
               ev.code === 'KeyW' ||
@@ -7689,13 +8159,19 @@
             ) {
               return false;
             }
-            if ((ev.code === 'KeyC' || kLow === 'c') && term.hasSelection()) {
-              if (ev.type === 'keydown') {
-                ev.preventDefault();
-                ev.stopPropagation();
-                copyTextToClipboard(term.getSelection());
+            if (ev.code === 'KeyC' || kLow === 'c') {
+              const sel =
+                (term.hasSelection() ? term.getSelection() : '') ||
+                (window.getSelection?.()?.toString?.() || '');
+              if (sel) {
+                if (ev.type === 'keydown') {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  copyTextToClipboard(sel);
+                  if (term.hasSelection()) term.clearSelection();
+                }
+                return false;
               }
-              return false;
             }
             if (ev.code === 'KeyV' || kLow === 'v') {
               if (ev.type === 'keydown') {
@@ -7708,12 +8184,42 @@
               return false;
             }
           }
+          // Smart `Ctrl+C` (Windows / Linux):
+          // Copy active terminal selection (or active DOM selection) when text is selected,
+          // and send `\x03` (`SIGINT` cancel) ONLY when nothing is selected!
+          if (
+            ev.ctrlKey &&
+            !ev.shiftKey &&
+            !ev.altKey &&
+            !ev.metaKey &&
+            !isAltGraph &&
+            (ev.code === 'KeyC' || kLow === 'c')
+          ) {
+            if (suppressCtrlCUntilKeyUp) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              return false;
+            }
+            const termSel = term.hasSelection() ? term.getSelection() : '';
+            const domSel = !termSel ? (window.getSelection?.()?.toString?.() || '') : '';
+            if (termSel || domSel) {
+              if (ev.type === 'keydown') {
+                suppressCtrlCUntilKeyUp = true;
+                ev.preventDefault();
+                ev.stopPropagation();
+                copyTextToClipboard(termSel || domSel);
+                if (termSel) {
+                  term.clearSelection();
+                } else {
+                  try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+                }
+              }
+              return false;
+            }
+          }
           // Windows `Win+V` (Clipboard History) & standard Windows `Ctrl+V` paste:
-          // `Win+V` closes its flyout, restores focus to `mdv`, and injects `Ctrl+V` (without Shift),
-          // which xterm.js otherwise swallows as raw ASCII 0x16 (`^V`) + `preventDefault()`.
-          // Inside Vim/Neovim alternate screen, keep keyboard `Ctrl+V` as Visual Block (`\x16`) UNLESS
-          // focus just returned from `Win+V` (< 950ms). Outside alternate screen, paste clipboard text
-          // or fall back to `\x16` when clipboard holds an image (preserving Claude Code image paste!).
+          // Do NOT `preventDefault()` on `keydown` so Chromium/WebView2 dispatches its instant (<0.2ms)
+          // native `paste` event with `clipboardData`! A 55ms fallback handles non-browser/synthetic hosts.
           if (
             isWindowsPlatform &&
             ev.ctrlKey &&
@@ -7730,16 +8236,28 @@
               (lastWindowBlurAt > 0 && now - lastWindowBlurAt < 1200);
             if (!inAlt || justReturnedFromFlyout) {
               if (ev.type === 'keydown') {
-                ev.preventDefault();
                 ev.stopPropagation();
-                readTextFromClipboard().then((txt) => {
-                  if (disposed) return;
-                  if (txt) {
-                    deliverPasteText(txt);
-                  } else if (!justReturnedFromFlyout) {
-                    deliverUserKeystroke('\x16');
-                  }
-                });
+                awaitingNativeCtrlVPaste = true;
+                awaitingFromFlyout = justReturnedFromFlyout;
+                if (nativeCtrlVPasteFallbackTimer) {
+                  clearTimeout(nativeCtrlVPasteFallbackTimer);
+                }
+                nativeCtrlVPasteFallbackTimer = setTimeout(() => {
+                  nativeCtrlVPasteFallbackTimer = 0;
+                  if (!awaitingNativeCtrlVPaste || disposed) return;
+                  const fromFlyout = awaitingFromFlyout;
+                  awaitingNativeCtrlVPaste = false;
+                  awaitingFromFlyout = false;
+                  if (Date.now() - lastProgrammaticPasteAt < 80) return;
+                  readTextFromClipboard().then((txt) => {
+                    if (disposed || Date.now() - lastProgrammaticPasteAt < 80) return;
+                    if (txt) {
+                      deliverPasteText(txt);
+                    } else if (!fromFlyout) {
+                      deliverUserKeystroke('\x16');
+                    }
+                  });
+                }, 55);
               }
               return false;
             }
@@ -8022,6 +8540,17 @@
                     Date.now() - connectedAt < 1600 &&
                     Boolean(targetCwd || pane.dedicatedInstabox);
                   if (diedOnLaunch) {
+                    window.__mdvLogClientError?.(
+                      'PTY_DIED_ON_LAUNCH_FALLBACK',
+                      'Initial terminal directory exited immediately; falling back to Home (~)',
+                      {
+                        paneId: id,
+                        failedCwd: targetCwd,
+                        wslDistro: pane.wslDistro || '',
+                        dedicatedInstabox: Boolean(pane.dedicatedInstabox)
+                      },
+                      'WARN'
+                    );
                     intentionalExit = true;
                     retriedFallbackCwd = true;
                     targetCwd = '';
@@ -8084,8 +8613,32 @@
             // `onclose` runs right after `onerror` and schedules automatic reconnect
           };
 
-          socket.onclose = () => {
+          socket.onclose = (ev) => {
             if (mySeq !== connectSeq || disposed || intentionalExit) return;
+            if (
+              !workspaceStateFrozenForRestart &&
+              !isInstallingUpdate &&
+              !nativeCloseFlushing &&
+              reconnectAttempts === 0 &&
+              ev &&
+              ev.code !== 1000 &&
+              ev.code !== 1001 &&
+              ev.code !== 1005
+            ) {
+              window.__mdvLogClientError?.(
+                'PTY_WS_ABNORMAL_CLOSE',
+                `PTY WebSocket closed unexpectedly (code=${ev.code})`,
+                {
+                  paneId: id,
+                  code: ev.code,
+                  reason: ev.reason || '',
+                  wasClean: Boolean(ev.wasClean),
+                  uptimeMs: Date.now() - connectedAt,
+                  cwd: pane.liveCwd || targetCwd || ''
+                },
+                'WARN'
+              );
+            }
             clearTimeout(readyTimer);
             clearTimeout(promoteReadyTimer);
             promoteReadyTimer = 0;
@@ -8254,6 +8807,8 @@
         clearTimeout(readyTimer);
         clearTimeout(promoteReadyTimer);
         clearTimeout(reconnectTimer);
+        clearTimeout(nativeCtrlVPasteFallbackTimer);
+        if (paneLinkGuard.openTimer) clearTimeout(paneLinkGuard.openTimer);
         clearPaneClaudeSessionWatch(pane);
         if (pane.stateStabilizeTimer) clearTimeout(pane.stateStabilizeTimer);
         if (resizeRaf) cancelAnimationFrame(resizeRaf);
@@ -9568,10 +10123,18 @@
     closeMarkdownTocPopovers();
 
     const prevTab = syncActiveTabRecordFromGlobals();
+    const prevVisiblePanes = [];
     if (prevTab) {
       for (const tp of termPanes.values()) {
         if ((tp.tabId || prevTab.id) === prevTab.id && !tp.isHidden) {
-          tp.setOutputPaused?.(true);
+          prevVisiblePanes.push(tp);
+          const buf = tp.term?.buffer?.active;
+          if (buf) {
+            tp._parkedScrollState = {
+              atBottom: buf.ydisp >= buf.ybase,
+              ydisp: buf.ydisp
+            };
+          }
           if (tp.term) tp.term.options.cursorBlink = false;
           tp.term?.blur?.();
         }
@@ -9583,6 +10146,12 @@
 
     activeWorkspaceTabId = nextTab.id;
     termRootTree = nextTab.rootTree || null;
+
+    // Pause previous tab's panes AFTER `activeWorkspaceTabId` switched & DOM moved to `termParkEl`
+    // so `isPaneEffectivelyHidden(tp)` is `true`!
+    for (const tp of prevVisiblePanes) {
+      tp.setOutputPaused?.(true);
+    }
 
     const validFocusedTerm =
       nextTab.focusedTermPaneId &&
@@ -9611,17 +10180,35 @@
       termZoneEl.appendChild(termRootTree.el);
     }
 
+    updateZoneCounts();
+
+    const restoreParkedPaneScroll = (tp) => {
+      const saved = tp?._parkedScrollState;
+      if (!saved || !tp?.term) return;
+      try {
+        if (saved.atBottom) {
+          tp.term.scrollToBottom?.();
+        } else if (typeof saved.ydisp === 'number') {
+          tp.term.scrollToLine?.(saved.ydisp);
+        }
+        tp.term._core?.viewport?._sync?.();
+      } catch {}
+    };
+
+    const nextVisiblePanes = [];
     for (const tp of termPanes.values()) {
       if (tp.tabId === nextTab.id && !tp.isHidden) {
+        nextVisiblePanes.push(tp);
         if (!tp.term?.element) {
           tp.boot();
         }
+        restoreParkedPaneScroll(tp);
         tp.setOutputPaused?.(false);
-        tp.ensureHealthyConnection?.({ afterWake: true, forceSync: false, repaint: false });
+        tp.fitTerminal?.(false, { repaint: true });
+        tp.ensureHealthyConnection?.({ afterWake: false, forceSync: false, repaint: false });
       }
     }
 
-    updateZoneCounts();
     updateFileTreeMarkers({ revealActive: false });
     refreshSetHomeButtons();
 
@@ -9638,8 +10225,17 @@
     }
 
     requestAnimationFrame(() => {
+      for (const tp of nextVisiblePanes) {
+        restoreParkedPaneScroll(tp);
+      }
       fitAllTerminals(false, { repaint: true });
-      setTimeout(() => fitAllTerminals(false, { repaint: true }), 65);
+      setTimeout(() => {
+        for (const tp of nextVisiblePanes) {
+          restoreParkedPaneScroll(tp);
+          tp._parkedScrollState = null;
+        }
+        fitAllTerminals(false, { repaint: true });
+      }, 65);
     });
 
     scheduleSaveWorkspaceState();
@@ -9657,7 +10253,9 @@
     switchTo = true,
     spawnDefaultTerm = true,
     cwd = '',
-    wslDistro = ''
+    wslDistro = '',
+    instabox = null,
+    remoteCwd = ''
   } = {}) {
     commitWorkspaceTabRename({ cancel: false });
     syncActiveTabRecordFromGlobals();
@@ -9673,13 +10271,17 @@
       tabId = `tab-${nextTabSeq++}`;
     }
 
-    const curActiveTerm = activeTermPane();
-    const targetWsl =
-      wslDistro ||
-      (!curActiveTerm?.instabox && curActiveTerm?.wslDistro) ||
-      resolveCurrentWslDistro() ||
-      '';
-    const targetCwd = cwd || resolvePreferredCwd() || '';
+    // By default (`createWorkspaceTab()` from `+`, `Ctrl+Shift+T`, `Cmd+T`), ALWAYS open in Home
+    // (`initCfg.workspaceDir`) unless an explicit external `cwd` / `instabox` / `wslDistro` was passed!
+    const hasExplicitTarget = Boolean(
+      String(cwd || '').trim() ||
+        String(instabox || '').trim() ||
+        String(wslDistro || '').trim() ||
+        String(remoteCwd || '').trim()
+    );
+    const spawnSpec = hasExplicitTarget
+      ? resolveExternalSpawnSpec({ cwd, wslDistro, instabox, remoteCwd })
+      : resolveHomeSpawnSpec();
 
     const tab = {
       id: tabId,
@@ -9695,8 +10297,12 @@
     if (spawnDefaultTerm) {
       const tp = createTerminalPane({
         tabId: tab.id,
-        cwd: targetCwd,
-        wslDistro: targetWsl
+        cwd: spawnSpec.cwd,
+        explicitCwd: spawnSpec.explicitCwd,
+        wslDistro: spawnSpec.wslDistro,
+        dedicatedInstabox: spawnSpec.dedicatedInstabox,
+        instabox: spawnSpec.instabox,
+        remoteCwd: spawnSpec.remoteCwd
       });
       tp.el.style.flex = '1 1 100%';
       tab.rootTree = tp;
@@ -9714,7 +10320,9 @@
         tp.boot();
         renderWorkspaceTabBar();
       }
-      requestPtyPrewarm({ cwd: targetCwd, wslDistro: targetWsl });
+      if (!spawnSpec.dedicatedInstabox) {
+        requestPtyPrewarm({ cwd: spawnSpec.cwd, wslDistro: spawnSpec.wslDistro });
+      }
     } else if (switchTo) {
       switchWorkspaceTab(tab.id, { focus: true, announce: false });
     } else {
@@ -9722,6 +10330,48 @@
     }
 
     scheduleSaveWorkspaceState();
+    return tab;
+  }
+
+  function reorderWorkspaceTabs(tabId, targetIndex) {
+    const cleanId = String(tabId || '').trim();
+    if (!cleanId || workspaceTabs.length <= 1) return false;
+    const fromIdx = workspaceTabs.findIndex((t) => t.id === cleanId);
+    if (fromIdx < 0) return false;
+    const clampedTo = Math.max(0, Math.min(workspaceTabs.length - 1, Number(targetIndex)));
+    if (!Number.isFinite(clampedTo) || fromIdx === clampedTo) return false;
+    const [moved] = workspaceTabs.splice(fromIdx, 1);
+    workspaceTabs.splice(clampedTo, 0, moved);
+    renderWorkspaceTabBar();
+    scheduleSaveWorkspaceState();
+    return true;
+  }
+
+  async function openExternalTabPayload(payload, { switchTo = true } = {}) {
+    if (!payload || typeof payload !== 'object') return null;
+    const rawCwd = String(payload.cwd || payload.dir || '').trim();
+    const rawWsl = String(payload.wslDistro || payload.wsl_distro || '').trim();
+    const rawFile = String(payload.file || '').trim();
+    const rawSplit = String(payload.split || '').trim();
+    const splitDir = payload.horizontal ? 'horizontal' : 'vertical';
+    const tab = createWorkspaceTab({
+      switchTo,
+      spawnDefaultTerm: true,
+      cwd: rawCwd,
+      wslDistro: rawWsl
+    });
+    if (rawFile && tab?.focusedTermPaneId) {
+      const firstMd = await openMarkdownBeside(tab.focusedTermPaneId, rawFile, {
+        direction: splitDir,
+        focus: false
+      });
+      if (rawSplit && rawSplit !== rawFile && firstMd) {
+        await splitMarkdownPane(firstMd.id, splitDir, rawSplit);
+      }
+      if (switchTo && tab.focusedTermPaneId) {
+        setFocusZone('terminal', tab.focusedTermPaneId, false);
+      }
+    }
     return tab;
   }
 
@@ -9809,9 +10459,127 @@
     }
   }
 
+  let suppressNextTabClickAfterDrag = false;
   if (termTabsEl) {
     bindHorizontalWheel(termTabsEl);
+
+    // Drag-and-drop horizontal tab reordering
+    termTabsEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || workspaceTabs.length <= 1) return;
+      if (e.target.closest('[data-ws-tab-close], .mdv-term-tab-input')) return;
+      const tabEl = e.target.closest('[data-ws-tab]');
+      const dragTabId = tabEl?.getAttribute('data-ws-tab');
+      if (!tabEl || !dragTabId) return;
+
+      const pointerId = e.pointerId;
+      let anchorX = e.clientX;
+      let dragging = false;
+      let finished = false;
+
+      const onMove = (ev) => {
+        if (ev.pointerId !== pointerId || finished) return;
+        const dxFromAnchor = ev.clientX - anchorX;
+        if (!dragging) {
+          if (Math.abs(dxFromAnchor) < 5) return;
+          dragging = true;
+          commitWorkspaceTabRename({ cancel: false });
+          termTabsEl.classList.add('is-reordering');
+          tabEl.classList.add('is-dragging');
+          try {
+            tabEl.setPointerCapture?.(pointerId);
+          } catch {}
+        }
+        ev.preventDefault();
+
+        // Auto-scroll horizontal tab strip near edges
+        const stripRect = termTabsEl.getBoundingClientRect();
+        if (ev.clientX < stripRect.left + 28) {
+          termTabsEl.scrollLeft -= 10;
+        } else if (ev.clientX > stripRect.right - 28) {
+          termTabsEl.scrollLeft += 10;
+        }
+
+        const siblings = Array.from(termTabsEl.querySelectorAll('[data-ws-tab]'));
+        let curIdx = siblings.indexOf(tabEl);
+        if (curIdx >= 0) {
+          let targetIdx = curIdx;
+          if (dxFromAnchor > 0) {
+            for (let i = curIdx + 1; i < siblings.length; i++) {
+              const r = siblings[i].getBoundingClientRect();
+              if (ev.clientX > r.left + r.width * 0.5) {
+                targetIdx = i;
+              } else {
+                break;
+              }
+            }
+          } else if (dxFromAnchor < 0) {
+            for (let i = curIdx - 1; i >= 0; i--) {
+              const r = siblings[i].getBoundingClientRect();
+              if (ev.clientX < r.left + r.width * 0.5) {
+                targetIdx = i;
+              } else {
+                break;
+              }
+            }
+          }
+
+          if (targetIdx !== curIdx) {
+            const beforeLeft = tabEl.getBoundingClientRect().left;
+            const wsFrom = workspaceTabs.findIndex((t) => t.id === dragTabId);
+            if (wsFrom >= 0) {
+              const [moved] = workspaceTabs.splice(wsFrom, 1);
+              workspaceTabs.splice(targetIdx, 0, moved);
+            }
+            if (targetIdx > curIdx) {
+              siblings[targetIdx].insertAdjacentElement('afterend', tabEl);
+            } else {
+              siblings[targetIdx].insertAdjacentElement('beforebegin', tabEl);
+            }
+            const afterLeft = tabEl.getBoundingClientRect().left;
+            anchorX += afterLeft - beforeLeft;
+          }
+        }
+
+        const liveDx = ev.clientX - anchorX;
+        tabEl.style.transform = `translateX(${Math.round(liveDx)}px)`;
+      };
+
+      const onEnd = (ev) => {
+        if (ev.pointerId !== pointerId || finished) return;
+        finished = true;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onEnd);
+        window.removeEventListener('pointercancel', onEnd);
+        try {
+          if (tabEl.hasPointerCapture?.(pointerId)) {
+            tabEl.releasePointerCapture(pointerId);
+          }
+        } catch {}
+        if (dragging) {
+          suppressNextTabClickAfterDrag = true;
+          setTimeout(() => {
+            suppressNextTabClickAfterDrag = false;
+          }, 0);
+          tabEl.style.transform = '';
+          tabEl.classList.remove('is-dragging');
+          termTabsEl.classList.remove('is-reordering');
+          renderWorkspaceTabBar();
+          scheduleSaveWorkspaceState();
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onEnd);
+      window.addEventListener('pointercancel', onEnd);
+    });
+
     termTabsEl.addEventListener('click', (e) => {
+      if (suppressNextTabClickAfterDrag) {
+        suppressNextTabClickAfterDrag = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.target.closest('.mdv-term-tab-input')) return;
       const closeBtn = e.target.closest('[data-ws-tab-close]');
       if (closeBtn) {
@@ -12467,6 +13235,137 @@
       checkForAppUpdates({ manual: true });
     }
   });
+  async function refreshErrorLogBadgeCount() {
+    try {
+      const res = await fetch('/api/error-log?limit=1', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.ok) {
+        updateErrorLogsBadgeUi(data.totalEntries || 0);
+      }
+    } catch {}
+  }
+
+  function formatBytesShort(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1048576).toFixed(2)} MB`;
+  }
+
+  async function openErrorLogModal() {
+    if (!modalEl || !modalBodyEl) return;
+    modalBodyEl.innerHTML = `
+      <div class="mdv-errlog-dialog" data-errlog-dialog>
+        <div class="mdv-errlog-head">
+          <div class="mdv-errlog-title-wrap">
+            <h3 class="mdv-errlog-title">Registro de errores y diagnósticos</h3>
+            <p class="mdv-errlog-sub">Cargando eventos registrados...</p>
+          </div>
+        </div>
+      </div>`;
+    modalEl.hidden = false;
+
+    const renderLogState = async () => {
+      let data = null;
+      try {
+        const res = await fetch('/api/error-log?limit=150', { cache: 'no-store' });
+        if (res.ok) data = await res.json();
+      } catch {}
+      const entries = Array.isArray(data?.entries) ? data.entries : [];
+      const total = Number(data?.totalEntries) || entries.length;
+      const logPath = String(data?.logPath || '');
+      const sizeLabel = formatBytesShort(data?.sizeBytes || 0);
+      updateErrorLogsBadgeUi(total);
+
+      const itemsHtml = entries.length
+        ? entries
+            .map((e) => {
+              const lvl = String(e.level || 'ERROR').toUpperCase();
+              const isCrit = lvl === 'CRITICAL';
+              const isWarn = lvl === 'WARN';
+              const detailsStr =
+                e.details !== undefined && e.details !== null
+                  ? JSON.stringify(e.details, null, 2)
+                  : '';
+              return `
+                <div class="mdv-errlog-item${isCrit ? ' is-critical' : ''}">
+                  <div class="mdv-errlog-item-top">
+                    <span class="mdv-errlog-level${isWarn ? ' is-warn' : ''}">${escapeHtmlText(lvl)}</span>
+                    <span class="mdv-errlog-cat">${escapeHtmlText(e.category || 'ERROR')}</span>
+                    <span class="mdv-errlog-meta">${escapeHtmlText(e.timestamp || '')} · ${escapeHtmlText(e.source || 'mdv')} v${escapeHtmlText(e.version || '')} (pid ${escapeHtmlText(String(e.pid || ''))})</span>
+                  </div>
+                  <div class="mdv-errlog-msg">${escapeHtmlText(e.message || '')}</div>
+                  ${detailsStr ? `<pre class="mdv-errlog-details">${escapeHtmlText(detailsStr)}</pre>` : ''}
+                </div>`;
+            })
+            .join('')
+        : '<div class="mdv-errlog-empty">No hay errores registrados. Si vuelve a ocurrir un fallo o cierre inesperado de WebView / Canvas / PTY, quedará guardado aquí automáticamente.</div>';
+
+      modalBodyEl.innerHTML = `
+        <div class="mdv-errlog-dialog" data-errlog-dialog>
+          <div class="mdv-errlog-head">
+            <div class="mdv-errlog-title-wrap">
+              <h3 class="mdv-errlog-title">Registro de errores (${total})</h3>
+              <p class="mdv-errlog-sub">Captura fallos de WebView2/GPU ("carita triste"), pérdidas de contexto Canvas 2D, panics de Rust, errores JS y cierres anormales de PTY (${escapeHtmlText(sizeLabel)}).</p>
+            </div>
+            <div class="mdv-errlog-actions">
+              <button type="button" id="mdv-errlog-refresh-btn" class="mdv-pane-btn">↻ Actualizar</button>
+              <button type="button" id="mdv-errlog-copy-btn" class="mdv-pane-btn"${entries.length ? '' : ' disabled'}>Copiar logs</button>
+              <button type="button" id="mdv-errlog-clear-btn" class="mdv-pane-btn"${total > 0 ? '' : ' disabled'}>Limpiar</button>
+              <button type="button" id="mdv-errlog-close-btn" class="mdv-pane-btn">Cerrar</button>
+            </div>
+          </div>
+          ${
+            logPath
+              ? `<div class="mdv-errlog-path-bar">
+                  <span class="mdv-errlog-path-code" title="${escapeHtmlAttr(logPath)}">${escapeHtmlText(logPath)}</span>
+                  <button type="button" id="mdv-errlog-copy-path-btn" class="mdv-pane-btn">Copiar ruta</button>
+                </div>`
+              : ''
+          }
+          <div class="mdv-errlog-list">${itemsHtml}</div>
+        </div>`;
+
+      modalBodyEl.querySelector('#mdv-errlog-refresh-btn')?.addEventListener('click', () => {
+        renderLogState();
+      });
+      modalBodyEl.querySelector('#mdv-errlog-close-btn')?.addEventListener('click', () => {
+        modalEl.hidden = true;
+      });
+      modalBodyEl.querySelector('#mdv-errlog-copy-path-btn')?.addEventListener('click', async () => {
+        if (logPath && (await copyTextToClipboard(logPath))) {
+          showToast('Ruta del archivo de log copiada');
+        }
+      });
+      modalBodyEl.querySelector('#mdv-errlog-copy-btn')?.addEventListener('click', async () => {
+        const plain = entries
+          .map((e) => {
+            const head = `[${e.timestamp}] [${e.level}] [${e.category}] (${e.source} v${e.version} pid=${e.pid}) ${e.message}`;
+            return e.details ? `${head}\n  details: ${JSON.stringify(e.details)}` : head;
+          })
+          .join('\n');
+        if (plain && (await copyTextToClipboard(plain))) {
+          showToast('Registro de errores copiado al portapapeles');
+        }
+      });
+      modalBodyEl.querySelector('#mdv-errlog-clear-btn')?.addEventListener('click', async () => {
+        try {
+          await fetch('/api/error-log/clear', { method: 'POST' });
+          updateErrorLogsBadgeUi(0);
+          showToast('Registro de errores limpiado');
+          renderLogState();
+        } catch {}
+      });
+    };
+
+    await renderLogState();
+  }
+
+  btnErrorLogs?.addEventListener('click', () => {
+    closeSettingsMenu({ restoreTerminalFocus: false });
+    openErrorLogModal();
+  });
   btnHelp?.addEventListener('click', () => {
     closeSettingsMenu({ restoreTerminalFocus: false });
     toggleHelpModal();
@@ -13321,8 +14220,15 @@
       return;
     }
 
+    const hasActiveDomSelection =
+      (window.getSelection?.()?.toString?.() || '').trim().length > 0;
+
     const mdLink = e.target.closest('[data-md-link]');
     if (mdLink && !e.ctrlKey && !e.metaKey) {
+      if (hasActiveDomSelection) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
       const url = new URL(mdLink.href, window.location.origin);
       const targetFile = url.searchParams.get('file');
@@ -13341,8 +14247,13 @@
       return;
     }
 
-    const extArticleLink = e.target.closest('.mdv-article a[href]');
+    const extArticleLink = e.target.closest('.mdv-article a[href], .mdv-side-zone a[href]');
     if (extArticleLink && !extArticleLink.hasAttribute('data-md-link')) {
+      if (hasActiveDomSelection && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const rawHref = extArticleLink.getAttribute('href') || '';
       const normalized = normalizeTerminalUrl(rawHref);
       if (normalized) {
@@ -13352,6 +14263,21 @@
         return;
       }
     }
+  });
+
+  // Right-clicking selected text or a selected link outside `.xterm` (Markdown, ClickUp, Mail, GitHub)
+  // copies the selected text cleanly just like inside the terminal!
+  document.addEventListener('contextmenu', async (e) => {
+    if (e.target.closest('.xterm, input, textarea, [contenteditable="true"]')) return;
+    const sel = window.getSelection?.()?.toString?.() || '';
+    if (!sel.trim()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    await copyTextToClipboard(sel);
+    try {
+      window.getSelection?.()?.removeAllRanges?.();
+    } catch {}
+    showToast('Copiado al portapapeles');
   });
 
   // =========================================================================
@@ -13762,6 +14688,26 @@
             e.stopPropagation();
             applyFontPt(11, true);
             return;
+          }
+
+          if (!inXterm && !e.shiftKey && (e.code === 'KeyC' || kLow === 'c')) {
+            const el = e.target;
+            const isTextInput =
+              inInput && el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
+            if (isTextInput && typeof el.selectionStart === 'number') {
+              const sel = (el.value || '').slice(el.selectionStart, el.selectionEnd);
+              if (sel) {
+                e.preventDefault();
+                await copyTextToClipboard(sel);
+              }
+              return;
+            }
+            const winSel = window.getSelection?.()?.toString?.() || '';
+            if (winSel) {
+              e.preventDefault();
+              await copyTextToClipboard(winSel);
+              return;
+            }
           }
 
           if (isNativeMacHost && !inXterm && !e.shiftKey) {
@@ -22425,6 +23371,10 @@
         }
         return;
       }
+      if (payload.reason === 'open_tab') {
+        openExternalTabPayload(payload, { switchTo: true }).catch(() => {});
+        return;
+      }
       if (payload.reason === 'tree') {
         refreshFolderTreePreservingOpen();
         return;
@@ -22857,9 +23807,24 @@
   }
 
   const restoredTerms = restoreWorkspaceTerminals(savedWs);
+  let bootDocsHandledByTab = false;
   if (!restoredTerms) {
     const defTab = ensureDefaultWorkspaceTab();
-    const rootTermPane = createTerminalPane({ tabId: defTab.id });
+    const bootSpawnSpec = initCfg.startupOpenDir
+      ? resolveExternalSpawnSpec({
+          cwd: initCfg.startupOpenDir,
+          wslDistro: initCfg.wsl?.currentHostDistro || ''
+        })
+      : resolveHomeSpawnSpec();
+    const rootTermPane = createTerminalPane({
+      tabId: defTab.id,
+      cwd: bootSpawnSpec.cwd,
+      explicitCwd: bootSpawnSpec.explicitCwd,
+      wslDistro: bootSpawnSpec.wslDistro,
+      dedicatedInstabox: bootSpawnSpec.dedicatedInstabox,
+      instabox: bootSpawnSpec.instabox,
+      remoteCwd: bootSpawnSpec.remoteCwd
+    });
     rootTermPane.el.style.flex = '1 1 100%';
     termRootTree = rootTermPane;
     defTab.rootTree = rootTermPane;
@@ -22868,6 +23833,24 @@
     focusedTermPaneId = rootTermPane.id;
     rootTermPane.boot();
     renderWorkspaceTabBar();
+  } else if (initCfg.startupOpenDir || initCfg.startupNewTab) {
+    // Saved tabs were restored from unified `primary.json`, AND an external CLI argument
+    // (`mdv /other/path` or `mdv --new-tab`) asked for a new view: open it as a tab without mutating Home!
+    createWorkspaceTab({
+      switchTo: true,
+      spawnDefaultTerm: true,
+      cwd: initCfg.startupOpenDir || '',
+      wslDistro: initCfg.startupOpenDir ? initCfg.wsl?.currentHostDistro || '' : ''
+    });
+  }
+
+  if (Array.isArray(initCfg.pendingOpenTabs) && initCfg.pendingOpenTabs.length > 0) {
+    bootDocsHandledByTab = true;
+    (async () => {
+      for (const req of initCfg.pendingOpenTabs) {
+        await openExternalTabPayload(req, { switchTo: true });
+      }
+    })().catch(() => {});
   }
 
   applyPlatformShortcutLabels();
@@ -22933,11 +23916,14 @@
     setTimeout(() => showHomeSuggestionDialog(initCfg.homeSuggestion), 900);
   }
   startPeriodicUpdateChecks();
+  setTimeout(() => refreshErrorLogBadgeCount(), 1400);
 
   // `mdv archivo.md`: el documento se abre como panel a la derecha de la terminal principal.
   const bootDocs = [];
-  if (!initCfg.dirMode && initCfg.currentFile) bootDocs.push(initCfg.currentFile);
-  if (initCfg.splitFile && initCfg.splitFile !== initCfg.currentFile) bootDocs.push(initCfg.splitFile);
+  if (!bootDocsHandledByTab) {
+    if (!initCfg.dirMode && initCfg.currentFile) bootDocs.push(initCfg.currentFile);
+    if (initCfg.splitFile && initCfg.splitFile !== initCfg.currentFile) bootDocs.push(initCfg.splitFile);
+  }
   if (bootDocs.length) {
     (async () => {
       const first = await openMarkdownBeside(focusedTermPaneId, bootDocs[0], {

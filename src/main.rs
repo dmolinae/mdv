@@ -4,6 +4,7 @@ mod assets;
 mod browsers;
 mod claude_sessions;
 mod clickup;
+mod error_log;
 mod github;
 mod google;
 mod instabox;
@@ -104,9 +105,20 @@ struct Cli {
     #[arg(long = "update")]
     update: bool,
 
-    /// Detener el servidor en segundo plano y cerrar las terminales abiertas de esta carpeta
+    /// Detener el servidor en segundo plano y cerrar las terminales abiertas
     #[arg(long = "stop")]
     stop: bool,
+
+    /// Abrir una ventana limpia e independiente sin restaurar ni sobrescribir las pestañas guardadas
+    #[arg(long = "clean", visible_alias = "no-restore")]
+    clean: bool,
+
+    /// Abrir el directorio indicado (o el worktree actual) en una nueva pestaña de la ventana mdv activa
+    #[arg(short = 'T', long = "new-tab", visible_alias = "tab")]
+    new_tab: bool,
+
+    #[arg(long = "open-dir", hide = true)]
+    open_dir: Option<String>,
 
     #[arg(long = "server-child", hide = true)]
     server_child: bool,
@@ -377,41 +389,85 @@ fn legacy_compute_workspace_key(workspace_dir: &Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn workspace_state_file_path(workspace_dir: &Path) -> PathBuf {
-    let key = compute_workspace_key(workspace_dir);
+fn primary_workspace_state_file_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("mdv")
         .join("workspaces")
-        .join(format!("{}.json", key))
+        .join("primary.json")
 }
 
-fn legacy_workspace_state_file_path(workspace_dir: &Path) -> PathBuf {
-    let key = legacy_compute_workspace_key(workspace_dir);
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("mdv")
-        .join("workspaces")
-        .join(format!("{}.json", key))
+fn is_valid_workspace_state_json(val: &serde_json::Value) -> bool {
+    val.as_object()
+        .map(|o| {
+            o.contains_key("tabs")
+                || o.contains_key("termTree")
+                || o.contains_key("hiddenTerms")
+        })
+        .unwrap_or(false)
 }
 
-fn load_workspace_state(workspace_dir: &Path) -> Option<serde_json::Value> {
-    let _guard = WORKSPACE_IO_LOCK.lock().ok();
-    let p = workspace_state_file_path(workspace_dir);
-    if let Ok(raw) = fs::read_to_string(&p) {
+fn load_workspace_state_in_dir(ws_root: &Path, fallback_workspace_dir: &Path) -> Option<serde_json::Value> {
+    let primary_p = ws_root.join("primary.json");
+    if let Ok(raw) = fs::read_to_string(&primary_p) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            return Some(val);
+            if is_valid_workspace_state_json(&val) {
+                return Some(val);
+            }
         }
     }
-    let legacy_p = legacy_workspace_state_file_path(workspace_dir);
-    if legacy_p != p {
-        if let Ok(raw) = fs::read_to_string(&legacy_p) {
+
+    // Automatic one-time migration from legacy per-directory workspace files:
+    // pick the most recently modified valid `.json` in `<config_dir>/mdv/workspaces/`.
+    let mut best: Option<(std::time::SystemTime, serde_json::Value)> = None;
+    if let Ok(entries) = fs::read_dir(ws_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if !is_valid_workspace_state_json(&val) {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().map(|(t, _)| mtime >= *t).unwrap_or(true) {
+                best = Some((mtime, val));
+            }
+        }
+    }
+    if let Some((_, val)) = best {
+        return Some(val);
+    }
+
+    for cand in [
+        ws_root.join(format!("{}.json", compute_workspace_key(fallback_workspace_dir))),
+        ws_root.join(format!("{}.json", legacy_compute_workspace_key(fallback_workspace_dir))),
+    ] {
+        if let Ok(raw) = fs::read_to_string(&cand) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                 return Some(val);
             }
         }
     }
     None
+}
+
+fn load_workspace_state(workspace_dir: &Path) -> Option<serde_json::Value> {
+    let _guard = WORKSPACE_IO_LOCK.lock().ok();
+    let ws_root = primary_workspace_state_file_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    load_workspace_state_in_dir(&ws_root, workspace_dir)
 }
 
 fn overlay_live_pty_on_pane_obj(
@@ -527,9 +583,9 @@ fn overlay_live_ptys_onto_workspace_state(
     state_val
 }
 
-fn save_workspace_state(workspace_dir: &Path, val: &serde_json::Value) {
+fn save_workspace_state(_workspace_dir: &Path, val: &serde_json::Value) {
     let _guard = WORKSPACE_IO_LOCK.lock().ok();
-    let p = workspace_state_file_path(workspace_dir);
+    let p = primary_workspace_state_file_path();
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -545,6 +601,30 @@ struct DaemonRecord {
     workspace: String,
 }
 
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+struct OpenTabApiPayload {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    wsl_distro: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    split: Option<String>,
+    #[serde(default)]
+    horizontal: bool,
+}
+
+fn primary_daemon_info_file_path() -> PathBuf {
+    dirs::cache_dir()
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("mdv")
+        .join("daemons")
+        .join("primary.json")
+}
+
 fn daemon_info_file_path(workspace_dir: &Path) -> PathBuf {
     let key = compute_workspace_key(workspace_dir);
     dirs::cache_dir()
@@ -556,7 +636,7 @@ fn daemon_info_file_path(workspace_dir: &Path) -> PathBuf {
 }
 
 fn write_daemon_info(workspace_dir: &Path, port: u16) {
-    let p = daemon_info_file_path(workspace_dir);
+    let p = primary_daemon_info_file_path();
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -571,6 +651,7 @@ fn write_daemon_info(workspace_dir: &Path, port: u16) {
 }
 
 fn remove_daemon_info(workspace_dir: &Path) {
+    let _ = fs::remove_file(primary_daemon_info_file_path());
     let _ = fs::remove_file(daemon_info_file_path(workspace_dir));
 }
 
@@ -582,38 +663,50 @@ fn current_build_signature() -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn probe_existing_daemon(workspace_dir: &Path) -> Option<u16> {
+fn parse_local_port_from_api_url(url: &str) -> Option<u16> {
+    let stripped = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))?;
+    let host_port = stripped.split(['/', '?']).next()?;
+    let (host, port_str) = host_port.split_once(':')?;
+    if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        port_str.parse::<u16>().ok().filter(|&p| p > 0)
+    } else {
+        None
+    }
+}
+
+fn probe_daemon_port(
+    port: u16,
+    record_file: Option<&Path>,
+    allow_upgrade_restart: bool,
+) -> Option<(u16, u64)> {
     use std::io::Write;
     use std::net::{SocketAddr, TcpStream};
 
-    let p = daemon_info_file_path(workspace_dir);
-    let raw = match fs::read_to_string(&p) {
-        Ok(r) => r,
-        Err(_) => {
-            let legacy_key = legacy_compute_workspace_key(workspace_dir);
-            let legacy_p = p.with_file_name(format!("{}.json", legacy_key));
-            fs::read_to_string(&legacy_p).ok()?
+    if port == 0 {
+        if let Some(p) = record_file {
+            let _ = fs::remove_file(p);
         }
-    };
-    let rec: DaemonRecord = serde_json::from_str(&raw).ok()?;
-    if rec.port == 0 {
-        let _ = fs::remove_file(&p);
         return None;
     }
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], rec.port));
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(350)) {
         Ok(s) => s,
         Err(_) => {
-            let _ = fs::remove_file(&p);
+            if let Some(p) = record_file {
+                let _ = fs::remove_file(p);
+            }
             return None;
         }
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     let req = format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-        rec.port
+        port
     );
     if stream.write_all(req.as_bytes()).is_err() {
         return None;
@@ -622,41 +715,130 @@ fn probe_existing_daemon(workspace_dir: &Path) -> Option<u16> {
     let _ = stream.read_to_string(&mut resp);
     let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
-        let remote_ws = val.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
-        let ws_matches = normalize_workspace_key_str(remote_ws)
-            == normalize_workspace_key_str(&workspace_dir.to_string_lossy());
-        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) && ws_matches {
+        let is_clean = val
+            .get("cleanMode")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) && !is_clean {
             let remote_sig = val.get("buildSig").and_then(|v| v.as_str()).unwrap_or("");
             let remote_ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
             let active_ptys = val.get("activePtys").and_then(|v| v.as_u64()).unwrap_or(0);
             let active_clients = val.get("activeClients").and_then(|v| v.as_u64()).unwrap_or(0);
             let local_sig = current_build_signature();
             let version_changed = remote_ver != env!("CARGO_PKG_VERSION");
-            if remote_sig != local_sig
+            if allow_upgrade_restart
+                && remote_sig != local_sig
                 && (version_changed || active_ptys == 0 || active_clients == 0)
             {
                 if let Ok(mut stop_s) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) {
                     let stop_req = format!(
                         "POST /api/daemon-stop HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        rec.port
+                        port
                     );
                     let _ = stop_s.write_all(stop_req.as_bytes());
                 }
                 std::thread::sleep(Duration::from_millis(80));
-                let _ = fs::remove_file(&p);
+                if let Some(p) = record_file {
+                    let _ = fs::remove_file(p);
+                }
                 return None;
             }
-            return Some(rec.port);
+            return Some((port, active_clients));
         }
     }
     None
+}
+
+fn probe_existing_daemon_ex(fallback_workspace_dir: &Path, check_env_url: bool) -> Option<(u16, u64)> {
+    if check_env_url {
+        if let Ok(api_url) = std::env::var("MDV_API_URL") {
+            if let Some(env_port) = parse_local_port_from_api_url(&api_url) {
+                if let Some(hit) = probe_daemon_port(env_port, None, false) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+
+    let mut candidate_files = vec![
+        primary_daemon_info_file_path(),
+        daemon_info_file_path(fallback_workspace_dir),
+    ];
+
+    #[cfg(target_os = "linux")]
+    {
+        // Also discover Windows `mdv.exe` primary daemon when `mdv --new-tab` is run inside WSL2!
+        let users_dir = Path::new("/mnt/c/Users");
+        if users_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(users_dir) {
+                for entry in entries.flatten() {
+                    let u_path = entry.path();
+                    for rel in [
+                        "AppData/Local/mdv/daemons/primary.json",
+                        "AppData/Roaming/mdv/daemons/primary.json",
+                    ] {
+                        let cand = u_path.join(rel);
+                        if cand.is_file() {
+                            candidate_files.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for p in candidate_files {
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<DaemonRecord>(&raw) else {
+            continue;
+        };
+        let is_local_record = p == primary_daemon_info_file_path();
+        if let Some(hit) = probe_daemon_port(rec.port, is_local_record.then_some(p.as_path()), is_local_record) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn send_open_tab_to_daemon(port: u16, payload: &OpenTabApiPayload) -> Option<bool> {
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpStream};
+
+    let body_bytes = serde_json::to_vec(payload).ok()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "POST /api/tabs/open HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        port,
+        body_bytes.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.write_all(&body_bytes).ok()?;
+    let _ = stream.flush();
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        Some(
+            val.get("deliveredToActiveWindow")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        )
+    } else {
+        None
+    }
 }
 
 fn stop_existing_daemon(workspace_dir: &Path) -> bool {
     use std::io::Write;
     use std::net::{SocketAddr, TcpStream};
 
-    if let Some(port) = probe_existing_daemon(workspace_dir) {
+    if let Some((port, _)) = probe_existing_daemon_ex(workspace_dir, true) {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
@@ -674,21 +856,6 @@ fn stop_existing_daemon(workspace_dir: &Path) -> bool {
     false
 }
 
-fn percent_encode_query_val(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
-    for b in input.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push_str(&format!("%{:02X}", b));
-            }
-        }
-    }
-    out
-}
-
 pub(crate) struct AppState {
     initial_file: RwLock<Option<instabox::FsLocation>>,
     split_file: Option<instabox::FsLocation>,
@@ -696,6 +863,10 @@ pub(crate) struct AppState {
     local_launch_dir: PathBuf,
     /// true si se abrió con una carpeta/archivo/--workspace/stdin explícitos (no se sugiere Home).
     explicit_launch: bool,
+    clean_mode: bool,
+    startup_open_dir: Option<String>,
+    startup_new_tab: bool,
+    pending_open_tabs: Mutex<Vec<OpenTabApiPayload>>,
     workspace_loc: RwLock<instabox::FsLocation>,
     pub(crate) bound_port: AtomicU16,
     pub(crate) is_foreground_win: bool,
@@ -993,10 +1164,19 @@ fn build_html_shell(
         .collect();
 
     let live_ptys = state.pty_mgr.live_sessions_snapshot();
-    let enriched_saved_ws = overlay_live_ptys_onto_workspace_state(
-        load_workspace_state(&state.local_launch_dir),
-        &live_ptys,
-    );
+    let enriched_saved_ws = if state.clean_mode {
+        None
+    } else {
+        overlay_live_ptys_onto_workspace_state(
+            load_workspace_state(&state.local_launch_dir),
+            &live_ptys,
+        )
+    };
+    let drained_open_tabs: Vec<OpenTabApiPayload> = state
+        .pending_open_tabs
+        .lock()
+        .map(|mut g| g.drain(..).collect())
+        .unwrap_or_default();
 
     let cu = &user_cfg.clickup;
     let g_cfg = &user_cfg.google;
@@ -1031,6 +1211,10 @@ fn build_html_shell(
         "defaultMusicWidget": user_cfg.music_widget,
         "defaultMiniBrowser": user_cfg.mini_browser,
         "maximized": user_cfg.maximized,
+        "cleanMode": state.clean_mode,
+        "startupOpenDir": state.startup_open_dir,
+        "startupNewTab": state.startup_new_tab,
+        "pendingOpenTabs": drained_open_tabs,
         "savedWorkspaceState": enriched_saved_ws,
         "livePtySessions": live_ptys,
         "wsl": {
@@ -1101,7 +1285,7 @@ fn build_html_shell(
   <link rel="stylesheet" href="/vendor/overlayscrollbars/overlayscrollbars.min.css" />
   <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/assets/styles.css?v=2.46.4" />
+  <link rel="stylesheet" href="/assets/styles.css?v=2.46.6" />
 </head>
 <body class="{body_cls_str}">
   <div class="mdv-win-resize-ring" aria-hidden="true">
@@ -1294,6 +1478,11 @@ fn build_html_shell(
           <button type="button" id="mdv-check-updates" class="mdv-settings-action-btn" title="Buscar actualizaciones en GitHub Releases">
             <span id="mdv-check-updates-label">Buscar actualizaciones</span>
             <span id="mdv-app-version-pill" class="mdv-kbd">v{app_ver}</span>
+          </button>
+
+          <button type="button" id="mdv-open-error-logs" class="mdv-settings-action-btn" title="Ver registro de errores y diagnósticos de mdv">
+            <span>Registro de errores</span>
+            <span id="mdv-error-logs-pill" class="mdv-kbd">Logs</span>
           </button>
 
           <button type="button" id="mdv-open-help" class="mdv-settings-action-btn" title="Atajos de teclado (?)">
@@ -1778,7 +1967,7 @@ fn build_html_shell(
   <script src="/vendor/highlight/highlight.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/vendor/mermaid/mermaid.min.js"></script>
-  <script src="/assets/app.js?v=2.46.4"></script>
+  <script src="/assets/app.js?v=2.46.6"></script>
 </body>
 </html>"#,
         theme = workspace::escape_html_attr(&state.default_theme),
@@ -3005,18 +3194,52 @@ async fn api_health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
         "ok": true,
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
-        "workspace": state.local_launch_dir.to_string_lossy(),
+        "workspace": state.workspace_loc().to_uri_or_path(),
+        "cleanMode": state.clean_mode,
         "buildSig": current_build_signature(),
         "activePtys": state.pty_mgr.active_count(),
         "activeClients": state.active_clients.load(Ordering::Relaxed),
     }))
 }
 
+async fn api_open_tab_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<OpenTabApiPayload>,
+) -> impl IntoResponse {
+    let active_clients = state.active_clients.load(Ordering::Relaxed);
+    if active_clients > 0 {
+        let evt = serde_json::json!({
+            "reason": "open_tab",
+            "cwd": payload.cwd,
+            "wslDistro": payload.wsl_distro,
+            "file": payload.file,
+            "split": payload.split,
+            "horizontal": payload.horizontal,
+        })
+        .to_string();
+        let _ = state.reload_tx.send(evt);
+        Json(serde_json::json!({
+            "ok": true,
+            "deliveredToActiveWindow": true,
+        }))
+    } else {
+        if let Ok(mut q) = state.pending_open_tabs.lock() {
+            q.push(payload);
+        }
+        Json(serde_json::json!({
+            "ok": true,
+            "deliveredToActiveWindow": false,
+        }))
+    }
+}
+
 async fn api_daemon_stop_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     state.pty_mgr.kill_all();
     state.media_mgr.shutdown();
     state.instabox_mgr.shutdown_all();
-    remove_daemon_info(&state.local_launch_dir);
+    if !state.clean_mode {
+        remove_daemon_info(&state.local_launch_dir);
+    }
     let st = Arc::clone(&state);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -3029,6 +3252,9 @@ async fn api_daemon_stop_handler(State(state): State<Arc<AppState>>) -> impl Int
 }
 
 async fn api_get_workspace_state_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if state.clean_mode {
+        return Json(serde_json::Value::Null);
+    }
     Json(load_workspace_state(&state.local_launch_dir).unwrap_or(serde_json::Value::Null))
 }
 
@@ -3036,6 +3262,9 @@ async fn api_save_workspace_state_handler(
     State(state): State<Arc<AppState>>,
     bytes: axum::body::Bytes,
 ) -> Response {
+    if state.clean_mode || state.stdin_file.is_some() {
+        return Json(serde_json::json!({ "ok": true, "skipped": "clean" })).into_response();
+    }
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(val) if val.is_object() => {
             let live_ptys = state.pty_mgr.live_sessions_snapshot();
@@ -3114,6 +3343,116 @@ struct SetClipboardPayload {
     text: String,
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+struct WslClipboardWorker {
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    child: std::process::Child,
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+static WSL_CLIP_WORKER: Mutex<Option<WslClipboardWorker>> = Mutex::new(None);
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn spawn_wsl_clipboard_worker() -> Option<WslClipboardWorker> {
+    use std::io::{BufRead, BufReader, Write};
+    let ps_wsl = Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+    if !ps_wsl.is_file() {
+        return None;
+    }
+    let script = concat!(
+        "Add-Type -AssemblyName System.Windows.Forms; ",
+        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+        "[Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); ",
+        "while (($line = [Console]::In.ReadLine()) -ne $null) { ",
+        "if ($line -eq 'GET') { ",
+        "$t = [System.Windows.Forms.Clipboard]::GetText(); ",
+        "if ($null -eq $t) { $t = '' }; ",
+        "$b = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($t)); ",
+        "[Console]::Out.WriteLine($b); [Console]::Out.Flush(); ",
+        "} elseif ($line.StartsWith('SET:')) { ",
+        "$raw = [Convert]::FromBase64String($line.Substring(4)); ",
+        "$txt = [System.Text.Encoding]::UTF8.GetString($raw); ",
+        "if ($txt.Length -eq 0) { [System.Windows.Forms.Clipboard]::Clear() } ",
+        "else { [System.Windows.Forms.Clipboard]::SetText($txt) }; ",
+        "[Console]::Out.WriteLine('OK'); [Console]::Out.Flush(); ",
+        "} }"
+    );
+    let mut child = Command::new(ps_wsl)
+        .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdin = child.stdin.take()?;
+    let stdout_raw = child.stdout.take()?;
+    let mut stdout = BufReader::new(stdout_raw);
+    let mut banner = String::new();
+    if stdout.read_line(&mut banner).is_err() || !banner.trim().eq("READY") {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let mut w = WslClipboardWorker {
+        stdin,
+        stdout,
+        child,
+    };
+    let _ = w.stdin.flush();
+    Some(w)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn prewarm_wsl_clipboard_worker() {
+    if !Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe").is_file() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("mdv-wsl-clip".into())
+        .spawn(|| {
+            let mut guard = match WSL_CLIP_WORKER.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if guard.is_none() {
+                *guard = spawn_wsl_clipboard_worker();
+            }
+        });
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn query_wsl_clipboard_worker(cmd_line: &str) -> Option<String> {
+    use std::io::{BufRead, Write};
+    if !Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe").is_file() {
+        return None;
+    }
+    let mut guard = match WSL_CLIP_WORKER.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    for _attempt in 0..2 {
+        if guard.is_none() {
+            *guard = spawn_wsl_clipboard_worker();
+        }
+        let Some(ref mut worker) = *guard else {
+            return None;
+        };
+        if writeln!(worker.stdin, "{}", cmd_line).is_ok() && worker.stdin.flush().is_ok() {
+            let mut reply = String::new();
+            if worker.stdout.read_line(&mut reply).is_ok() && !reply.is_empty() {
+                return Some(reply.trim_end_matches(['\r', '\n']).to_string());
+            }
+        }
+        if let Some(mut dead) = guard.take() {
+            let _ = dead.child.kill();
+            let _ = dead.child.wait();
+        }
+    }
+    None
+}
+
 fn read_system_clipboard() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -3132,7 +3471,16 @@ fn read_system_clipboard() -> Option<String> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        use base64::Engine;
         use std::process::{Command, Stdio};
+
+        // On WSL2, query the persistent warm Win32 STA clipboard worker FIRST (~3ms vs ~1,500ms cold PowerShell
+        // or delayed XWayland/WSLg clipboard sync when pasting text copied externally in Windows!).
+        if let Some(b64) = query_wsl_clipboard_worker("GET") {
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                return Some(String::from_utf8_lossy(&decoded).into_owned());
+            }
+        }
 
         let has_wslg_wayland = Path::new("/mnt/wslg/runtime-dir/wayland-0").exists();
         if std::env::var_os("WAYLAND_DISPLAY").is_some() || has_wslg_wayland {
@@ -3182,26 +3530,6 @@ fn read_system_clipboard() -> Option<String> {
         {
             if out.status.success() {
                 return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
-        }
-
-        let ps_wsl = Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
-        if ps_wsl.is_file() {
-            if let Ok(out) = Command::new(ps_wsl)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Sta",
-                    "-Command",
-                    "$c = Get-Clipboard -Raw; if ($null -ne $c) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write($c) }",
-                ])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            {
-                if out.status.success() {
-                    return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-                }
             }
         }
         None
@@ -3332,25 +3660,10 @@ fn write_system_clipboard(text: &str) -> bool {
 
         let ps_wsl = Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
         if ps_wsl.is_file() {
-            if let Ok(mut child) = Command::new(ps_wsl)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Sta",
-                    "-Command",
-                    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut sin) = child.stdin.take() {
-                    let _ = sin.write_all(text.as_bytes());
-                }
-                if child.wait().map(|s| s.success()).unwrap_or(false) {
-                    return true;
-                }
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+            if query_wsl_clipboard_worker(&format!("SET:{}", b64)).as_deref() == Some("OK") {
+                return true;
             }
         }
         false
@@ -3541,20 +3854,25 @@ async fn api_ensure_task_worktree_handler(
 }
 
 async fn api_app_quit_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // Persist latest live PTY CWDs & WSL distros onto disk workspace state whenever a window closes
-    let live_ptys = state.pty_mgr.live_sessions_snapshot();
-    if !live_ptys.is_empty() {
-        if let Some(updated) = overlay_live_ptys_onto_workspace_state(
-            load_workspace_state(&state.local_launch_dir),
-            &live_ptys,
-        ) {
-            save_workspace_state(&state.local_launch_dir, &updated);
+    if !state.clean_mode && state.stdin_file.is_none() {
+        // Persist latest live PTY CWDs & WSL distros onto disk workspace state whenever a window closes
+        let live_ptys = state.pty_mgr.live_sessions_snapshot();
+        if !live_ptys.is_empty() {
+            if let Some(updated) = overlay_live_ptys_onto_workspace_state(
+                load_workspace_state(&state.local_launch_dir),
+                &live_ptys,
+            ) {
+                save_workspace_state(&state.local_launch_dir, &updated);
+            }
         }
     }
 
-    // Only terminate automatically for ephemeral stdin sessions; workspace daemons stay alive
+    // Terminate automatically for ephemeral stdin or `--clean` windows; primary workspace daemon stays alive
     // so open & background terminals persist when closing and reopening the app!
-    if !state.keep_alive && state.stdin_file.is_some() {
+    if !state.keep_alive && (state.stdin_file.is_some() || state.clean_mode) {
+        state.pty_mgr.kill_all();
+        state.media_mgr.shutdown();
+        state.instabox_mgr.shutdown_all();
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -3624,12 +3942,15 @@ impl Drop for ClientDropGuard {
         if prev == 1
             && self.state.had_client.load(Ordering::SeqCst)
             && !self.state.keep_alive
-            && self.state.stdin_file.is_some()
+            && (self.state.stdin_file.is_some() || self.state.clean_mode)
         {
             let st = Arc::clone(&self.state);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(3500)).await;
                 if st.active_clients.load(Ordering::SeqCst) == 0 {
+                    st.pty_mgr.kill_all();
+                    st.media_mgr.shutdown();
+                    st.instabox_mgr.shutdown_all();
                     if let Some(tmp) = &st.stdin_file {
                         let _ = fs::remove_file(tmp);
                     }
@@ -4183,30 +4504,79 @@ fn sanitize_cli_path_arg(raw_arg: &str) -> String {
     }
 }
 
-fn resolve_initial_target(
+fn resolve_saved_home_location(
+    last_home_raw: &str,
+    user_home_dir: Option<&Path>,
+    fallback_local_dir: &Path,
+) -> instabox::FsLocation {
+    let last_h = last_home_raw.trim();
+    if !last_h.is_empty() {
+        if let Some(parsed) = instabox::FsLocation::parse(last_h) {
+            match parsed {
+                instabox::FsLocation::Local(ref p) if p.is_dir() => {
+                    return instabox::FsLocation::Local(workspace::clean_canonical_path(p));
+                }
+                instabox::FsLocation::Instabox { .. } => {
+                    return parsed;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(home) = user_home_dir.filter(|p| p.is_dir()) {
+        return instabox::FsLocation::Local(workspace::clean_canonical_path(home));
+    }
+    instabox::FsLocation::Local(fallback_local_dir.to_path_buf())
+}
+
+struct LaunchResolution {
+    workspace_loc: instabox::FsLocation,
+    initial_file: Option<instabox::FsLocation>,
+    startup_open_dir: Option<String>,
+    local_launch_dir: PathBuf,
+    dir_mode: bool,
+}
+
+fn resolve_launch_target(
+    user_cfg: &UserConfig,
     target_arg: Option<&str>,
-    explicit_workspace: Option<&str>,
-) -> (Option<instabox::FsLocation>, instabox::FsLocation, PathBuf, bool) {
+    open_dir_arg: Option<&str>,
+    is_server_child: bool,
+    is_new_tab: bool,
+    is_stdin: bool,
+) -> LaunchResolution {
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     #[cfg(windows)]
-    if target_arg.is_none() && explicit_workspace.is_none() && is_windows_system_or_install_dir(&cwd) {
+    if target_arg.is_none() && is_windows_system_or_install_dir(&cwd) {
         if let Some(home) = dirs::home_dir().filter(|p| p.is_dir()) {
             let _ = std::env::set_current_dir(&home);
             cwd = home;
         }
     }
     #[cfg(target_os = "macos")]
-    if target_arg.is_none()
-        && explicit_workspace.is_none()
-        && mac_app::is_macos_bundle_or_root_cwd(&cwd)
-    {
+    if target_arg.is_none() && mac_app::is_macos_bundle_or_root_cwd(&cwd) {
         if let Some(home) = dirs::home_dir().filter(|p| p.is_dir()) {
             let _ = std::env::set_current_dir(&home);
             cwd = home;
         }
     }
-    let local_launch = workspace::clean_canonical_path(&cwd);
+    let local_launch_dir = workspace::clean_canonical_path(&cwd);
+    let user_home = dirs::home_dir();
+    // Home NEVER changes on CLI launch or restoration; it ONLY changes via `/api/workspace-home`!
+    let workspace_loc =
+        resolve_saved_home_location(&user_cfg.last_home, user_home.as_deref(), &local_launch_dir);
+    let default_home_md = match workspace_loc {
+        instabox::FsLocation::Local(ref p) => {
+            workspace::pick_shallow_default_markdown_file(p).map(instabox::FsLocation::Local)
+        }
+        instabox::FsLocation::Instabox { .. } => None,
+    };
+
+    let explicit_open_dir = open_dir_arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     if let Some(t) = target_arg {
         if let Some((box_name, remote_path)) = instabox::parse_instabox_spec(t) {
@@ -4214,81 +4584,98 @@ fn resolve_initial_target(
             let is_md = low.ends_with(".md") || low.ends_with(".markdown");
             if is_md {
                 let file_loc = instabox::FsLocation::instabox(&box_name, &remote_path);
-                let ws_loc = explicit_workspace
-                    .and_then(instabox::FsLocation::parse)
-                    .or_else(|| file_loc.parent())
-                    .unwrap_or_else(|| instabox::FsLocation::instabox(&box_name, "~"));
-                return (Some(file_loc), ws_loc, local_launch, false);
+                let open_dir = explicit_open_dir.or_else(|| {
+                    is_new_tab.then(|| {
+                        file_loc
+                            .parent()
+                            .unwrap_or_else(|| instabox::FsLocation::instabox(&box_name, "~"))
+                            .to_uri_or_path()
+                    })
+                });
+                return LaunchResolution {
+                    workspace_loc,
+                    initial_file: Some(file_loc),
+                    startup_open_dir: open_dir,
+                    local_launch_dir,
+                    dir_mode: false,
+                };
             }
-            let ws_loc = instabox::FsLocation::instabox(&box_name, &remote_path);
-            return (None, ws_loc, local_launch, true);
-        }
-    }
-
-    let raw = match target_arg {
-        Some(t) => {
-            let cleaned = sanitize_cli_path_arg(t);
-            let p = PathBuf::from(&cleaned);
-            if p.is_absolute() {
-                p
+            let dir_uri = instabox::FsLocation::instabox(&box_name, &remote_path).to_uri_or_path();
+            let open_dir = if is_server_child {
+                explicit_open_dir
             } else {
-                cwd.join(p)
+                Some(dir_uri)
+            };
+            return LaunchResolution {
+                workspace_loc,
+                initial_file: default_home_md,
+                startup_open_dir: open_dir,
+                local_launch_dir,
+                dir_mode: true,
+            };
+        }
+
+        let cleaned = sanitize_cli_path_arg(t);
+        let p = PathBuf::from(&cleaned);
+        let raw = if p.is_absolute() { p } else { cwd.join(p) };
+        if !raw.exists() {
+            let msg = format!("Error: no existe '{}'", raw.display());
+            eprintln!("{}", msg);
+            #[cfg(windows)]
+            win_app::show_error_if_no_console(&msg);
+            std::process::exit(1);
+        }
+        let canonical = workspace::clean_canonical_path(&raw);
+        if canonical.is_dir() {
+            let open_dir = if is_server_child {
+                explicit_open_dir
+            } else {
+                Some(canonical.to_string_lossy().to_string())
+            };
+            return LaunchResolution {
+                workspace_loc,
+                initial_file: default_home_md,
+                startup_open_dir: open_dir,
+                local_launch_dir,
+                dir_mode: true,
+            };
+        }
+
+        let open_dir = explicit_open_dir.or_else(|| {
+            if !is_stdin && is_new_tab {
+                canonical
+                    .parent()
+                    .map(|par| par.to_string_lossy().to_string())
+            } else {
+                None
             }
-        }
-        None => cwd.clone(),
-    };
-
-    if !raw.exists() {
-        let msg = format!("Error: no existe '{}'", raw.display());
-        eprintln!("{}", msg);
-        #[cfg(windows)]
-        win_app::show_error_if_no_console(&msg);
-        std::process::exit(1);
+        });
+        return LaunchResolution {
+            workspace_loc,
+            initial_file: Some(instabox::FsLocation::Local(canonical)),
+            startup_open_dir: open_dir,
+            local_launch_dir,
+            dir_mode: false,
+        };
     }
 
-    let canonical = workspace::clean_canonical_path(&raw);
-
-    if canonical.is_dir() {
-        let initial = workspace::pick_shallow_default_markdown_file(&canonical)
-            .map(instabox::FsLocation::Local);
-        let launch_ws = explicit_workspace
-            .and_then(instabox::FsLocation::parse)
-            .and_then(|loc| match loc {
-                instabox::FsLocation::Local(p) => Some(p),
-                _ => None,
-            })
-            .unwrap_or_else(|| canonical.clone());
-        return (
-            initial,
-            instabox::FsLocation::Local(canonical),
-            launch_ws,
-            true,
-        );
-    }
-
-    let ws = if let Some(exp) = explicit_workspace {
-        match instabox::FsLocation::parse(exp) {
-            Some(instabox::FsLocation::Local(p)) => p,
-            _ => PathBuf::from(exp),
-        }
-    } else {
-        let home = dirs::home_dir();
-        if canonical.starts_with(&cwd)
-            && Some(cwd.as_path()) != home.as_deref()
-            && cwd.parent().is_some()
-        {
-            local_launch.clone()
+    // No explicit target argument passed:
+    // - `mdv --new-tab`: opens the caller's current working directory (`local_launch_dir`, e.g. AI's current worktree!)
+    // - `mdv` / `mdv --clean`: uses saved Home (`startup_open_dir: None`)
+    let open_dir = explicit_open_dir.or_else(|| {
+        if !is_server_child && is_new_tab {
+            Some(local_launch_dir.to_string_lossy().to_string())
         } else {
-            canonical.parent().unwrap_or(&canonical).to_path_buf()
+            None
         }
-    };
-
-    (
-        Some(instabox::FsLocation::Local(canonical)),
-        instabox::FsLocation::Local(ws.clone()),
-        ws,
-        false,
-    )
+    });
+    LaunchResolution {
+        workspace_loc,
+        initial_file: default_home_md,
+        startup_open_dir: open_dir,
+        local_launch_dir,
+        dir_mode: true,
+    }
 }
 
 fn run_self_update() -> ! {
@@ -4311,6 +4698,15 @@ fn has_piped_unix_stdin() -> bool {
 }
 
 fn main() {
+    let panic_role = if std::env::args().any(|a| a == "--server-child") {
+        "daemon"
+    } else if std::env::args().any(|a| a == "--app-url" || a.starts_with("--app-url=")) {
+        "native-ui"
+    } else {
+        "main"
+    };
+    error_log::install_panic_hook(panic_role);
+
     #[cfg(windows)]
     {
         win_app::init_windows_process();
@@ -4405,48 +4801,25 @@ fn main() {
     let split_arg = cli.split.clone().or_else(|| cli.second_target.clone());
 
     let explicit_cli_target = cli.target.is_some();
-    let (mut initial_file, mut workspace_loc, local_launch_dir, is_dir_target) =
-        resolve_initial_target(cli.target.as_deref(), cli.workspace.as_deref());
-    let mut effective_dir_mode = cli.dir_mode || is_dir_target;
-
-    // When launched with no explicit path from user Home (e.g. Start Menu / Desktop shortcut),
-    // remember the user's last explicitly selected Home across reboots while keeping `local_launch_dir` stable!
-    if !explicit_cli_target && cli.workspace.is_none() && !cli.dir_mode && cli.stdin_file.is_none() {
-        let is_user_home_launch = dirs::home_dir()
-            .map(|h| {
-                normalize_workspace_key_str(&workspace::clean_canonical_path(&h).to_string_lossy())
-                    == normalize_workspace_key_str(&local_launch_dir.to_string_lossy())
-            })
-            .unwrap_or(false);
-        let last_h = user_cfg.last_home.trim();
-        if is_user_home_launch && !last_h.is_empty() {
-            if let Some(parsed_loc) = instabox::FsLocation::parse(last_h) {
-                match parsed_loc {
-                    instabox::FsLocation::Local(ref p) if p.is_dir() => {
-                        initial_file = workspace::pick_shallow_default_markdown_file(p)
-                            .map(instabox::FsLocation::Local);
-                        workspace_loc = parsed_loc;
-                        effective_dir_mode = true;
-                    }
-                    instabox::FsLocation::Instabox { .. } => {
-                        initial_file = None;
-                        workspace_loc = parsed_loc;
-                        effective_dir_mode = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+    let launch_res = resolve_launch_target(
+        &user_cfg,
+        cli.target.as_deref(),
+        cli.open_dir.as_deref(),
+        cli.server_child,
+        cli.new_tab,
+        cli.stdin_file.is_some(),
+    );
+    let initial_file = launch_res.initial_file;
+    let workspace_loc = launch_res.workspace_loc;
+    let startup_open_dir = launch_res.startup_open_dir;
+    let local_launch_dir = launch_res.local_launch_dir;
+    let effective_dir_mode = cli.dir_mode || launch_res.dir_mode;
 
     if cli.stop {
         if stop_existing_daemon(&local_launch_dir) {
-            println!(
-                "Servidor y terminales detenidos en {}",
-                local_launch_dir.display()
-            );
+            println!("Servidor principal de mdv y terminales detenidos.");
         } else {
-            println!("No había servidor activo en {}", local_launch_dir.display());
+            println!("No había servidor activo de mdv.");
         }
         return;
     }
@@ -4468,9 +4841,42 @@ fn main() {
         instabox::FsLocation::Local(full.canonicalize().unwrap_or(full))
     });
 
+    // If `--new-tab` (`-T` / `--tab`) was requested (even combined with `--no-open`), try delivering
+    // directly to the running primary `mdv` window first so AI agents open the current worktree in a tab!
+    if cli.new_tab && !cli.clean && !cli.server_child && cli.stdin_file.is_none() {
+        if let Some((existing_port, _)) = probe_existing_daemon_ex(&local_launch_dir, true) {
+            let tab_payload = OpenTabApiPayload {
+                cwd: startup_open_dir.clone(),
+                wsl_distro: pty::current_host_wsl_distro(),
+                file: (!effective_dir_mode)
+                    .then(|| initial_file.as_ref().map(|f| f.to_uri_or_path()))
+                    .flatten(),
+                split: resolved_split.as_ref().map(|sp| sp.to_uri_or_path()),
+                horizontal: cli.horizontal,
+            };
+            if let Some(delivered_live) = send_open_tab_to_daemon(existing_port, &tab_payload) {
+                let target_desc = startup_open_dir
+                    .as_deref()
+                    .unwrap_or_else(|| "Home");
+                if delivered_live {
+                    println!("Nueva pestaña abierta en mdv ({})", target_desc);
+                    return;
+                }
+                if !cli.no_open {
+                    let target_url = format!("http://127.0.0.1:{}", existing_port);
+                    launch_window(&target_url, !cli.browser, maximized);
+                }
+                println!("Reabriendo mdv con nueva pestaña en {}...", target_desc);
+                return;
+            }
+        }
+    }
+
     // Detach server in background by default so terminal prompt returns immediately
     if !cli.foreground && !cli.server_child && !cli.no_open {
-        let label = if effective_dir_mode || initial_file.is_none() {
+        let label = if let Some(ref od) = startup_open_dir {
+            format!("carpeta {}", od)
+        } else if effective_dir_mode || initial_file.is_none() {
             format!("carpeta {}", workspace_loc.workspace_display_name())
         } else {
             initial_file
@@ -4479,35 +4885,27 @@ fn main() {
                 .unwrap_or_default()
         };
 
-        // Reuse existing per-workspace daemon if alive so open terminals persist seamlessly!
-        if cli.port == 0 && cli.stdin_file.is_none() && (!explicit_cli_target || !workspace_loc.is_instabox()) {
-            if let Some(existing_port) = probe_existing_daemon(&local_launch_dir) {
-                let mut q_parts: Vec<String> = Vec::new();
-                if explicit_cli_target || cli.dir_mode {
-                    if effective_dir_mode {
-                        q_parts.push("dir=1".to_string());
-                    } else if let Some(ref f) = initial_file {
-                        q_parts.push("dir=0".to_string());
-                        q_parts.push(format!(
-                            "file={}",
-                            percent_encode_query_val(&f.to_uri_or_path())
-                        ));
+        // Reuse existing unified primary daemon if alive (unless `--clean` isolated window was requested!)
+        if !cli.clean && cli.port == 0 && cli.stdin_file.is_none() {
+            if let Some((existing_port, _)) = probe_existing_daemon_ex(&local_launch_dir, false) {
+                if startup_open_dir.is_some() || (!effective_dir_mode && explicit_cli_target) {
+                    let tab_payload = OpenTabApiPayload {
+                        cwd: startup_open_dir.clone(),
+                        wsl_distro: pty::current_host_wsl_distro(),
+                        file: (!effective_dir_mode)
+                            .then(|| initial_file.as_ref().map(|f| f.to_uri_or_path()))
+                            .flatten(),
+                        split: resolved_split.as_ref().map(|sp| sp.to_uri_or_path()),
+                        horizontal: cli.horizontal,
+                    };
+                    if let Some(delivered_live) = send_open_tab_to_daemon(existing_port, &tab_payload) {
+                        if delivered_live {
+                            println!("Abriendo {} en pestaña de mdv...", label);
+                            return;
+                        }
                     }
                 }
-                if let Some(ref sp) = resolved_split {
-                    q_parts.push(format!(
-                        "split={}",
-                        percent_encode_query_val(&sp.to_uri_or_path())
-                    ));
-                    if cli.horizontal {
-                        q_parts.push("hz=1".to_string());
-                    }
-                }
-                let target_url = if q_parts.is_empty() {
-                    format!("http://127.0.0.1:{}", existing_port)
-                } else {
-                    format!("http://127.0.0.1:{}/?{}", existing_port, q_parts.join("&"))
-                };
+                let target_url = format!("http://127.0.0.1:{}", existing_port);
                 launch_window(&target_url, !cli.browser, maximized);
                 println!("Reabriendo {} en ventana mdv...", label);
                 return;
@@ -4516,16 +4914,25 @@ fn main() {
 
         let exe = std::env::current_exe().expect("Cannot locate mdv executable");
         let mut cmd = Command::new(exe);
-        if let Some(ref f) = initial_file {
-            cmd.arg(f.to_uri_or_path());
-        } else {
-            cmd.arg(workspace_loc.to_uri_or_path());
+        if !effective_dir_mode {
+            if let Some(ref f) = initial_file {
+                cmd.arg(f.to_uri_or_path());
+            }
         }
         cmd.arg("--workspace")
             .arg(&local_launch_dir)
             .arg("--server-child")
             .arg("--theme")
             .arg(&theme);
+        if let Some(ref od) = startup_open_dir {
+            cmd.arg("--open-dir").arg(od);
+        }
+        if cli.clean {
+            cmd.arg("--clean");
+        }
+        if cli.new_tab {
+            cmd.arg("--new-tab");
+        }
         if let Some(ref sp) = resolved_split {
             cmd.arg("--split").arg(sp.to_uri_or_path());
             if cli.horizontal {
@@ -4579,11 +4986,11 @@ fn main() {
     #[cfg(any(windows, target_os = "macos"))]
     let initial_win_title = initial_file
         .as_ref()
+        .filter(|_| !effective_dir_mode)
         .map(|p| format!("{} — mdv", p.leaf_name()))
         .unwrap_or_else(|| format!("{} — mdv", workspace_loc.workspace_display_name()));
 
     let server_future = async move {
-        let _ = record_recent_home(&workspace_loc);
         let (reload_tx, _) = broadcast::channel::<String>(32);
         let instabox_mgr = Arc::new(instabox::InstaboxManager::new(reload_tx.clone()));
         let mut initial_map = HashMap::new();
@@ -4602,14 +5009,15 @@ fn main() {
             }
         }
 
-        let record_daemon = cli.stdin_file.is_none() && (cli.port == 0 || cli.server_child);
+        let record_daemon =
+            !cli.clean && cli.stdin_file.is_none() && (cli.port == 0 || cli.server_child);
         let is_fg_win = cfg!(any(windows, target_os = "macos"))
             && cli.foreground
             && !cli.browser
             && !cli.no_open;
         let explicit_launch = explicit_cli_target
-            || cli.workspace.is_some()
-            || cli.dir_mode
+            || startup_open_dir.is_some()
+            || cli.clean
             || cli.stdin_file.is_some();
         let state = Arc::new(AppState {
             initial_file: RwLock::new(initial_file.clone()),
@@ -4621,6 +5029,10 @@ fn main() {
             },
             local_launch_dir: local_launch_dir.clone(),
             explicit_launch,
+            clean_mode: cli.clean,
+            startup_open_dir,
+            startup_new_tab: cli.new_tab,
+            pending_open_tabs: Mutex::new(Vec::new()),
             workspace_loc: RwLock::new(workspace_loc.clone()),
             bound_port: AtomicU16::new(0),
             is_foreground_win: is_fg_win,
@@ -4650,21 +5062,8 @@ fn main() {
         }
 
         pty::prewarm_macos_login_env();
-        {
-            let init_ws_dir = state.workspace_dir();
-            let init_wsl = Some(load_user_config().wsl_distro).filter(|s| !s.is_empty());
-            state
-                .pty_mgr
-                .set_primary_prewarm_target(init_ws_dir.clone(), init_wsl.clone());
-            state.pty_mgr.schedule_prewarm(
-                init_ws_dir,
-                init_wsl,
-                90,
-                26,
-                Arc::clone(&state.instabox_mgr),
-                Duration::ZERO,
-            );
-        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        prewarm_wsl_clipboard_worker();
 
         // Run blocking filesystem live-reload watchers on a dedicated OS thread (never on Tokio async workers!)
         // so PTY WebSocket keystrokes and output stay 100% jitter-free.
@@ -4765,6 +5164,7 @@ fn main() {
                 "/api/workspace-state",
                 get(api_get_workspace_state_handler).post(api_save_workspace_state_handler),
             )
+            .route("/api/tabs/open", post(api_open_tab_handler))
             .route("/api/pty/kill", post(api_pty_kill_handler))
             .route("/api/pty/prewarm", post(api_pty_prewarm_handler))
             .route(
@@ -4877,6 +5277,15 @@ fn main() {
                 "/api/mini-browser/yt-search",
                 get(api_mini_browser_yt_search_handler),
             )
+            .route(
+                "/api/error-log",
+                get(error_log::api_get_error_log_handler)
+                    .post(error_log::api_post_error_log_handler),
+            )
+            .route(
+                "/api/error-log/clear",
+                post(error_log::api_clear_error_log_handler),
+            )
             .route("/api/update/check", get(updater::api_update_check_handler))
             .route("/api/update/install", post(updater::api_update_install_handler))
             .route("/local-file", get(local_file_handler))
@@ -4983,6 +5392,22 @@ fn main() {
         state_for_port
             .bound_port
             .store(local_addr.port(), Ordering::Relaxed);
+        pty::set_local_api_port(local_addr.port());
+        {
+            let init_ws_dir = state_for_port.workspace_dir();
+            let init_wsl = Some(load_user_config().wsl_distro).filter(|s| !s.is_empty());
+            state_for_port
+                .pty_mgr
+                .set_primary_prewarm_target(init_ws_dir.clone(), init_wsl.clone());
+            state_for_port.pty_mgr.schedule_prewarm(
+                init_ws_dir,
+                init_wsl,
+                90,
+                26,
+                Arc::clone(&state_for_port.instabox_mgr),
+                Duration::ZERO,
+            );
+        }
         if record_daemon {
             write_daemon_info(&local_launch_dir, local_addr.port());
         }
@@ -5366,5 +5791,97 @@ async fn api_mini_browser_yt_search_handler(Query(q): Query<YtSearchQuery>) -> R
             "error": "No se pudo consultar la búsqueda de YouTube. Pega directamente la URL del video.",
         }))
         .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod unified_workspace_and_cli_tests {
+    use super::*;
+
+    #[test]
+    fn primary_workspace_state_unifies_and_migrates_legacy_hash_files() {
+        let tmp = std::env::temp_dir().join(format!("mdv-ws-unify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let older = tmp.join("aaaa1111.json");
+        let newer = tmp.join("bbbb2222.json");
+        fs::write(
+            &older,
+            r#"{"version":3,"activeTabId":"tab-old","tabs":[{"id":"tab-old"}]}"#,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            &newer,
+            r#"{"version":3,"activeTabId":"tab-migrated","tabs":[{"id":"tab-migrated"}]}"#,
+        )
+        .unwrap();
+
+        // Regardless of which CWD mdv is launched from, legacy migration picks the latest valid session
+        let migrated = load_workspace_state_in_dir(&tmp, Path::new("/any/other/cwd")).unwrap();
+        assert_eq!(
+            migrated.get("activeTabId").and_then(|v| v.as_str()),
+            Some("tab-migrated")
+        );
+
+        // Once primary.json exists, both startup launches and CLI launches share the exact same primary.json
+        let primary = tmp.join("primary.json");
+        fs::write(
+            &primary,
+            r#"{"version":3,"activeTabId":"tab-primary","tabs":[{"id":"tab-primary"}]}"#,
+        )
+        .unwrap();
+
+        let from_home = load_workspace_state_in_dir(&tmp, Path::new("/home/user/Fintree")).unwrap();
+        let from_cli =
+            load_workspace_state_in_dir(&tmp, Path::new("/home/user/other-worktree")).unwrap();
+        assert_eq!(from_home, from_cli);
+        assert_eq!(
+            from_cli.get("activeTabId").and_then(|v| v.as_str()),
+            Some("tab-primary")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn saved_home_stays_immutable_and_cli_flags_parse() {
+        let tmp = std::env::temp_dir().join(format!("mdv-home-immut-{}", std::process::id()));
+        let saved_home = tmp.join("saved-home");
+        let other_dir = tmp.join("other-worktree");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&saved_home).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+
+        let resolved = resolve_saved_home_location(
+            &saved_home.to_string_lossy(),
+            Some(&other_dir),
+            &other_dir,
+        );
+        assert_eq!(
+            resolved,
+            instabox::FsLocation::Local(workspace::clean_canonical_path(&saved_home))
+        );
+
+        let clean_cli = Cli::try_parse_from(["mdv", "--clean"]).unwrap();
+        assert!(clean_cli.clean);
+        let norestore_cli = Cli::try_parse_from(["mdv", "--no-restore"]).unwrap();
+        assert!(norestore_cli.clean);
+
+        let tab_cli = Cli::try_parse_from(["mdv", "--new-tab", "/tmp/worktree"]).unwrap();
+        assert!(tab_cli.new_tab);
+        assert_eq!(tab_cli.target.as_deref(), Some("/tmp/worktree"));
+
+        let short_tab_cli = Cli::try_parse_from(["mdv", "-T"]).unwrap();
+        assert!(short_tab_cli.new_tab);
+
+        assert_eq!(
+            parse_local_port_from_api_url("http://127.0.0.1:51234/"),
+            Some(51234)
+        );
+        assert_eq!(parse_local_port_from_api_url("http://example.com:51234"), None);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

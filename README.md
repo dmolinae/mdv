@@ -123,11 +123,18 @@ mdv --hz README.md docs/arquitectura.md
 # Leer Markdown temporal desde entrada estándar (pipe)
 cat notas.md | mdv
 
+# Abrir el worktree o carpeta actual como una pestaña nueva en la ventana activa de mdv (ideal para agentes IA)
+mdv --new-tab
+mdv -T ./otro-worktree
+
+# Abrir una ventana limpia aislada, sin restaurar ni sobrescribir las pestañas guardadas
+mdv --clean
+
 # Abrir en ventana flotante (sin maximizar) o en una pestaña normal del navegador
 mdv --windowed
 mdv --browser
 
-# Detener el demonio en segundo plano y cerrar las terminales de la carpeta actual
+# Detener el demonio principal en segundo plano y cerrar las terminales activas
 mdv --stop
 
 # Actualizar mdv desde GitHub Releases

@@ -104,6 +104,8 @@ fn try_build_mini_webview(
                             url: Some(u.to_string()),
                             title: None,
                         });
+                    } else if let Some(err_json) = m.strip_prefix("errlog:") {
+                        crate::error_log::log_ipc_payload("native-mac-mini", err_json);
                     }
                 }
             }
@@ -250,7 +252,9 @@ fn try_build_webview(
                 let _ = proxy.send_event(UserEvent::ForceClose);
             }
             _ => {
-                if let Some(rest) = msg.strip_prefix("title:") {
+                if let Some(rest) = msg.strip_prefix("errlog:") {
+                    crate::error_log::log_ipc_payload("native-mac", rest);
+                } else if let Some(rest) = msg.strip_prefix("title:") {
                     let _ = proxy.send_event(UserEvent::SetTitle(rest.to_string()));
                 } else if let Some(fs_val) = msg.strip_prefix("fullscreen:") {
                     let on = fs_val.trim() == "1" || fs_val.trim().eq_ignore_ascii_case("true");
@@ -318,12 +322,24 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
         init_script,
         proxy.clone(),
     )
-    .or_else(|_| {
+    .or_else(|e1| {
+        crate::error_log::log_warn(
+            "WKWEBVIEW_INIT_RETRY",
+            "native-mac",
+            &format!("Primary WKWebView profile init failed, retrying temp dir: {}", e1),
+            None,
+        );
         let fallback_dir = std::env::temp_dir().join(format!("mdv-wk-{}", std::process::id()));
         try_build_webview(&window, Some(fallback_dir), &target_url, init_script, proxy)
     }) {
         Ok(wv) => wv,
-        Err(_) => {
+        Err(e2) => {
+            crate::error_log::log_error(
+                "WKWEBVIEW_INIT_FAILED",
+                "native-mac",
+                &format!("WKWebView unavailable, falling back to browser --app: {}", e2),
+                None,
+            );
             window.set_visible(false);
             drop(window);
             crate::launch_browser_window(&strip_native_params(&target_url), true, maximized);
@@ -494,8 +510,18 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
                                 mini_proxy.clone(),
                             )
                         });
-                        if let Ok(mwv) = built {
-                            mini_webview_opt = Some(mwv);
+                        match built {
+                            Ok(mwv) => {
+                                mini_webview_opt = Some(mwv);
+                            }
+                            Err(e2) => {
+                                crate::error_log::log_error(
+                                    "MINI_WKWEBVIEW_INIT_FAILED",
+                                    "native-mac",
+                                    &format!("Failed to initialize Mini Browser WKWebView: {}", e2),
+                                    None,
+                                );
+                            }
                         }
                     }
                 }

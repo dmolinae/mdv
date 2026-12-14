@@ -1517,7 +1517,7 @@ checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
 
 [[package]]
 name = "mdv"
-version = "2.11.5"
+version = "2.11.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1535,6 +1535,8 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "urlencoding",
+ "webview2-com",
+ "windows-core",
  "winresource",
  "wry",
 ]
