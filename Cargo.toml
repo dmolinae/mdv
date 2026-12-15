@@ -1,6 +1,6 @@
 [package]
 name = "mdv"
-version = "2.11.7"
+version = "2.11.8"
 edition = "2021"
 authors = ["Daniel Molina <dmolinae@outlook.com>"]
 description = "Modern Markdown & Terminal workspace viewer for Windows, macOS, and WSL2/Linux"
@@ -35,6 +35,11 @@ urlencoding = "2.1"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tao = "0.38"
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSMenu", "NSMenuItem", "NSEvent", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"

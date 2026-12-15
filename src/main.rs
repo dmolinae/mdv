@@ -760,6 +760,7 @@ fn probe_existing_daemon_ex(fallback_workspace_dir: &Path, check_env_url: bool) 
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut candidate_files = vec![
         primary_daemon_info_file_path(),
         daemon_info_file_path(fallback_workspace_dir),
@@ -4351,17 +4352,9 @@ pub(crate) fn launch_window(url: &str, app_mode: bool, maximized: bool) {
 
     #[cfg(target_os = "macos")]
     if app_mode {
-        if let Ok(self_exe) = std::env::current_exe() {
-            let native_url = append_native_mac_params(url, maximized);
-            let mut cmd = Command::new(self_exe);
-            cmd.arg("--app-url").arg(&native_url);
-            if !maximized {
-                cmd.arg("--windowed");
-            }
-            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            if cmd.spawn().is_ok() {
-                return;
-            }
+        let native_url = append_native_mac_params(url, maximized);
+        if mac_app::spawn_native_window_process(&native_url, maximized) {
+            return;
         }
     }
 
@@ -4739,6 +4732,10 @@ fn main() {
     let mut cli = Cli::parse_from(
         std::env::args_os().filter(|a| !a.to_string_lossy().starts_with("-psn_")),
     );
+    #[cfg(target_os = "macos")]
+    if (cli.server_child || (cli.foreground && cli.no_open)) && cli.app_url.is_none() {
+        mac_app::mark_process_background_only();
+    }
     #[cfg(not(target_os = "macos"))]
     let mut cli = Cli::parse();
 

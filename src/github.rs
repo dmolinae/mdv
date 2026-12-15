@@ -57,6 +57,7 @@ pub struct GitHubViewerSummary {
 #[derive(Clone, Debug)]
 struct RemoteRepoStub {
     owner: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     owner_is_org: bool,
     name: String,
     url: String,

@@ -655,8 +655,12 @@ fn install_release_binary_blocking(tag: &str) -> Result<InstallOutcome, String> 
 fn install_release_binary_blocking(tag: &str) -> Result<InstallOutcome, String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let self_exe =
+    let raw_exe =
         std::env::current_exe().map_err(|e| format!("No se pudo ubicar el binario mdv: {}", e))?;
+    // Follow symlinks (e.g. `~/.local/bin/mdv -> /Applications/mdv.app/Contents/MacOS/mdv` on macOS)
+    // so updates replace the actual bundle executable instead of overwriting the CLI symlink with an
+    // unbundled raw Mach-O binary!
+    let self_exe = fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     let tmp_dir = std::env::temp_dir().join(format!("mdv-self-update-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("Crear carpeta temporal: {}", e))?;

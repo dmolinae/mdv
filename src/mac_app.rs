@@ -1,12 +1,23 @@
 use crate::mini_webview::{self, MiniBrowserCmd, MiniViewportBounds};
+use objc2::{
+    define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, Sel},
+    sel, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSEventModifierFlags, NSMenu, NSMenuItem,
+};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use std::{
     net::TcpStream,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 use tao::{
     dpi::LogicalSize,
-    event::{Event, WindowEvent},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Fullscreen, Icon, Window, WindowBuilder},
 };
@@ -16,6 +27,7 @@ use wry::{
 };
 
 static ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
+static MACOS_INFO_PLIST_TEMPLATE: &str = include_str!("../installer/macos/Info.plist");
 
 enum UserEvent {
     SetTitle(String),
@@ -187,9 +199,320 @@ fn open_external_in_default_browser(url: &str) {
     }
 }
 
+/// Marks a headless daemon process (`--server-child`) as strictly background-only so
+/// macOS WindowServer never considers the detached HTTP/PTY server for Dock or Menu Bar ownership.
+pub fn mark_process_background_only() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        let ns_app = NSApplication::sharedApplication(mtm);
+        let _ = ns_app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    }
+}
+
+struct MenuTargetIvars {
+    close_proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MdvMacMenuTarget"]
+    #[ivars = MenuTargetIvars]
+    struct MdvMacMenuTarget;
+
+    unsafe impl NSObjectProtocol for MdvMacMenuTarget {}
+
+    impl MdvMacMenuTarget {
+        #[unsafe(method(requestQuit:))]
+        fn request_quit(&self, _sender: Option<&AnyObject>) {
+            let _ = self.ivars().close_proxy.send_event(UserEvent::CloseWindow);
+        }
+    }
+);
+
+impl MdvMacMenuTarget {
+    fn new(
+        mtm: MainThreadMarker,
+        close_proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(MenuTargetIvars { close_proxy });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn build_menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Option<Sel>,
+    key_eq: &str,
+) -> Retained<NSMenuItem> {
+    let ns_title = NSString::from_str(title);
+    let ns_key = NSString::from_str(key_eq);
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &ns_title,
+            action,
+            &ns_key,
+        )
+    }
+}
+
+/// Installs a native macOS `NSMenu` bar (`mdv` + `Ventana`) on `NSApp`.
+///
+/// NOTE: `tao 0.38` does NOT set `[NSApp mainMenu]` at all (`mainMenu == nil`), which leaves
+/// the macOS top `` menu bar stuck displaying the previous/minimized application's name and
+/// unresponsive to clicks. We intentionally do NOT bind `⌘C`/`⌘V`/`⌘A`/`⌘W`/`⌘T`/`⌘N`/`⌘K` as
+/// `NSMenuItem` key equivalents so `WKWebView` / `xterm.js` continues handling terminal & editor
+/// shortcuts directly without Safari Paste popups or menu interception.
+fn install_macos_main_menu(
+    close_proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) -> Option<Retained<MdvMacMenuTarget>> {
+    let mtm = MainThreadMarker::new()?;
+    let ns_app = NSApplication::sharedApplication(mtm);
+    let menu_target = MdvMacMenuTarget::new(mtm, close_proxy);
+
+    let empty = NSString::from_str("");
+    let menubar = NSMenu::initWithTitle(NSMenu::alloc(mtm), &empty);
+
+    // 1. Application menu (`mdv`)
+    let app_menu_root = build_menu_item(mtm, "mdv", None, "");
+    let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("mdv"));
+
+    let about_item = build_menu_item(
+        mtm,
+        "Acerca de mdv",
+        Some(sel!(orderFrontStandardAboutPanel:)),
+        "",
+    );
+    app_menu.addItem(&about_item);
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let hide_item = build_menu_item(mtm, "Ocultar mdv", Some(sel!(hide:)), "h");
+    app_menu.addItem(&hide_item);
+
+    let hide_others_item =
+        build_menu_item(mtm, "Ocultar otros", Some(sel!(hideOtherApplications:)), "h");
+    hide_others_item.setKeyEquivalentModifierMask(
+        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+    );
+    app_menu.addItem(&hide_others_item);
+
+    let show_all_item = build_menu_item(
+        mtm,
+        "Mostrar todo",
+        Some(sel!(unhideAllApplications:)),
+        "",
+    );
+    app_menu.addItem(&show_all_item);
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let quit_item = build_menu_item(mtm, "Salir de mdv", Some(sel!(requestQuit:)), "q");
+    let target_obj: &AnyObject = &menu_target;
+    unsafe {
+        quit_item.setTarget(Some(target_obj));
+    }
+    app_menu.addItem(&quit_item);
+
+    app_menu_root.setSubmenu(Some(&app_menu));
+    menubar.addItem(&app_menu_root);
+
+    // 2. Window menu (`Ventana`)
+    let win_menu_root = build_menu_item(mtm, "Ventana", None, "");
+    let win_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Ventana"));
+
+    let min_item = build_menu_item(mtm, "Minimizar", Some(sel!(performMiniaturize:)), "m");
+    win_menu.addItem(&min_item);
+
+    let zoom_item = build_menu_item(mtm, "Zoom", Some(sel!(performZoom:)), "");
+    win_menu.addItem(&zoom_item);
+    win_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let front_item = build_menu_item(
+        mtm,
+        "Traer todo al frente",
+        Some(sel!(arrangeInFront:)),
+        "",
+    );
+    win_menu.addItem(&front_item);
+
+    win_menu_root.setSubmenu(Some(&win_menu));
+    menubar.addItem(&win_menu_root);
+
+    ns_app.setMainMenu(Some(&menubar));
+    ns_app.setWindowsMenu(Some(&win_menu));
+
+    Some(menu_target)
+}
+
+/// Activates `mdv` as the foreground regular GUI app AFTER `applicationDidFinishLaunching:`.
+/// Calling `activateIgnoringOtherApps` or `window.set_focus()` *before* `applicationDidFinishLaunching:`
+/// leaves the macOS top menu bar unresponsive; always run this from `StartCause::Init` / `Event::Reopen`.
+fn activate_macos_foreground_app(window: &Window) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        let ns_app = NSApplication::sharedApplication(mtm);
+        let _ = ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        NSMenu::setMenuBarVisible(true, mtm);
+        unsafe {
+            let responds: bool = msg_send![&*ns_app, respondsToSelector: sel!(activate)];
+            if responds {
+                ns_app.activate();
+            }
+        }
+        #[allow(deprecated)]
+        ns_app.activateIgnoringOtherApps(true);
+    }
+    window.set_focus();
+}
+
+fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    let is_app = app_dir
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("app"))
+        .unwrap_or(false);
+    if is_app && contents_dir.join("Info.plist").is_file() {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Resolves the `.app` bundle containing the current executable, or auto-materializes/updates
+/// `~/Applications/mdv.app` when `mdv` was installed as a standalone CLI binary (`cargo install`,
+/// `tar.gz`, etc.) so LaunchServices (`/usr/bin/open -n -a`) always activates a real `APPL` bundle
+/// with a valid `Info.plist` and functional macOS Menu Bar.
+fn resolve_or_ensure_app_bundle() -> Option<PathBuf> {
+    let self_exe = std::env::current_exe().ok()?;
+    let canonical_exe = std::fs::canonicalize(&self_exe).unwrap_or(self_exe);
+    if let Some(existing_bundle) = enclosing_app_bundle(&canonical_exe) {
+        return Some(existing_bundle);
+    }
+
+    let base_apps_dir = dirs::home_dir()
+        .map(|h| h.join("Applications"))
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("mdv")))?;
+    let app_dir = base_apps_dir.join("mdv.app");
+    let contents_dir = app_dir.join("Contents");
+    let macos_dir = contents_dir.join("MacOS");
+    let resources_dir = contents_dir.join("Resources");
+    std::fs::create_dir_all(&macos_dir).ok()?;
+    let _ = std::fs::create_dir_all(&resources_dir);
+
+    let plist_path = contents_dir.join("Info.plist");
+    let expected_plist =
+        MACOS_INFO_PLIST_TEMPLATE.replace("__APP_VERSION__", env!("CARGO_PKG_VERSION"));
+    let plist_changed = match std::fs::read_to_string(&plist_path) {
+        Ok(cur) => cur != expected_plist,
+        Err(_) => true,
+    };
+    if plist_changed {
+        std::fs::write(&plist_path, expected_plist).ok()?;
+    }
+
+    let bundle_bin = macos_dir.join("mdv");
+    let src_meta = std::fs::metadata(&canonical_exe).ok()?;
+    let bin_needs_sync = match std::fs::metadata(&bundle_bin) {
+        Ok(dst_meta) => {
+            dst_meta.len() != src_meta.len()
+                || src_meta
+                    .modified()
+                    .ok()
+                    .zip(dst_meta.modified().ok())
+                    .map(|(src_t, dst_t)| src_t > dst_t)
+                    .unwrap_or(false)
+        }
+        Err(_) => true,
+    };
+
+    if bin_needs_sync {
+        let tmp_bin = macos_dir.join(format!(".mdv.sync.{}", std::process::id()));
+        std::fs::copy(&canonical_exe, &tmp_bin).ok()?;
+        let _ = std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755));
+        if std::fs::rename(&tmp_bin, &bundle_bin).is_err() {
+            let _ = std::fs::remove_file(&tmp_bin);
+            return None;
+        }
+    }
+
+    if plist_changed || bin_needs_sync {
+        let _ = Command::new("/usr/bin/xattr")
+            .arg("-cr")
+            .arg(&app_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&app_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    Some(app_dir)
+}
+
+/// Spawns the native macOS GUI window via LaunchServices (`/usr/bin/open -n -a <mdv.app> --args ...`)
+/// so WindowServer grants official foreground activation and Menu Bar ownership even when launched
+/// from a background `--server-child` daemon or CLI terminal.
+pub fn spawn_native_window_process(native_url: &str, maximized: bool) -> bool {
+    if Path::new("/usr/bin/open").is_file() {
+        if let Some(app_bundle) = resolve_or_ensure_app_bundle() {
+            let mut open_cmd = Command::new("/usr/bin/open");
+            open_cmd
+                .arg("-n")
+                .arg("-a")
+                .arg(&app_bundle)
+                .arg("--args")
+                .arg("--app-url")
+                .arg(native_url);
+            if !maximized {
+                open_cmd.arg("--windowed");
+            }
+            open_cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if open_cmd.status().map(|s| s.success()).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+
+    if let Ok(self_exe) = std::env::current_exe() {
+        let mut cmd = Command::new(self_exe);
+        cmd.arg("--app-url").arg(native_url);
+        if !maximized {
+            cmd.arg("--windowed");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if cmd.spawn().is_ok() {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// When launched from inside `mdv.app/Contents/MacOS/mdv` (e.g. `.dmg` drag-and-drop into `/Applications`),
 /// automatically expose `~/.local/bin/mdv` symlink so CLI usage works out of the box too.
 pub fn ensure_app_bundle_cli_symlink() {
+    if std::env::args().any(|a| a == "--server-child" || a == "--app-url" || a.starts_with("--app-url=")) {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -289,14 +612,22 @@ pub fn run_native_window(
     stdin_cleanup: Option<PathBuf>,
 ) -> ! {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let close_proxy = proxy.clone();
+    let mini_proxy = proxy.clone();
+    let menu_target = install_macos_main_menu(close_proxy.clone());
     let icon = load_window_icon();
 
+    // Keep the window invisible until `StartCause::Init` (`applicationDidFinishLaunching:`):
+    // showing or focusing an `NSWindow` before `tao` finishes `applicationDidFinishLaunching:`
+    // triggers premature `activateIgnoringOtherApps(true)` and freezes the macOS top menu bar!
     let window = match WindowBuilder::new()
         .with_title(initial_title)
         .with_window_icon(icon)
         .with_inner_size(LogicalSize::new(1440.0, 900.0))
         .with_min_inner_size(LogicalSize::new(760.0, 480.0))
         .with_maximized(maximized)
+        .with_visible(false)
         .build(&event_loop)
     {
         Ok(w) => w,
@@ -311,9 +642,6 @@ window.__MDV_NATIVE_MINI_WEBVIEW__ = true;
 window.__MDV_CLIPBOARD_READY__ = true;"#;
 
     let target_url = url.to_string();
-    let proxy = event_loop.create_proxy();
-    let close_proxy = proxy.clone();
-    let mini_proxy = proxy.clone();
 
     let webview = match try_build_webview(
         &window,
@@ -347,9 +675,6 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
         }
     };
 
-    window.set_visible(true);
-    window.set_focus();
-
     let mut webview_opt = Some(webview);
     let mut mini_web_context = {
         let dir = mini_wkwebview_data_dir()
@@ -364,9 +689,24 @@ window.__MDV_CLIPBOARD_READY__ = true;"#;
     let mut closing_in_progress = false;
 
     event_loop.run(move |event, _, control_flow| {
+        let _keep_menu_target = &menu_target;
         *control_flow = ControlFlow::Wait;
 
         match event {
+            Event::NewEvents(StartCause::Init) => {
+                window.set_visible(true);
+                if maximized {
+                    window.set_maximized(true);
+                }
+                activate_macos_foreground_app(&window);
+            }
+            Event::Reopen { .. } => {
+                if window.is_minimized() {
+                    window.set_minimized(false);
+                }
+                window.set_visible(true);
+                activate_macos_foreground_app(&window);
+            }
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
                 ..

@@ -40,6 +40,51 @@ install_macos_app_bundle() {
   ok "CLI mdv enlazado en $BIN_DIR/mdv"
 }
 
+assemble_and_install_macos_bin() {
+  local raw_bin="$1"
+  local stage_app="$2"
+  local raw_ver
+  chmod +x "$raw_bin" 2>/dev/null || true
+  raw_ver="$("$raw_bin" --version 2>/dev/null | awk '{print $2}' || true)"
+  [[ -z "$raw_ver" ]] && raw_ver="0.0.0"
+  rm -rf "$stage_app"
+  mkdir -p "$stage_app/Contents/MacOS" "$stage_app/Contents/Resources"
+  install -m 755 "$raw_bin" "$stage_app/Contents/MacOS/mdv"
+  cat > "$stage_app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>mdv</string>
+  <key>CFBundleDisplayName</key>
+  <string>mdv</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.danielmolina.mdv</string>
+  <key>CFBundleVersion</key>
+  <string>${raw_ver}</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${raw_ver}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleSignature</key>
+  <string>????</string>
+  <key>CFBundleExecutable</key>
+  <string>mdv</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>mdv utiliza Apple Events para mostrar y controlar la reproducción actual en Spotify y Apple Music.</string>
+</dict>
+</plist>
+EOF
+  install_macos_app_bundle "$stage_app"
+}
+
 if [[ "$OS_NAME" == "Darwin" ]]; then
   if [[ "${1:-}" == "--local" ]]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -88,14 +133,11 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
       info "Descargando binario Universal macOS desde $TAR_URL..."
       curl -fsSL "$TAR_URL" -o "$TMP_DIR/mdv.tar.gz"
       tar -xzf "$TMP_DIR/mdv.tar.gz" -C "$TMP_DIR"
-      install -m 755 "$TMP_DIR/mdv" "$BIN_DIR/mdv"
-      /usr/bin/xattr -cr "$BIN_DIR/mdv" 2>/dev/null || true
-      /usr/bin/codesign --force --sign - "$BIN_DIR/mdv" 2>/dev/null || true
-      ok "mdv instalado en $BIN_DIR/mdv"
+      assemble_and_install_macos_bin "$TMP_DIR/mdv" "$TMP_DIR/mdv.app"
     elif command -v cargo >/dev/null 2>&1; then
       warn "Aún no hay binario precompilado publicado; compilando desde código fuente con Cargo..."
-      cargo install --git "https://github.com/$REPO.git" --root "$HOME/.local" --force
-      ok "mdv compilado e instalado en $BIN_DIR/mdv"
+      cargo install --git "https://github.com/$REPO.git" --root "$TMP_DIR/cargo-root" --force
+      assemble_and_install_macos_bin "$TMP_DIR/cargo-root/bin/mdv" "$TMP_DIR/mdv.app"
     else
       err "No se encontró release de macOS publicado aún y 'cargo' no está instalado."
     fi
