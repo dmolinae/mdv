@@ -110,6 +110,7 @@
   const liveDotEl = document.getElementById('mdv-live-dot');
   const reloadPillEl = document.getElementById('mdv-reload-pill');
   const termFontSelect = document.getElementById('mdv-term-font-select');
+  const tabNamingSelect = document.getElementById('mdv-tab-naming-select');
   const themeSelect = document.getElementById('mdv-theme-select');
   const wslSettingsRowEl = document.getElementById('mdv-wsl-settings-row');
   const wslSelect = document.getElementById('mdv-wsl-select');
@@ -1100,11 +1101,88 @@
     showToast(`Terminal maximizada (${sc('Ctrl+Shift+X', '⌘⏎')} para restaurar)`);
   }
 
+  const TAB_NAMING_MODES = new Set(['auto', 'claude', 'folder', 'manual']);
+  function normalizeTabNamingMode(raw) {
+    const v = String(raw || '').trim().toLowerCase();
+    return TAB_NAMING_MODES.has(v) ? v : 'auto';
+  }
+  let currentTabNamingMode = normalizeTabNamingMode(
+    initCfg.defaultTabNamingMode || localStorage.getItem('mdv-tab-naming-mode') || 'auto'
+  );
+  let tabNamingCombobox = null;
+
+  function cleanClaudeTabTitle(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    // Strip leading Claude Code TUI status/spinner glyphs (✳, braille spinners ⠐-⠏, bullets, etc.)
+    s = s.replace(/^[\u2800-\u28ff✳✽✻✶✢·•⏳●○◉◌◆◇▶▸\s]+/u, '').trim();
+    if (!s) return '';
+    const low = s.toLowerCase();
+    if (
+      low === 'claude' ||
+      low === 'claude code' ||
+      low === 'zsh' ||
+      low === 'bash' ||
+      low === 'fish' ||
+      low === 'sh' ||
+      low === 'pwsh' ||
+      low === 'powershell' ||
+      low === 'cmd' ||
+      low === 'terminales'
+    ) {
+      return '';
+    }
+    // Reject classic shell user@host:dir or bare filesystem path titles
+    if (/^[^\s@]+@[^\s:]+:\s*[^\s]+/.test(s)) return '';
+    if (/^(?:~\/|\/[A-Za-z0-9._-]|C:\\)/i.test(s) && !s.includes(' ')) return '';
+    if (s.length > 42) {
+      return `${s.slice(0, 41).trimEnd()}…`;
+    }
+    return s;
+  }
+
+  function applyTabNamingMode(mode, persist = true) {
+    const nextMode = normalizeTabNamingMode(mode);
+    currentTabNamingMode = nextMode;
+    if (tabNamingSelect) tabNamingSelect.value = nextMode;
+    tabNamingCombobox?.syncFromSelect();
+    try {
+      localStorage.setItem('mdv-tab-naming-mode', nextMode);
+    } catch {}
+    renderWorkspaceTabBar();
+    if (persist) {
+      fetch('/api/prefs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tab_naming_mode: nextMode })
+      }).catch(() => {});
+    }
+  }
+
+  function resolveTabClaudeSessionTitle(tabTerms, primaryTerm) {
+    const ordered = primaryTerm
+      ? [primaryTerm, ...tabTerms.filter((p) => p !== primaryTerm)]
+      : tabTerms;
+    for (const p of ordered) {
+      const fromResolved = cleanClaudeTabTitle(p.claudeSessionTitle);
+      if (fromResolved) return fromResolved;
+      if (p.claudeActive || p.claudeState !== 'none' || p.claudeWatchSince > 0) {
+        const fromOsc = cleanClaudeTabTitle(p.lastOscTitle);
+        if (fromOsc) return fromOsc;
+      }
+    }
+    return '';
+  }
+
   function deriveWorkspaceTabDisplayTitle(tab, index = 0) {
     const defaultLabel = index === 0 ? 'Terminales' : `Term ${index + 1}`;
     if (!tab) return defaultLabel;
     if (tab.customTitle && tab.title) return tab.title;
-    if (workspaceTabs.length <= 1) return 'Terminales';
+
+    const mode = currentTabNamingMode;
+    if (mode === 'manual') {
+      return tab.title || defaultLabel;
+    }
 
     const isAct = tab.id === activeWorkspaceTabId;
     const tabTerms = Array.from(termPanes.values()).filter(
@@ -1114,8 +1192,15 @@
     const primaryTerm =
       (prefTermId && tabTerms.find((p) => p.id === prefTermId)) || tabTerms[0] || null;
 
+    if (mode === 'claude') {
+      const claudeTitle = resolveTabClaudeSessionTitle(tabTerms, primaryTerm);
+      if (claudeTitle) return claudeTitle;
+    }
+
+    if (workspaceTabs.length <= 1) return 'Terminales';
+
     if (primaryTerm) {
-      if (primaryTerm.taskMeta) {
+      if (mode !== 'folder' && primaryTerm.taskMeta) {
         return primaryTerm.taskMeta.code || primaryTerm.taskMeta.name || defaultLabel;
       }
       if (primaryTerm.worktreeMeta) {
@@ -1147,11 +1232,13 @@
       if (name) return name;
     }
 
-    const hiddenTaskTerm = Array.from(termPanes.values()).find(
-      (p) => (p.tabId || activeWorkspaceTabId) === tab.id && p.isHidden && p.taskMeta
-    );
-    if (hiddenTaskTerm?.taskMeta) {
-      return hiddenTaskTerm.taskMeta.code || hiddenTaskTerm.taskMeta.name || defaultLabel;
+    if (mode !== 'folder') {
+      const hiddenTaskTerm = Array.from(termPanes.values()).find(
+        (p) => (p.tabId || activeWorkspaceTabId) === tab.id && p.isHidden && p.taskMeta
+      );
+      if (hiddenTaskTerm?.taskMeta) {
+        return hiddenTaskTerm.taskMeta.code || hiddenTaskTerm.taskMeta.name || defaultLabel;
+      }
     }
 
     return tab.title || defaultLabel;
@@ -4839,6 +4926,13 @@
       if (!res.ok) return false;
       const data = await res.json().catch(() => null);
       if (!data?.ok) return false;
+      if (data.sessionTitle) {
+        const cleanedTitle = cleanClaudeTabTitle(data.sessionTitle);
+        if (cleanedTitle && pane.claudeSessionTitle !== cleanedTitle) {
+          pane.claudeSessionTitle = cleanedTitle;
+          renderWorkspaceTabBar();
+        }
+      }
       if (data.sessionId && !pane.resumedClaudeSessionId) {
         const candSid = String(data.sessionId).trim();
         if (
@@ -6493,6 +6587,13 @@
       });
       if (!res.ok) return '';
       const data = await res.json().catch(() => null);
+      if (data?.ok && data.sessionTitle) {
+        const cleanedTitle = cleanClaudeTabTitle(data.sessionTitle);
+        if (cleanedTitle && pane.claudeSessionTitle !== cleanedTitle) {
+          pane.claudeSessionTitle = cleanedTitle;
+          renderWorkspaceTabBar();
+        }
+      }
       const candSid = String(data?.sessionId || '').trim();
       if (
         data?.ok &&
@@ -7442,6 +7543,7 @@
       remoteCwd: effectiveRemoteCwd,
       hasCustomOscTitle: false,
       lastOscTitle: '',
+      claudeSessionTitle: '',
       explicitCwd: Boolean(explicitCwd || cleanInputCwd),
       taskMeta: taskMeta || null,
       worktreeMeta: worktreeMeta || null,
@@ -8809,6 +8911,11 @@
             newTitle &&
             (pane.claudeActive || pane.claudeState !== 'none' || pane.claudeWatchSince > 0)
           ) {
+            const cleanedOsc = cleanClaudeTabTitle(newTitle);
+            if (cleanedOsc && pane.claudeSessionTitle !== cleanedOsc) {
+              pane.claudeSessionTitle = cleanedOsc;
+              renderWorkspaceTabBar();
+            }
             if (!pane.resumedClaudeSessionId) {
               schedulePaneClaudeSessionIdTrack(pane, [280, 1500]);
             }
@@ -10644,6 +10751,17 @@
       }
     });
 
+    termTabsEl.addEventListener('contextmenu', (e) => {
+      if (e.target.closest('[data-ws-tab-close], .mdv-term-tab-input')) return;
+      const tabEl = e.target.closest('[data-ws-tab]');
+      const tid = tabEl?.getAttribute('data-ws-tab');
+      if (tid) {
+        e.preventDefault();
+        e.stopPropagation();
+        startWorkspaceTabRename(tid);
+      }
+    });
+
     termTabsEl.addEventListener('auxclick', (e) => {
       if (e.button !== 1) return;
       const tabEl = e.target.closest('[data-ws-tab]');
@@ -11403,6 +11521,11 @@
     kind: 'font',
     filterPlaceholder: 'Filtrar fuente...'
   });
+  if (tabNamingSelect) tabNamingSelect.value = currentTabNamingMode;
+  tabNamingCombobox = createMdvCombobox(tabNamingSelect, {
+    kind: 'tabnaming',
+    searchable: false
+  });
   themeCombobox = createMdvCombobox(themeSelect, {
     kind: 'theme',
     filterPlaceholder: 'Filtrar tema...'
@@ -11491,6 +11614,7 @@
   uiScaleSelect?.addEventListener('change', (e) => applyUiScale(Number(e.target.value), true));
   fontPtSelect?.addEventListener('change', (e) => applyFontPt(Number(e.target.value), true));
   termFontSelect?.addEventListener('change', (e) => applyTermFont(e.target.value, true));
+  tabNamingSelect?.addEventListener('change', (e) => applyTabNamingMode(e.target.value, true));
   themeSelect?.addEventListener('change', (e) => applyTheme(e.target.value, true));
 
   // =========================================================================
@@ -13830,6 +13954,7 @@
   btnHome?.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
+    closeSettingsMenu({ restoreTerminalFocus: false });
     toggleHomeMenu();
   });
 

@@ -167,6 +167,8 @@ pub(crate) struct UserConfig {
     pub font_pt: f32,
     #[serde(default = "default_term_font")]
     pub term_font: String,
+    #[serde(default = "default_tab_naming_mode")]
+    pub tab_naming_mode: String,
     #[serde(default)]
     pub music_widget: bool,
     #[serde(default)]
@@ -206,6 +208,9 @@ fn default_font_pt() -> f32 {
 fn default_term_font() -> String {
     "iosevka".to_string()
 }
+fn default_tab_naming_mode() -> String {
+    "auto".to_string()
+}
 
 impl Default for UserConfig {
     fn default() -> Self {
@@ -217,6 +222,7 @@ impl Default for UserConfig {
             ui_scale: default_ui_scale(),
             font_pt: default_font_pt(),
             term_font: default_term_font(),
+            tab_naming_mode: default_tab_naming_mode(),
             music_widget: false,
             mini_browser: false,
             wsl_distro: String::new(),
@@ -1144,9 +1150,6 @@ fn build_html_shell(
         pty::resolve_effective_wsl_distro(None, &user_cfg.wsl_distro, &wsl_distros);
     let wsl_available = !wsl_distros.is_empty();
     let wsl_wrap_hidden = if wsl_available { "" } else { " hidden" };
-    let wsl_btn_label = effective_wsl_distro
-        .clone()
-        .unwrap_or_else(|| "WSL".to_string());
     let wsl_options_html: String = wsl_distros
         .iter()
         .map(|d| {
@@ -1209,6 +1212,7 @@ fn build_html_shell(
         "defaultUiScale": user_cfg.ui_scale,
         "defaultFontPt": user_cfg.font_pt,
         "defaultTermFont": user_cfg.term_font,
+        "defaultTabNamingMode": user_cfg.tab_naming_mode,
         "defaultMusicWidget": user_cfg.music_widget,
         "defaultMiniBrowser": user_cfg.mini_browser,
         "maximized": user_cfg.maximized,
@@ -1303,22 +1307,8 @@ fn build_html_shell(
   <header id="mdv-topbar" class="mdv-topbar">
     <div class="mdv-topbar-left">
       <div class="mdv-app-brand" title="mdv — Markdown &amp; WSL Workspace">{logo_svg}</div>
-      <div id="mdv-home-wrap" class="mdv-home-wrap">
-        <div class="mdv-file-badge">
-          <span id="mdv-live-dot" class="mdv-live-dot" title="Servidor conectado"></span>
-          <button type="button" id="mdv-home-btn" class="mdv-home-trigger" aria-haspopup="true" aria-expanded="false" title="Cambiar Home Local / Instabox">
-            <span id="mdv-home-cloud-icon" class="mdv-home-cloud-icon"{remote_badge_hidden}>☁</span>
-            <strong class="mdv-workspace-crumb-main" title="{ws_full}">{ws_name}</strong>
-            <span class="mdv-home-caret">▾</span>
-          </button>
-          <span class="mdv-crumb-sep">/</span>
-          <span id="mdv-filename" class="mdv-filename-sub">{rel_display}</span>
-          <span id="mdv-reload-pill" class="mdv-reload-pill" hidden>Actualizado</span>
-        </div>
-        <div id="mdv-home-popover" class="mdv-home-popover" hidden></div>
-      </div>
 
-      <div class="mdv-btn-pill-group mdv-term-pill-group" role="group" aria-label="Pestañas y Splits de Terminales">
+      <div class="mdv-btn-pill-group mdv-term-pill-group" role="group" aria-label="Pestañas de terminales">
         <div id="mdv-term-tabbar" class="mdv-term-tabbar is-zone-active" data-tab-count="1" role="tablist" aria-label="Pestañas de espacio de trabajo">
           <div id="mdv-term-tabs" class="mdv-term-tabs">
             <div class="mdv-term-tab is-active" role="tab" aria-selected="true" tabindex="0">
@@ -1328,55 +1318,7 @@ fn build_html_shell(
           </div>
           <button type="button" id="mdv-term-tab-add" class="mdv-tool-btn mdv-term-tab-add" title="Nueva pestaña (Ctrl+Shift+T / ⌘N)" aria-label="Nueva pestaña">+</button>
         </div>
-        <div id="mdv-term-wsl-wrap" class="mdv-term-wsl-wrap"{wsl_wrap_hidden}>
-          <button type="button" id="mdv-term-wsl-btn" class="mdv-tool-btn mdv-term-btn mdv-term-wsl-btn" aria-haspopup="true" aria-expanded="false" title="Seleccionar instancia de WSL para la terminal">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2"/><path d="m4.75 6.25 2.25 1.75-2.25 1.75M8.5 9.75h2.75"/></svg>
-            <span id="mdv-term-wsl-label" hidden>{wsl_btn_label}</span>
-            <span class="mdv-home-caret">▾</span>
-          </button>
-          <div id="mdv-term-wsl-popover" class="mdv-wsl-popover" hidden></div>
-        </div>
-        <div id="mdv-term-ibx-wrap" class="mdv-term-ibx-wrap">
-          <button type="button" id="mdv-term-instabox-btn" class="mdv-tool-btn mdv-term-btn mdv-term-ibx-btn" aria-haspopup="true" aria-expanded="false" title="Abrir terminal remota en Instabox">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 12.5h7.9a2.9 2.9 0 0 0 .4-5.77A4.2 4.2 0 0 0 4.3 5.6a3.3 3.3 0 0 0-.1 6.9Z"/></svg>
-            <span>+▾</span>
-          </button>
-          <div id="mdv-term-ibx-popover" class="mdv-ibx-popover" hidden></div>
-        </div>
-        <div id="mdv-term-more-wrap" class="mdv-term-more-wrap">
-          <button type="button" id="mdv-term-more-btn" class="mdv-tool-btn mdv-term-btn mdv-term-more-btn" aria-haspopup="true" aria-expanded="false" aria-label="Duplicar o dividir terminal" title="Duplicar o dividir terminal">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="3.25" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.75" cy="8" r="1.3"/></svg>
-          </button>
-          <div id="mdv-term-more-popover" class="mdv-term-more-popover" hidden>
-            <div class="mdv-pop-head">
-              <span>Acciones de terminal</span>
-            </div>
-            <div class="mdv-pop-list">
-              <button type="button" id="mdv-term-new-tab-menu-btn" class="mdv-pop-item" title="Abrir nueva pestaña de terminales (Ctrl+Shift+T / ⌘N)">
-                <span class="mdv-term-glyph">+▢</span>
-                <span class="mdv-pop-item-main"><strong>Nueva pestaña</strong></span>
-                <kbd class="mdv-kbd" id="mdv-term-new-tab-kbd">Ctrl+Shift+T</kbd>
-              </button>
-              <button type="button" id="mdv-term-vertical" class="mdv-pop-item" title="Dividir Terminal a la derecha (Ctrl+Alt+R o Alt+Shift+R)">
-                <span class="mdv-term-glyph">+|</span>
-                <span class="mdv-pop-item-main"><strong>Dividir a la derecha</strong></span>
-                <kbd class="mdv-kbd">Ctrl+Alt+R</kbd>
-              </button>
-              <button type="button" id="mdv-term-horizontal" class="mdv-pop-item" title="Dividir Terminal abajo (Ctrl+Alt+D o Alt+Shift+D)">
-                <span class="mdv-term-glyph">+—</span>
-                <span class="mdv-pop-item-main"><strong>Dividir abajo</strong></span>
-                <kbd class="mdv-kbd">Ctrl+Alt+D</kbd>
-              </button>
-              <button type="button" id="mdv-term-zoom-menu-btn" class="mdv-pop-item" title="Maximizar o restaurar terminal actual (Ctrl+Shift+X)">
-                <span class="mdv-term-glyph">⤢</span>
-                <span class="mdv-pop-item-main"><strong id="mdv-term-zoom-menu-label">Maximizar terminal</strong></span>
-                <kbd class="mdv-kbd">Ctrl+Shift+X</kbd>
-              </button>
-            </div>
-          </div>
-        </div>
       </div>
-      <button type="button" id="mdv-bg-activity-btn" class="mdv-bg-activity-btn" hidden title="Actividad en consolas en segundo plano — clic para ir a la consola"></button>
     </div>
 
     <div class="mdv-topbar-right">
@@ -1386,10 +1328,22 @@ fn build_html_shell(
           <span id="mdv-settings-update-dot" class="mdv-settings-update-dot" hidden></span>
         </button>
 
+        <div id="mdv-home-popover" class="mdv-home-popover mdv-home-popover-right" hidden></div>
+
         <div id="mdv-settings-popover" class="mdv-settings-popover" hidden>
           <div id="mdv-wsl-settings-row" class="mdv-settings-row"{wsl_wrap_hidden}>
             <span class="mdv-settings-label">WSL</span>
             <select id="mdv-wsl-select" class="mdv-theme-select" aria-label="Instancia de WSL" title="Instancia de WSL predeterminada para terminales">{wsl_options_html}</select>
+          </div>
+
+          <div class="mdv-settings-row">
+            <span class="mdv-settings-label">Pestañas</span>
+            <select id="mdv-tab-naming-select" class="mdv-theme-select" aria-label="Modo de nombrado automático de pestañas" title="Elegir cómo se nombran automáticamente las pestañas">
+              <option value="auto" selected>Automático (Tarea / Rama)</option>
+              <option value="claude">Sesión de Claude</option>
+              <option value="folder">Solo carpeta / worktree</option>
+              <option value="manual">Manual (sin renombrar)</option>
+            </select>
           </div>
 
           <div class="mdv-settings-row">
@@ -1476,6 +1430,16 @@ fn build_html_shell(
             <span id="mdv-mini-browser-pill" class="mdv-settings-switch-pill">Off</span>
           </button>
 
+          <button type="button" id="mdv-home-btn" class="mdv-settings-action-btn" aria-haspopup="true" aria-expanded="false" title="Cambiar Home Local / Instabox">
+            <span><span id="mdv-home-cloud-icon" class="mdv-home-cloud-icon"{remote_badge_hidden}>☁ </span>Home: <strong class="mdv-workspace-crumb-main" title="{ws_full}">{ws_name}</strong></span>
+            <span class="mdv-home-caret">▾</span>
+          </button>
+
+          <button type="button" id="mdv-md-open-btn" class="mdv-settings-action-btn" title="Abrir un archivo Markdown junto a la terminal (Alt+M)">
+            <span>Abrir Markdown</span>
+            <kbd class="mdv-kbd">Alt+M</kbd>
+          </button>
+
           <button type="button" id="mdv-check-updates" class="mdv-settings-action-btn" title="Buscar actualizaciones en GitHub Releases">
             <span id="mdv-check-updates-label">Buscar actualizaciones</span>
             <span id="mdv-app-version-pill" class="mdv-kbd">v{app_ver}</span>
@@ -1493,26 +1457,9 @@ fn build_html_shell(
         </div>
       </div>
 
-      <div class="mdv-btn-pill-group" role="group" aria-label="Panel lateral">
-        <button type="button" class="mdv-tool-btn" id="mdv-md-open-btn" title="Abrir un archivo Markdown junto a la terminal (Alt+M)">
-          <span>Markdown</span>
-        </button>
-        <button type="button" class="mdv-tool-btn is-active" data-top-tab="clickup" title="Abrir tab Clickup (Alt+1)">
-          <span>Clickup</span>
-        </button>
-        <button type="button" class="mdv-tool-btn" data-top-tab="calendar" title="Abrir tab Google Calendar (Alt+2)">
-          <span>Calendar</span>
-        </button>
-        <button type="button" class="mdv-tool-btn" data-top-tab="mail" title="Abrir tab Gmail (Alt+3)">
-          <span>Mail</span>
-        </button>
-        <button type="button" class="mdv-tool-btn" data-top-tab="github" title="Abrir tab GitHub (Alt+4)">
-          <span>GitHub</span>
-        </button>
-        <button type="button" id="mdv-toggle-side-zone" class="mdv-tool-btn is-active" title="Mostrar/ocultar panel lateral (Alt+B)">
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25H9.5v-11H1.75a.25.25 0 0 0-.25.25Zm9.5 10.75h3.25a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25H11Z"/></svg>
-        </button>
-      </div>
+      <button type="button" id="mdv-toggle-side-zone" class="mdv-tool-btn mdv-side-toggle-btn is-active" aria-label="Mostrar/ocultar panel lateral" title="Mostrar/ocultar panel lateral (Alt+B)">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25H9.5v-11H1.75a.25.25 0 0 0-.25.25Zm9.5 10.75h3.25a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25H11Z"/></svg>
+      </button>
 
       <div id="mdv-win-controls" class="mdv-win-controls" aria-label="Controles de ventana">
         <button type="button" id="mdv-win-min" class="mdv-win-btn" title="Minimizar" aria-label="Minimizar">
@@ -1981,11 +1928,9 @@ fn build_html_shell(
         total_files = root_listing.total_entries(),
         remote_badge_hidden = remote_badge_hidden,
         wsl_wrap_hidden = wsl_wrap_hidden,
-        wsl_btn_label = workspace::escape_html_attr(&wsl_btn_label),
         wsl_options_html = wsl_options_html,
         ws_name = workspace::escape_html_attr(&workspace_name),
         ws_full = workspace::escape_html_attr(&ws_full_str),
-        rel_display = workspace::escape_html_attr(&rel_display),
         tree_html = tree_html,
         body_html = initial_body_html,
         toc_html = toc_html,

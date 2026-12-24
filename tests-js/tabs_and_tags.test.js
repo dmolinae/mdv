@@ -18,7 +18,7 @@ test('workspace tabs helpers scope panes and derive titles accurately', () => {
     'function firstTermLeaf(node)'
   );
   const blockB = extractBlock(
-    'function deriveWorkspaceTabDisplayTitle(tab, index = 0)',
+    'function cleanClaudeTabTitle(raw)',
     'function renderWorkspaceTabBar()'
   );
 
@@ -30,6 +30,15 @@ test('workspace tabs helpers scope panes and derive titles accurately', () => {
     let focusedTermPaneId = null;
     let focusedMdPaneId = null;
     let zoomedTermPaneId = null;
+    let currentTabNamingMode = 'auto';
+    const tabNamingSelect = null;
+    const tabNamingCombobox = null;
+    const TAB_NAMING_MODES = new Set(['auto', 'claude', 'folder', 'manual']);
+    function normalizeTabNamingMode(raw) {
+      const v = String(raw || '').trim().toLowerCase();
+      return TAB_NAMING_MODES.has(v) ? v : 'auto';
+    }
+    function renderWorkspaceTabBar() {}
     const termPanes = new Map();
     const mdPanes = new Map();
     const initCfg = { workspaceDir: '/home/dev/workspace' };
@@ -46,6 +55,7 @@ test('workspace tabs helpers scope panes and derive titles accurately', () => {
         if ('activeWorkspaceTabId' in s) activeWorkspaceTabId = s.activeWorkspaceTabId;
         if ('focusedTermPaneId' in s) focusedTermPaneId = s.focusedTermPaneId;
         if ('focusedMdPaneId' in s) focusedMdPaneId = s.focusedMdPaneId;
+        if ('currentTabNamingMode' in s) currentTabNamingMode = normalizeTabNamingMode(s.currentTabNamingMode);
       },
       ensureDefaultWorkspaceTab,
       isPaneParkedOffTab,
@@ -53,6 +63,7 @@ test('workspace tabs helpers scope panes and derive titles accurately', () => {
       visibleTermPanes,
       visibleMdPanes,
       treePaneMap,
+      cleanClaudeTabTitle,
       deriveWorkspaceTabDisplayTitle
     };
   `);
@@ -115,6 +126,31 @@ test('workspace tabs helpers scope panes and derive titles accurately', () => {
   h.workspaceTabs[1].title = '';
   assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'mdv');
   p2.liveCwd = '/home/dev/workspace';
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'Term 2');
+
+  // Claude session naming mode uses detected Claude session title (stripping TUI spinner glyphs)
+  assert.strictEqual(h.cleanClaudeTabTitle('✳ Auditoría client-manager'), 'Auditoría client-manager');
+  assert.strictEqual(h.cleanClaudeTabTitle('user@mac:~/repo'), '');
+  assert.strictEqual(h.cleanClaudeTabTitle('Claude Code'), '');
+  p2.claudeActive = true;
+  p2.lastOscTitle = '⠐ Debug permisos OAuth';
+  h.setState({ currentTabNamingMode: 'claude' });
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'Debug permisos OAuth');
+  // Explicit customTitle always wins over Claude session title
+  h.workspaceTabs[1].title = 'Mi pestaña fija';
+  h.workspaceTabs[1].customTitle = true;
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'Mi pestaña fija');
+
+  // Folder mode ignores ClickUp taskMeta and uses folder/default
+  h.setState({ currentTabNamingMode: 'folder' });
+  p1.liveCwd = '/home/dev/client-manager';
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(tab1, 0), 'client-manager');
+
+  // Manual mode never auto-renames tabs without customTitle
+  h.setState({ currentTabNamingMode: 'manual' });
+  assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(tab1, 0), 'Terminales');
+  h.workspaceTabs[1].customTitle = false;
+  h.workspaceTabs[1].title = '';
   assert.strictEqual(h.deriveWorkspaceTabDisplayTitle(h.workspaceTabs[1], 1), 'Term 2');
 });
 

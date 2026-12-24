@@ -591,11 +591,17 @@ html.is-native-win .mdv-topbar {
   flex-shrink: 0;
 }
 
-.mdv-settings-trigger {
+.mdv-settings-trigger,
+.mdv-side-toggle-btn {
   position: relative;
   width: 30px;
   padding: 0;
   justify-content: center;
+}
+
+.mdv-home-popover-right {
+  left: auto;
+  right: 0;
 }
 
 .mdv-settings-update-dot {
