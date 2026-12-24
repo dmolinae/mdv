@@ -257,13 +257,16 @@ fn build_menu_item(
     }
 }
 
-/// Installs a native macOS `NSMenu` bar (`mdv` + `Ventana`) on `NSApp`.
+/// Installs a native macOS `NSMenu` bar (`mdv` + `Edición` + `Ventana`) on `NSApp`.
 ///
 /// NOTE: `tao 0.38` does NOT set `[NSApp mainMenu]` at all (`mainMenu == nil`), which leaves
 /// the macOS top `` menu bar stuck displaying the previous/minimized application's name and
-/// unresponsive to clicks. We intentionally do NOT bind `⌘C`/`⌘V`/`⌘A`/`⌘W`/`⌘T`/`⌘N`/`⌘K` as
-/// `NSMenuItem` key equivalents so `WKWebView` / `xterm.js` continues handling terminal & editor
-/// shortcuts directly without Safari Paste popups or menu interception.
+/// unresponsive to clicks.
+/// We bind `Edición -> Pegar` (`paste:`, `⌘V`), `Cortar` (`cut:`, `⌘X`), `Deshacer` (`undo:`, `⌘Z`),
+/// and `Rehacer` (`redo:`, `⇧⌘Z`) so `WKWebView` reliably receives native `paste` DOM events with
+/// `clipboardData` (both in xterm.js and in `<input>`/`<textarea>`/mini-browser) with zero Safari
+/// Paste popup. We intentionally keep `⌘C`/`⌘A`/`⌘W`/`⌘T`/`⌘N`/`⌘K` unbound in `NSMenu` so
+/// xterm.js canvas selection and terminal shortcuts stay handled directly in JS.
 fn install_macos_main_menu(
     close_proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> Option<Retained<MdvMacMenuTarget>> {
@@ -316,7 +319,30 @@ fn install_macos_main_menu(
     app_menu_root.setSubmenu(Some(&app_menu));
     menubar.addItem(&app_menu_root);
 
-    // 2. Window menu (`Ventana`)
+    // 2. Edit menu (`Edición`) — required by macOS WKWebView responder chain for `⌘V` (`paste:`)
+    let edit_menu_root = build_menu_item(mtm, "Edición", None, "");
+    let edit_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Edición"));
+
+    let undo_item = build_menu_item(mtm, "Deshacer", Some(sel!(undo:)), "z");
+    edit_menu.addItem(&undo_item);
+
+    let redo_item = build_menu_item(mtm, "Rehacer", Some(sel!(redo:)), "Z");
+    redo_item.setKeyEquivalentModifierMask(
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    );
+    edit_menu.addItem(&redo_item);
+    edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let cut_item = build_menu_item(mtm, "Cortar", Some(sel!(cut:)), "x");
+    edit_menu.addItem(&cut_item);
+
+    let paste_item = build_menu_item(mtm, "Pegar", Some(sel!(paste:)), "v");
+    edit_menu.addItem(&paste_item);
+
+    edit_menu_root.setSubmenu(Some(&edit_menu));
+    menubar.addItem(&edit_menu_root);
+
+    // 3. Window menu (`Ventana`)
     let win_menu_root = build_menu_item(mtm, "Ventana", None, "");
     let win_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Ventana"));
 

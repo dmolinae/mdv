@@ -3078,6 +3078,33 @@ test('Immutable Home on `+` vs external `--new-tab` (`open_tab` SSE), cleanMode 
   const bpEl = docObj.body.children.find((c) => c.id === 'mdv-browser-picker');
   bpEl?.dispatch?.('click', { target: bpEl, preventDefault() {}, stopPropagation() {} });
 
+  // Plain left-click on an unselected link (even with tiny trackpad jitter <= 8px) must also open browser picker!
+  activeWrap.dispatch('pointerdown', {
+    button: 0,
+    detail: 1,
+    clientX: 40,
+    clientY: 20
+  });
+  activeWrap.dispatch('mousemove', {
+    buttons: 1,
+    clientX: 45,
+    clientY: 22
+  });
+  providedLinks[0].activate({ button: 0, detail: 1, ctrlKey: false, metaKey: false });
+  for (const t of pendingTimers.slice()) {
+    if (!t.cleared && t.ms === 190) {
+      t.cleared = true;
+      t.cb();
+    }
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(
+    bpEl.hidden,
+    false,
+    'Plain left-click on an unselected link must open browser picker popup'
+  );
+  bpEl?.dispatch?.('click', { target: bpEl, preventDefault() {}, stopPropagation() {} });
+
   // 7) Fast native `paste` event on `.mdv-terminal-wrap` delivers text immediately (~0.1ms) without slow external shell spawn
   wsTab5.onmessage?.({
     data: JSON.stringify({
@@ -3114,6 +3141,28 @@ test('Immutable Home on `+` vs external `--new-tab` (`open_tab` SSE), cleanMode 
   assert.ok(
     sentStr5.includes('pegado-instantaneo'),
     `Expected instant native paste bytes on WebSocket, got ${JSON.stringify(sentStr5)}`
+  );
+
+  // Window-level native `paste` fallback (e.g. macOS NSMenu `Edición -> Pegar` when focus is on body)
+  await new Promise((r) => setTimeout(r, 95));
+  for (const fn of winListeners.get('paste') || []) {
+    fn({
+      target: docObj.body,
+      defaultPrevented: false,
+      clipboardData: {
+        getData(mime) { return mime === 'text/plain' ? 'codigo-oauth-123' : ''; }
+      },
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {}
+    });
+  }
+  const sentStr5AfterWinPaste = wsTab5.sent
+    .filter((p) => p instanceof Uint8Array || ArrayBuffer.isView(p))
+    .map((p) => new TextDecoder().decode(p))
+    .join('');
+  assert.ok(
+    sentStr5AfterWinPaste.includes('codigo-oauth-123'),
+    `Expected window-level native paste fallback bytes on WebSocket, got ${JSON.stringify(sentStr5AfterWinPaste)}`
   );
 
   // 8) Switching tabs preserves scrollback line (`ydisp = 42` < `ybase = 100`) and syncs viewport without `term.reset()`!

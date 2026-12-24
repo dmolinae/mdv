@@ -3184,14 +3184,14 @@
 
           let startRow = targetRow;
           let stepsBack = 0;
-          while (startRow > 0 && stepsBack < 8 && buf.getLine(startRow)?.isWrapped) {
+          while (startRow > 0 && stepsBack < 16 && buf.getLine(startRow)?.isWrapped) {
             startRow--;
             stepsBack++;
           }
 
           let endRow = targetRow;
           let stepsFwd = 0;
-          while (endRow + 1 < buf.length && stepsFwd < 8 && buf.getLine(endRow + 1)?.isWrapped) {
+          while (endRow + 1 < buf.length && stepsFwd < 16 && buf.getLine(endRow + 1)?.isWrapped) {
             endRow++;
             stepsFwd++;
           }
@@ -3826,6 +3826,25 @@
   });
   window.addEventListener('online', () => {
     recoverAllTerminals({ afterWake: true, repaint: true, clearAtlas: false });
+  });
+  window.addEventListener('paste', (ev) => {
+    if (ev.defaultPrevented) return;
+    const tgt = ev.target;
+    if (
+      tgt &&
+      (tgt.matches?.('input, textarea, select, [contenteditable="true"]') ||
+        tgt.closest?.('.mdv-terminal-wrap, .mdv-term-search, [contenteditable="true"]'))
+    ) {
+      return;
+    }
+    if (focusZone !== 'terminal') return;
+    const tp = activeTermPane();
+    if (!tp || tp.isHidden || typeof tp.pasteText !== 'function') return;
+    const pasted = ev.clipboardData?.getData('text/plain') ?? '';
+    if (!pasted) return;
+    ev.preventDefault();
+    tp.term?.focus?.();
+    tp.pasteText(pasted);
   });
   window.__mdvOnNativeWindowRestore = (fromMinimize = false) => {
     lastWindowFocusAt = Date.now();
@@ -6347,7 +6366,7 @@
         const res = await fetch('/api/clipboard', { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
-          if (data?.ok && typeof data.text === 'string') {
+          if (data?.ok && typeof data.text === 'string' && data.text.length > 0) {
             return data.text;
           }
         }
@@ -6355,7 +6374,10 @@
     }
     if (window.__MDV_CLIPBOARD_READY__ && navigator.clipboard?.readText) {
       try {
-        return await navigator.clipboard.readText();
+        const txt = await navigator.clipboard.readText();
+        if (typeof txt === 'string' && txt.length > 0) {
+          return txt;
+        }
       } catch {}
     }
     if (navigator.clipboard?.readText) {
@@ -6372,7 +6394,7 @@
             navigator.clipboard.readText(),
             new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 180))
           ]);
-          if (typeof direct === 'string') {
+          if (typeof direct === 'string' && direct.length > 0) {
             return direct;
           }
         }
@@ -6382,7 +6404,7 @@
       const res = await fetch('/api/clipboard', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
-        if (data?.ok && typeof data.text === 'string') {
+        if (data?.ok && typeof data.text === 'string' && data.text.length > 0) {
           return data.text;
         }
       }
@@ -7707,6 +7729,10 @@
         registerTerminalLinkProvider(term, () => pane);
         registerTerminalMdPathProvider(term, () => pane);
 
+        pane.pasteText = (text) => {
+          deliverPasteText(text);
+        };
+
         pane.handleTerminalLinkActivate = (ev, openFn) => {
           if (disposed || typeof openFn !== 'function') return;
           if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
@@ -7721,7 +7747,6 @@
             openFn();
             return;
           }
-          if (!paneLinkGuard.wasFocusedOnDown) return;
           if (ev && typeof ev.detail === 'number' && ev.detail >= 2) {
             if (paneLinkGuard.openTimer) {
               clearTimeout(paneLinkGuard.openTimer);
@@ -7821,7 +7846,7 @@
           'mousemove',
           (ev) => {
             if (!paneLinkGuard.moved && (ev.buttons & 1)) {
-              if (Math.hypot(ev.clientX - paneLinkGuard.downX, ev.clientY - paneLinkGuard.downY) > 4) {
+              if (Math.hypot(ev.clientX - paneLinkGuard.downX, ev.clientY - paneLinkGuard.downY) > 8) {
                 paneLinkGuard.moved = true;
               }
             }
@@ -14774,6 +14799,18 @@
                 el.dispatchEvent(new Event('input', { bubbles: true }));
               }
               return;
+            } else if ((e.code === 'KeyV' || kLow === 'v') && !inInput && focusZone === 'terminal') {
+              const tp = activeTermPane();
+              if (tp && !tp.isHidden) {
+                e.preventDefault();
+                e.stopPropagation();
+                tp.term?.focus?.();
+                const clip = await readTextFromClipboard();
+                if (clip && typeof tp.pasteText === 'function') {
+                  tp.pasteText(clip);
+                }
+                return;
+              }
             }
           }
         }
